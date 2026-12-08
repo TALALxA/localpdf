@@ -109,3 +109,57 @@ export interface InDocSearchMatch {
   pageIndex: number;
   rects: NormalizedRect[];
 }
+
+// --- Milestone 3: Safe Save + Merge, Organize & Split ---
+
+export interface SourcePdfInput {
+  sourceId: string;
+  path: string;
+  password?: string | null;
+}
+
+export type PageRecipeItem =
+  | {
+      kind: 'source';
+      sourceId: string;
+      pageIndex: number;
+      extraRotationDegrees: number;
+    }
+  | {
+      kind: 'blank';
+      widthPts: number;
+      heightPts: number;
+      extraRotationDegrees: number;
+    };
+
+export interface SafeSaveOutcome {
+  savedPath: string;
+  pageCount: number;
+  fileSizeBytes: number;
+  replacedOriginalToRecycleBin: boolean;
+}
+
+export interface SafeSaveError {
+  code: 'TARGET_LOCKED' | 'VERIFY_FAILED' | 'IO_ERROR' | string;
+  message: string;
+}
+
+export type SplitModeSpec =
+  | {
+      mode: 'customRanges';
+      rangeExpr: string;
+      mergeIntoSinglePdf: boolean;
+    }
+  | {
+      mode: 'fixedInterval';
+      everyNPages: number;
+    }
+  | {
+      mode: 'burstPages';
+      selectedPages: number[];
+    };
+
+export interface SplitExecutionResult {
+  outputDir: string;
+  files: SafeSaveOutcome[];
+}

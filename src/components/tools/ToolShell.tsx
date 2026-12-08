@@ -2,23 +2,17 @@ import { ArrowLeft, FilePlus2, FileText } from 'lucide-react';
 import { pickPdfFiles } from '../../lib/ipc';
 import type { ToolId } from '../../lib/types';
 import { useAppStore } from '../../stores/appStore';
+import { MergeTool } from './MergeTool';
+import { OrganizeTool } from './OrganizeTool';
+import { SplitTool } from './SplitTool';
 
-const TOOL_TITLES: Record<ToolId, { title: string; milestone: string }> = {
-  merge: {
-    title: 'Merge PDF',
-    milestone: 'Milestone 3 — Visual file & page-thumbnail mixer',
-  },
-  split: {
-    title: 'Split PDF',
-    milestone: 'Milestone 3 — Custom ranges, intervals & burst mode',
-  },
+const REMAINING_TOOLS: Record<
+  Exclude<ToolId, 'merge' | 'organize' | 'split'>,
+  { title: string; milestone: string }
+> = {
   compress: {
     title: 'Compress PDF',
     milestone: 'Milestone 4 — 3 quality presets + < 2 MB Portal Target mode',
-  },
-  organize: {
-    title: 'Organize Pages',
-    milestone: 'Milestone 3 — Reorder, rotate, delete & insert pages',
   },
   edit: {
     title: 'Edit PDF',
@@ -34,8 +28,13 @@ export function ToolShell() {
   const openTool = useAppStore((s) => s.openTool);
 
   if (!activeTool) return null;
-  const info = TOOL_TITLES[activeTool];
-  const allowMultiple = activeTool === 'merge' || activeTool === 'compress';
+
+  if (activeTool === 'merge') return <MergeTool />;
+  if (activeTool === 'organize') return <OrganizeTool />;
+  if (activeTool === 'split') return <SplitTool />;
+
+  const info = REMAINING_TOOLS[activeTool];
+  const allowMultiple = activeTool === 'compress';
 
   const handleAddFiles = async () => {
     const picked = await pickPdfFiles(allowMultiple);

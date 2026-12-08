@@ -2,8 +2,15 @@ use crate::fs_safe::explorer::{
     create_subfolder, delete_to_recycle_bin, list_folder_contents, move_pdfs_to_folder,
     rename_entry, reveal_in_explorer, FolderContents,
 };
+use crate::fs_safe::transaction::{
+    suggest_non_colliding_copy_path, SafeSaveError, SafeSaveOutcome, SaveMode,
+};
 use crate::index::db::{IndexedPdfRecord, LibrarySearchHit};
 use crate::pdf::engine::PdfQuickSummary;
+use crate::pdf::merge_split::{
+    execute_assemble_and_save, execute_split_pdf, PageRecipeItem, SourcePdfInput,
+    SplitExecutionResult, SplitModeSpec,
+};
 use crate::pdf::viewer::{InDocSearchMatch, PdfDocumentInfo};
 use crate::settings::{strip_win_verbatim_prefix, AppSettings, ThemePreference};
 use crate::AppState;
@@ -126,7 +133,6 @@ pub fn list_favorite_pdfs(state: State<'_, AppState>) -> Result<Vec<IndexedPdfRe
 
 #[tauri::command]
 pub fn toggle_favorite_pdf(state: State<'_, AppState>, path: String) -> Result<bool, String> {
-    // Ensure external files exist in DB before toggling favorite
     let p = Path::new(&path);
     if p.is_file() {
         let _ = crate::index::watcher::index_single_pdf_if_needed(p, &state.db, &state.pdf_engine);
@@ -256,4 +262,78 @@ pub async fn search_in_pdf(
     })
     .await
     .map_err(|e| format!("In-document search worker error: {e}"))?
+}
+
+// --- Milestone 3: Safe Save Suggestions + Merge, Organize Pages & Split ---
+
+#[tauri::command]
+pub fn suggest_output_copy_path(source_path: String, suffix: String) -> String {
+    let suggested = suggest_non_colliding_copy_path(Path::new(&source_path), &suffix);
+    strip_win_verbatim_prefix(&suggested)
+}
+
+#[tauri::command]
+pub async fn assemble_pdf_cmd(
+    state: State<'_, AppState>,
+    sources: Vec<SourcePdfInput>,
+    items: Vec<PageRecipeItem>,
+    destination_path: Option<String>,
+    replace_original_path: Option<String>,
+) -> Result<SafeSaveOutcome, SafeSaveError> {
+    let save_mode = if let Some(orig) = replace_original_path {
+        SaveMode::ReplaceOriginal {
+            original_path: PathBuf::from(orig),
+        }
+    } else if let Some(dest) = destination_path {
+        SaveMode::SaveAsCopy {
+            destination_path: PathBuf::from(dest),
+        }
+    } else {
+        return Err(SafeSaveError::io_error(
+            "No output destination path provided.",
+        ));
+    };
+
+    let engine = Arc::clone(&state.pdf_engine);
+    let indexer = Arc::clone(&state.indexer);
+
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        execute_assemble_and_save(&engine, &sources, &items, save_mode)
+    })
+    .await
+    .map_err(|e| SafeSaveError::io_error(format!("Assemble worker error: {e}")))??;
+
+    indexer.enqueue_file(PathBuf::from(&outcome.saved_path));
+    Ok(outcome)
+}
+
+#[tauri::command]
+pub async fn split_pdf_cmd(
+    state: State<'_, AppState>,
+    source: SourcePdfInput,
+    split_spec: SplitModeSpec,
+    single_output_file: Option<String>,
+    output_dir: Option<String>,
+    create_subfolder: bool,
+) -> Result<SplitExecutionResult, SafeSaveError> {
+    let engine = Arc::clone(&state.pdf_engine);
+    let indexer = Arc::clone(&state.indexer);
+
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        execute_split_pdf(
+            &engine,
+            &source,
+            &split_spec,
+            single_output_file.as_deref().map(Path::new),
+            output_dir.as_deref().map(Path::new),
+            create_subfolder,
+        )
+    })
+    .await
+    .map_err(|e| SafeSaveError::io_error(format!("Split worker error: {e}")))??;
+
+    for f in &res.files {
+        indexer.enqueue_file(PathBuf::from(&f.saved_path));
+    }
+    Ok(res)
 }

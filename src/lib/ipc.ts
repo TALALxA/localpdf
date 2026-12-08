@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
-import { open } from '@tauri-apps/plugin-dialog';
+import { open, save } from '@tauri-apps/plugin-dialog';
 import type {
   AppSettings,
   EngineHealth,
@@ -9,8 +9,14 @@ import type {
   InDocSearchMatch,
   IndexedPdfRecord,
   LibrarySearchHit,
+  PageRecipeItem,
   PdfDocumentInfo,
   PdfQuickSummary,
+  SafeSaveError,
+  SafeSaveOutcome,
+  SourcePdfInput,
+  SplitExecutionResult,
+  SplitModeSpec,
   ThemePreference,
 } from './types';
 
@@ -193,10 +199,6 @@ export async function getPdfDocumentInfo(
   });
 }
 
-/**
- * Fetches a rendered PDF page as a raw binary PNG `ArrayBuffer` over Tauri IPC
- * and converts it into a revocable `blob:` Object URL (zero base64 overhead).
- */
 export async function renderPdfPageBlobUrl(
   path: string,
   pageIndex: number,
@@ -225,6 +227,79 @@ export async function searchInPdf(
     query,
     password: password ?? null,
   });
+}
+
+// --- Milestone 3: Safe Save, Merge, Organize & Split ---
+
+export async function suggestOutputCopyPath(
+  sourcePath: string,
+  suffix: string
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    return sourcePath.replace(/\.pdf$/i, '') + `${suffix}.pdf`;
+  }
+  return invoke<string>('suggest_output_copy_path', { sourcePath, suffix });
+}
+
+export async function pickSavePdfDestination(
+  defaultPath: string,
+  title = 'Save Output PDF Copy'
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return save({
+    title,
+    defaultPath,
+    filters: [{ name: 'PDF Document', extensions: ['pdf'] }],
+  });
+}
+
+export async function assemblePdf(params: {
+  sources: SourcePdfInput[];
+  items: PageRecipeItem[];
+  destinationPath?: string;
+  replaceOriginalPath?: string;
+}): Promise<SafeSaveOutcome> {
+  return invoke<SafeSaveOutcome>('assemble_pdf_cmd', {
+    sources: params.sources,
+    items: params.items,
+    destinationPath: params.destinationPath ?? null,
+    replaceOriginalPath: params.replaceOriginalPath ?? null,
+  });
+}
+
+export async function splitPdf(params: {
+  source: SourcePdfInput;
+  splitSpec: SplitModeSpec;
+  singleOutputFile?: string;
+  outputDir?: string;
+  createSubfolder: boolean;
+}): Promise<SplitExecutionResult> {
+  return invoke<SplitExecutionResult>('split_pdf_cmd', {
+    source: params.source,
+    splitSpec: params.splitSpec,
+    singleOutputFile: params.singleOutputFile ?? null,
+    outputDir: params.outputDir ?? null,
+    createSubfolder: params.createSubfolder,
+  });
+}
+
+export function normalizeSaveError(err: unknown): SafeSaveError {
+  if (
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    'message' in err
+  ) {
+    const e = err as { code: unknown; message: unknown };
+    return {
+      code: String(e.code),
+      message: String(e.message),
+    };
+  }
+  return {
+    code: 'IO_ERROR',
+    message: typeof err === 'string' ? err : String(err),
+  };
 }
 
 // --- Native Dialogs & Window Events ---

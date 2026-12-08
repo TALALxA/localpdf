@@ -107,6 +107,9 @@ pub fn run() {
             commands::get_pdf_document_info,
             commands::render_pdf_page_png,
             commands::search_in_pdf,
+            commands::suggest_output_copy_path,
+            commands::assemble_pdf_cmd,
+            commands::split_pdf_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LocalPDF Tauri application");
