@@ -208,6 +208,20 @@ export async function getPdfDocumentInfo(
   });
 }
 
+function toBlobArrayBuffer(raw: ArrayBuffer | Uint8Array): ArrayBuffer {
+  if (raw instanceof ArrayBuffer) {
+    return raw;
+  }
+  if (raw.buffer instanceof ArrayBuffer) {
+    return raw.byteOffset === 0 && raw.byteLength === raw.buffer.byteLength
+      ? raw.buffer
+      : raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+  }
+  const copy = new ArrayBuffer(raw.byteLength);
+  new Uint8Array(copy).set(raw);
+  return copy;
+}
+
 export async function renderPdfPageBlobUrl(
   path: string,
   pageIndex: number,
@@ -220,8 +234,7 @@ export async function renderPdfPageBlobUrl(
     targetWidthPx: Math.round(targetWidthPx),
     password: password ?? null,
   });
-  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-  const blob = new Blob([bytes], { type: 'image/png' });
+  const blob = new Blob([toBlobArrayBuffer(raw)], { type: 'image/png' });
   return URL.createObjectURL(blob);
 }
 
@@ -317,8 +330,7 @@ export async function renderCompressedPreviewBlobUrl(
       targetWidthPx: Math.round(targetWidthPx),
     }
   );
-  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-  const blob = new Blob([bytes], { type: 'image/png' });
+  const blob = new Blob([toBlobArrayBuffer(raw)], { type: 'image/png' });
   return URL.createObjectURL(blob);
 }
 
