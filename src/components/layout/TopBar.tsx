@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { FileUp, Monitor, Moon, Search, Sun } from 'lucide-react';
+import { FileUp, Monitor, Moon, Search, Sun, X } from 'lucide-react';
 import { pickPdfFiles } from '../../lib/ipc';
 import type { ThemePreference } from '../../lib/types';
 import { useAppStore } from '../../stores/appStore';
@@ -18,6 +18,7 @@ export function TopBar() {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         searchInputRef.current?.focus();
+        searchInputRef.current?.select();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
         e.preventDefault();
         const picked = await pickPdfFiles(false);
@@ -45,8 +46,8 @@ export function TopBar() {
     ];
 
   return (
-    <header className="h-14 px-5 flex items-center justify-between gap-4 border-b border-slate-200 dark:border-zinc-800 bg-white/80 dark:bg-zinc-950/80 backdrop-blur-xs">
-      {/* Global Search Input */}
+    <header className="h-14 px-5 flex items-center justify-between gap-4 border-b border-slate-200 dark:border-zinc-800 bg-white/80 dark:bg-zinc-950/80 backdrop-blur-xs shrink-0">
+      {/* Global Full-Text + Filename Search Input */}
       <div className="relative flex-1 max-w-md">
         <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-zinc-500 pointer-events-none" />
         <input
@@ -54,9 +55,25 @@ export function TopBar() {
           type="text"
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder="Search filenames & PDF text across linked folders (Ctrl+K)"
-          className="w-full pl-9 pr-3 py-1.5 rounded-lg text-sm bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-rose-500/40 focus:border-rose-500 transition"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && searchQuery) {
+              setSearchQuery('');
+              searchInputRef.current?.blur();
+            }
+          }}
+          placeholder="Search filenames & PDF contents across linked folders (Ctrl+K)"
+          className="w-full pl-9 pr-8 py-1.5 rounded-lg text-sm bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-rose-500/40 focus:border-rose-500 transition"
         />
+        {searchQuery && (
+          <button
+            type="button"
+            onClick={() => setSearchQuery('')}
+            title="Clear search"
+            className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        )}
       </div>
 
       {/* Right actions: Open PDF + Theme switcher */}

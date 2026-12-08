@@ -8,6 +8,7 @@ import { ToolShell } from './components/tools/ToolShell';
 import { ViewerShell } from './components/viewer/ViewerShell';
 import {
   subscribeCliOpenPdf,
+  subscribeLibraryUpdated,
   subscribeNativeFileDrop,
 } from './lib/ipc';
 import { applyThemeToDom, useAppStore } from './stores/appStore';
@@ -20,6 +21,7 @@ export function App() {
   const setDraggingFiles = useAppStore((s) => s.setDraggingFiles);
   const openPdfInViewer = useAppStore((s) => s.openPdfInViewer);
   const handleDroppedPdfs = useAppStore((s) => s.handleDroppedPdfs);
+  const bumpLibraryRefresh = useAppStore((s) => s.bumpLibraryRefresh);
 
   useEffect(() => {
     void initialize();
@@ -37,15 +39,22 @@ export function App() {
     return () => mql.removeEventListener('change', onChange);
   }, [theme]);
 
-  // Listen for Windows File Explorer "Open With" CLI events & native drag-and-drop
+  // Listen for Windows File Explorer "Open With" CLI events, live folder watcher updates & drag-and-drop
   useEffect(() => {
     let unlistenCli: (() => void) | undefined;
+    let unlistenLibrary: (() => void) | undefined;
     let unlistenDrop: (() => void) | undefined;
 
     void subscribeCliOpenPdf((pdfPath) => {
       void openPdfInViewer(pdfPath);
     }).then((fn) => {
       unlistenCli = fn;
+    });
+
+    void subscribeLibraryUpdated(() => {
+      bumpLibraryRefresh();
+    }).then((fn) => {
+      unlistenLibrary = fn;
     });
 
     void subscribeNativeFileDrop({
@@ -59,9 +68,10 @@ export function App() {
 
     return () => {
       unlistenCli?.();
+      unlistenLibrary?.();
       unlistenDrop?.();
     };
-  }, [openPdfInViewer, handleDroppedPdfs, setDraggingFiles]);
+  }, [openPdfInViewer, handleDroppedPdfs, setDraggingFiles, bumpLibraryRefresh]);
 
   return (
     <div className="h-screen w-screen flex overflow-hidden bg-slate-50 text-slate-900 dark:bg-zinc-950 dark:text-zinc-100 relative">
@@ -76,7 +86,8 @@ export function App() {
           {activeView === 'tool' && <ToolShell />}
           {(activeView === 'recents' ||
             activeView === 'favorites' ||
-            activeView === 'folder') && <BrowserShell />}
+            activeView === 'folder' ||
+            activeView === 'search') && <BrowserShell />}
         </main>
       </div>
 

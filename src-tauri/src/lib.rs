@@ -1,18 +1,25 @@
 pub mod cli_open;
 pub mod commands;
+pub mod fs_safe;
+pub mod index;
 pub mod pdf;
 pub mod settings;
 
 use crate::cli_open::extract_pdf_arg;
+use crate::index::db::LibraryDb;
+use crate::index::watcher::LibraryIndexer;
 use crate::pdf::engine::PdfEngine;
 use crate::settings::{resolve_data_dir_from_exe, SettingsStore};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
 
 pub struct AppState {
     pub settings: SettingsStore,
-    pub pdf_engine: PdfEngine,
+    pub pdf_engine: Arc<PdfEngine>,
+    pub db: Arc<LibraryDb>,
+    pub indexer: Arc<LibraryIndexer>,
+    pub thumbnails_dir: PathBuf,
     pub startup_open_pdf: Mutex<Option<String>>,
 }
 
@@ -45,12 +52,34 @@ pub fn run() {
             let settings = SettingsStore::initialize(resolved_data)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
+            let data_dir = settings.data_dir().to_path_buf();
+            let thumbnails_dir = data_dir.join("thumbnails");
+            let db_path = data_dir.join("index.db");
+
+            let db = Arc::new(
+                LibraryDb::open(&db_path)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?,
+            );
+
             let resource_dir = app.path().resource_dir().ok();
-            let pdf_engine = PdfEngine::discover(resource_dir.as_deref(), exe_dir.as_deref());
+            let pdf_engine = Arc::new(PdfEngine::discover(
+                resource_dir.as_deref(),
+                exe_dir.as_deref(),
+            ));
+
+            let indexer = LibraryIndexer::start(
+                Arc::clone(&db),
+                Arc::clone(&pdf_engine),
+                Some(app.handle().clone()),
+            );
+            indexer.sync_watched_folders(&settings.get().linked_folders);
 
             app.manage(AppState {
                 settings,
                 pdf_engine,
+                db,
+                indexer,
+                thumbnails_dir,
                 startup_open_pdf: Mutex::new(startup_pdf),
             });
 
@@ -61,9 +90,23 @@ pub fn run() {
             commands::set_theme_preference,
             commands::add_linked_folder,
             commands::remove_linked_folder,
+            commands::rescan_linked_folders,
             commands::get_engine_health,
             commands::consume_startup_open_pdf,
             commands::inspect_pdf_summary,
+            commands::browse_folder,
+            commands::list_recent_pdfs,
+            commands::list_favorite_pdfs,
+            commands::toggle_favorite_pdf,
+            commands::search_library,
+            commands::create_subfolder_cmd,
+            commands::rename_entry_cmd,
+            commands::move_pdfs_cmd,
+            commands::delete_to_recycle_bin_cmd,
+            commands::reveal_in_explorer_cmd,
+            commands::get_pdf_document_info,
+            commands::render_pdf_page_png,
+            commands::search_in_pdf,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LocalPDF Tauri application");

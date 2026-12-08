@@ -1,0 +1,217 @@
+import { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  ChevronLeft,
+  ChevronRight,
+  Eye,
+  FileDown,
+  FilePenLine,
+  Lock,
+  X,
+} from 'lucide-react';
+import { renderPdfPageBlobUrl } from '../../lib/ipc';
+import type { IndexedPdfRecord } from '../../lib/types';
+import { useAppStore } from '../../stores/appStore';
+
+export function formatFileSize(bytes: number): string {
+  if (bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  const idx = Math.min(
+    Math.floor(Math.log(bytes) / Math.log(1024)),
+    units.length - 1
+  );
+  const val = bytes / Math.pow(1024, idx);
+  return `${val.toFixed(idx === 0 ? 0 : 2)} ${units[idx]}`;
+}
+
+interface QuickPreviewPaneProps {
+  file: IndexedPdfRecord;
+  onClose: () => void;
+}
+
+export function QuickPreviewPane({ file, onClose }: QuickPreviewPaneProps) {
+  const openPdfInViewer = useAppStore((s) => s.openPdfInViewer);
+  const openTool = useAppStore((s) => s.openTool);
+
+  const [pageIdx, setPageIdx] = useState(0);
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    setPageIdx(0);
+  }, [file.path]);
+
+  useEffect(() => {
+    if (file.isEncrypted || !file.isValid || !file.pageCount) {
+      setBlobUrl(null);
+      return;
+    }
+
+    let cancelled = false;
+    let currentUrl: string | null = null;
+    setLoading(true);
+
+    renderPdfPageBlobUrl(file.path, pageIdx, 360)
+      .then((url) => {
+        if (cancelled) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        currentUrl = url;
+        setBlobUrl(url);
+        setLoading(false);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setBlobUrl(null);
+          setLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      if (currentUrl) URL.revokeObjectURL(currentUrl);
+    };
+  }, [file.path, file.mtimeSecs, file.isEncrypted, file.isValid, file.pageCount, pageIdx]);
+
+  const totalPages = file.pageCount ?? 0;
+
+  return (
+    <aside className="w-80 shrink-0 border-l border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 flex flex-col overflow-hidden">
+      <div className="h-11 px-3.5 flex items-center justify-between border-b border-slate-200 dark:border-zinc-800">
+        <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-zinc-400">
+          Quick Preview
+        </span>
+        <button
+          type="button"
+          onClick={onClose}
+          className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200"
+          title="Close preview pane"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+
+      {/* Rendered page preview */}
+      <div className="flex-1 overflow-y-auto p-4 flex flex-col items-center">
+        <div className="w-full aspect-[1/1.38] rounded-lg bg-slate-100 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 flex items-center justify-center overflow-hidden relative shadow-2xs">
+          {file.isEncrypted ? (
+            <div className="p-5 text-center">
+              <Lock className="w-7 h-7 text-amber-500 mx-auto mb-2" />
+              <p className="text-xs font-medium text-slate-700 dark:text-zinc-300">
+                Password-Protected PDF
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-1">
+                Open in Viewer to unlock in memory.
+              </p>
+            </div>
+          ) : !file.isValid ? (
+            <div className="p-5 text-center">
+              <AlertTriangle className="w-7 h-7 text-rose-500 mx-auto mb-2" />
+              <p className="text-xs font-medium text-rose-600 dark:text-rose-400">
+                Invalid or Corrupt PDF
+              </p>
+            </div>
+          ) : blobUrl ? (
+            <img
+              src={blobUrl}
+              alt={`${file.fileName} page ${pageIdx + 1}`}
+              className="max-w-full max-h-full object-contain bg-white"
+            />
+          ) : (
+            <span className="text-xs text-slate-400">
+              {loading ? 'Rendering page...' : 'No preview'}
+            </span>
+          )}
+        </div>
+
+        {/* Page stepper */}
+        {totalPages > 1 && !file.isEncrypted && file.isValid && (
+          <div className="mt-2.5 inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-slate-100 dark:bg-zinc-800 text-xs text-slate-700 dark:text-zinc-300">
+            <button
+              type="button"
+              disabled={pageIdx <= 0}
+              onClick={() => setPageIdx((p) => Math.max(0, p - 1))}
+              className="disabled:opacity-35 hover:text-rose-600"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <span className="tabular-nums">
+              {pageIdx + 1} / {totalPages}
+            </span>
+            <button
+              type="button"
+              disabled={pageIdx >= totalPages - 1}
+              onClick={() => setPageIdx((p) => Math.min(totalPages - 1, p + 1))}
+              className="disabled:opacity-35 hover:text-rose-600"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* File details */}
+        <div className="w-full mt-4 space-y-1.5 text-xs">
+          <p
+            className="font-semibold text-slate-900 dark:text-zinc-100 break-words"
+            title={file.fileName}
+          >
+            {file.fileName}
+          </p>
+          {file.title && file.title !== file.fileName && (
+            <p className="text-slate-500 dark:text-zinc-400 truncate">
+              Title: {file.title}
+            </p>
+          )}
+          <div className="flex items-center gap-2 text-slate-500 dark:text-zinc-400">
+            <span>{formatFileSize(file.fileSize)}</span>
+            {file.pageCount !== null && (
+              <>
+                <span>•</span>
+                <span>
+                  {file.pageCount} page{file.pageCount === 1 ? '' : 's'}
+                </span>
+              </>
+            )}
+          </div>
+          <p
+            className="text-[11px] text-slate-400 dark:text-zinc-500 truncate"
+            title={file.parentDir}
+          >
+            {file.parentDir}
+          </p>
+        </div>
+      </div>
+
+      {/* Quick Launch Footer */}
+      <div className="p-3 border-t border-slate-200 dark:border-zinc-800 space-y-2">
+        <button
+          type="button"
+          onClick={() => openPdfInViewer(file.path, { initialPage: pageIdx })}
+          className="w-full inline-flex items-center justify-center gap-2 py-2 rounded-lg text-xs font-medium bg-rose-600 hover:bg-rose-700 text-white transition-colors"
+        >
+          <Eye className="w-3.5 h-3.5" />
+          <span>Open in Viewer</span>
+        </button>
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => openTool('edit', [file.path])}
+            className="inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 transition-colors"
+          >
+            <FilePenLine className="w-3.5 h-3.5" />
+            <span>Edit</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => openTool('compress', [file.path])}
+            className="inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 transition-colors"
+          >
+            <FileDown className="w-3.5 h-3.5" />
+            <span>Compress</span>
+          </button>
+        </div>
+      </div>
+    </aside>
+  );
+}

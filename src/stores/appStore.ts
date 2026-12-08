@@ -4,15 +4,15 @@ import {
   consumeStartupOpenPdf,
   getAppSettings,
   getEngineHealth,
-  inspectPdfSummary,
-  pickFolderToLink,
+  getPdfDocumentInfo,
+  pickFolder,
   removeLinkedFolder,
   setThemePreference,
 } from '../lib/ipc';
 import type {
   EngineHealth,
   NavView,
-  PdfQuickSummary,
+  PdfDocumentInfo,
   ThemePreference,
   ToolId,
 } from '../lib/types';
@@ -31,12 +31,21 @@ interface AppState {
   theme: ThemePreference;
   sidebarCollapsed: boolean;
   activeView: NavView;
+  previousNonSearchView: NavView;
   selectedFolder: string | null;
   activeTool: ToolId | null;
   linkedFolders: string[];
   searchQuery: string;
+  libraryRefreshTick: number;
   engineHealth: EngineHealth | null;
-  activePdf: PdfQuickSummary | null;
+
+  // Viewer state (session password stays strictly in memory and resets on document change)
+  viewerDoc: PdfDocumentInfo | null;
+  viewerLoading: boolean;
+  viewerPasswordMemory: string | undefined;
+  viewerInitialPage: number;
+  viewerInitialSearch: string;
+
   queuedToolPaths: string[];
   isDraggingFiles: boolean;
 
@@ -46,9 +55,13 @@ interface AppState {
   navigate: (view: NavView, folder?: string | null) => void;
   openTool: (tool: ToolId, paths?: string[]) => void;
   setSearchQuery: (q: string) => void;
+  bumpLibraryRefresh: () => void;
   promptLinkFolder: () => Promise<void>;
   unlinkFolder: (path: string) => Promise<void>;
-  openPdfInViewer: (path: string, password?: string) => Promise<void>;
+  openPdfInViewer: (
+    path: string,
+    opts?: { password?: string; initialPage?: number; initialSearch?: string }
+  ) => Promise<void>;
   handleDroppedPdfs: (paths: string[]) => Promise<void>;
   setDraggingFiles: (dragging: boolean) => void;
 }
@@ -58,12 +71,20 @@ export const useAppStore = create<AppState>((set, get) => ({
   theme: 'system',
   sidebarCollapsed: false,
   activeView: 'hub',
+  previousNonSearchView: 'hub',
   selectedFolder: null,
   activeTool: null,
   linkedFolders: [],
   searchQuery: '',
+  libraryRefreshTick: 0,
   engineHealth: null,
-  activePdf: null,
+
+  viewerDoc: null,
+  viewerLoading: false,
+  viewerPasswordMemory: undefined,
+  viewerInitialPage: 0,
+  viewerInitialSearch: '',
+
   queuedToolPaths: [],
   isDraggingFiles: false,
 
@@ -99,34 +120,66 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
 
   navigate: (view, folder = null) =>
-    set({
+    set((state) => ({
       activeView: view,
-      selectedFolder: folder,
-      activeTool: view === 'tool' ? get().activeTool : null,
-    }),
+      previousNonSearchView:
+        view !== 'search' ? view : state.previousNonSearchView,
+      selectedFolder: folder ?? (view === 'folder' ? state.selectedFolder : null),
+      activeTool: view === 'tool' ? state.activeTool : null,
+      ...(view !== 'search' ? { searchQuery: '' } : {}),
+      ...(view !== 'viewer' ? { viewerPasswordMemory: undefined } : {}),
+    })),
 
   openTool: (tool, paths) =>
     set((state) => ({
       activeView: 'tool',
+      previousNonSearchView: 'tool',
       activeTool: tool,
+      viewerPasswordMemory: undefined,
       queuedToolPaths:
         paths && paths.length > 0
           ? paths
-          : state.activePdf
-            ? [state.activePdf.path]
+          : state.viewerDoc
+            ? [state.viewerDoc.path]
             : [],
     })),
 
-  setSearchQuery: (searchQuery) => set({ searchQuery }),
+  setSearchQuery: (q) =>
+    set((state) => {
+      const trimmed = q.trim();
+      if (trimmed.length > 0) {
+        const prev =
+          state.activeView === 'search'
+            ? state.previousNonSearchView
+            : state.activeView;
+        return {
+          searchQuery: q,
+          activeView: 'search',
+          previousNonSearchView: prev,
+        };
+      }
+      return {
+        searchQuery: q,
+        activeView:
+          state.activeView === 'search'
+            ? state.previousNonSearchView
+            : state.activeView,
+      };
+    }),
+
+  bumpLibraryRefresh: () =>
+    set((state) => ({ libraryRefreshTick: state.libraryRefreshTick + 1 })),
 
   promptLinkFolder: async () => {
-    const picked = await pickFolderToLink();
+    const picked = await pickFolder('Link Local PDF Folder');
     if (!picked) return;
     const updated = await addLinkedFolder(picked);
     set({
       linkedFolders: updated.linkedFolders,
       activeView: 'folder',
+      previousNonSearchView: 'folder',
       selectedFolder: picked,
+      searchQuery: '',
     });
   },
 
@@ -134,18 +187,31 @@ export const useAppStore = create<AppState>((set, get) => ({
     const updated = await removeLinkedFolder(path);
     set((state) => ({
       linkedFolders: updated.linkedFolders,
-      ...(state.selectedFolder === path
-        ? { activeView: 'hub', selectedFolder: null }
+      ...(state.selectedFolder &&
+      state.selectedFolder.toLowerCase().startsWith(path.toLowerCase())
+        ? { activeView: 'hub', previousNonSearchView: 'hub', selectedFolder: null }
         : {}),
     }));
   },
 
-  openPdfInViewer: async (path, password) => {
-    const summary = await inspectPdfSummary(path, password);
+  openPdfInViewer: async (path, opts) => {
+    const targetPage = Math.max(0, opts?.initialPage ?? 0);
+    const targetSearch = opts?.initialSearch ?? '';
     set({
-      activePdf: summary,
+      viewerLoading: true,
       activeView: 'viewer',
+      viewerPasswordMemory: opts?.password,
+      viewerInitialPage: targetPage,
+      viewerInitialSearch: targetSearch,
     });
+
+    const doc = await getPdfDocumentInfo(path, opts?.password, true);
+    set((state) => ({
+      viewerDoc: doc,
+      viewerLoading: false,
+      viewerPasswordMemory: doc.needsPassword ? undefined : opts?.password,
+      libraryRefreshTick: state.libraryRefreshTick + 1,
+    }));
   },
 
   handleDroppedPdfs: async (paths) => {

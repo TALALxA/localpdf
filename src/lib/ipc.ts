@@ -5,6 +5,11 @@ import { open } from '@tauri-apps/plugin-dialog';
 import type {
   AppSettings,
   EngineHealth,
+  FolderContents,
+  InDocSearchMatch,
+  IndexedPdfRecord,
+  LibrarySearchHit,
+  PdfDocumentInfo,
   PdfQuickSummary,
   ThemePreference,
 } from './types';
@@ -20,18 +25,14 @@ const DEFAULT_BROWSER_SETTINGS: AppSettings = {
 };
 
 export async function getAppSettings(): Promise<AppSettings> {
-  if (!isTauriRuntime()) {
-    return DEFAULT_BROWSER_SETTINGS;
-  }
+  if (!isTauriRuntime()) return DEFAULT_BROWSER_SETTINGS;
   return invoke<AppSettings>('get_app_settings');
 }
 
 export async function setThemePreference(
   theme: ThemePreference
 ): Promise<AppSettings> {
-  if (!isTauriRuntime()) {
-    return { ...DEFAULT_BROWSER_SETTINGS, theme };
-  }
+  if (!isTauriRuntime()) return { ...DEFAULT_BROWSER_SETTINGS, theme };
   return invoke<AppSettings>('set_theme_preference', { theme });
 }
 
@@ -39,10 +40,7 @@ export async function addLinkedFolder(
   folderPath: string
 ): Promise<AppSettings> {
   if (!isTauriRuntime()) {
-    return {
-      ...DEFAULT_BROWSER_SETTINGS,
-      linkedFolders: [folderPath],
-    };
+    return { ...DEFAULT_BROWSER_SETTINGS, linkedFolders: [folderPath] };
   }
   return invoke<AppSettings>('add_linked_folder', { folderPath });
 }
@@ -50,10 +48,13 @@ export async function addLinkedFolder(
 export async function removeLinkedFolder(
   folderPath: string
 ): Promise<AppSettings> {
-  if (!isTauriRuntime()) {
-    return DEFAULT_BROWSER_SETTINGS;
-  }
+  if (!isTauriRuntime()) return DEFAULT_BROWSER_SETTINGS;
   return invoke<AppSettings>('remove_linked_folder', { folderPath });
+}
+
+export async function rescanLinkedFolders(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('rescan_linked_folders');
 }
 
 export async function getEngineHealth(): Promise<EngineHealth> {
@@ -70,9 +71,7 @@ export async function getEngineHealth(): Promise<EngineHealth> {
 }
 
 export async function consumeStartupOpenPdf(): Promise<string | null> {
-  if (!isTauriRuntime()) {
-    return null;
-  }
+  if (!isTauriRuntime()) return null;
   return invoke<string | null>('consume_startup_open_pdf');
 }
 
@@ -98,10 +97,140 @@ export async function inspectPdfSummary(
   });
 }
 
-export async function pickPdfFiles(multiple = false): Promise<string[]> {
+// --- Milestone 2: Folder Browser, Search & Filesystem Actions ---
+
+export async function browseFolder(
+  folderPath: string
+): Promise<FolderContents> {
   if (!isTauriRuntime()) {
-    return [];
+    return {
+      folderPath,
+      parentPath: null,
+      subfolders: [],
+      files: [],
+    };
   }
+  return invoke<FolderContents>('browse_folder', { folderPath });
+}
+
+export async function listRecentPdfs(): Promise<IndexedPdfRecord[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<IndexedPdfRecord[]>('list_recent_pdfs');
+}
+
+export async function listFavoritePdfs(): Promise<IndexedPdfRecord[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<IndexedPdfRecord[]>('list_favorite_pdfs');
+}
+
+export async function toggleFavoritePdf(path: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>('toggle_favorite_pdf', { path });
+}
+
+export async function searchLibrary(
+  query: string
+): Promise<LibrarySearchHit[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<LibrarySearchHit[]>('search_library', { query });
+}
+
+export async function createSubfolder(
+  parentDir: string,
+  folderName: string
+): Promise<string> {
+  return invoke<string>('create_subfolder_cmd', { parentDir, folderName });
+}
+
+export async function renameEntry(
+  path: string,
+  newName: string
+): Promise<string> {
+  return invoke<string>('rename_entry_cmd', { path, newName });
+}
+
+export async function movePdfsToFolder(
+  pdfPaths: string[],
+  targetDir: string
+): Promise<string[]> {
+  return invoke<string[]>('move_pdfs_cmd', { pdfPaths, targetDir });
+}
+
+export async function deleteToRecycleBin(paths: string[]): Promise<void> {
+  await invoke('delete_to_recycle_bin_cmd', { paths });
+}
+
+export async function revealInExplorer(path: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('reveal_in_explorer_cmd', { path });
+}
+
+// --- Milestone 2: High-DPI Viewer, Binary Page Renderer & Ctrl+F ---
+
+export async function getPdfDocumentInfo(
+  path: string,
+  password?: string,
+  recordRecent = true
+): Promise<PdfDocumentInfo> {
+  if (!isTauriRuntime()) {
+    return {
+      path,
+      fileName: path.split(/[\\/]/).pop() ?? path,
+      fileSizeBytes: 0,
+      isEncrypted: false,
+      needsPassword: false,
+      title: null,
+      author: null,
+      pages: [],
+      bookmarks: [],
+      errorMessage: 'Desktop engine unavailable in browser-only preview.',
+    };
+  }
+  return invoke<PdfDocumentInfo>('get_pdf_document_info', {
+    path,
+    password: password ?? null,
+    recordRecent,
+  });
+}
+
+/**
+ * Fetches a rendered PDF page as a raw binary PNG `ArrayBuffer` over Tauri IPC
+ * and converts it into a revocable `blob:` Object URL (zero base64 overhead).
+ */
+export async function renderPdfPageBlobUrl(
+  path: string,
+  pageIndex: number,
+  targetWidthPx: number,
+  password?: string
+): Promise<string> {
+  const raw = await invoke<ArrayBuffer | Uint8Array>('render_pdf_page_png', {
+    path,
+    pageIndex,
+    targetWidthPx: Math.round(targetWidthPx),
+    password: password ?? null,
+  });
+  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+  const blob = new Blob([bytes], { type: 'image/png' });
+  return URL.createObjectURL(blob);
+}
+
+export async function searchInPdf(
+  path: string,
+  query: string,
+  password?: string
+): Promise<InDocSearchMatch[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<InDocSearchMatch[]>('search_in_pdf', {
+    path,
+    query,
+    password: password ?? null,
+  });
+}
+
+// --- Native Dialogs & Window Events ---
+
+export async function pickPdfFiles(multiple = false): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
   const selected = await open({
     multiple,
     directory: false,
@@ -112,14 +241,12 @@ export async function pickPdfFiles(multiple = false): Promise<string[]> {
   return Array.isArray(selected) ? selected : [selected];
 }
 
-export async function pickFolderToLink(): Promise<string | null> {
-  if (!isTauriRuntime()) {
-    return null;
-  }
+export async function pickFolder(title = 'Select Folder'): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
   const selected = await open({
     multiple: false,
     directory: true,
-    title: 'Link Local PDF Folder',
+    title,
   });
   if (!selected || Array.isArray(selected)) return null;
   return selected;
@@ -128,13 +255,18 @@ export async function pickFolderToLink(): Promise<string | null> {
 export async function subscribeCliOpenPdf(
   onOpenPath: (pdfPath: string) => void
 ): Promise<UnlistenFn> {
-  if (!isTauriRuntime()) {
-    return () => {};
-  }
+  if (!isTauriRuntime()) return () => {};
   return listen<string>('cli-open-pdf', (event) => {
-    if (event.payload) {
-      onOpenPath(event.payload);
-    }
+    if (event.payload) onOpenPath(event.payload);
+  });
+}
+
+export async function subscribeLibraryUpdated(
+  onUpdated: () => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen('library-updated', () => {
+    onUpdated();
   });
 }
 
@@ -142,9 +274,7 @@ export async function subscribeNativeFileDrop(handlers: {
   onHoverChange: (hovering: boolean) => void;
   onDropPdfPaths: (paths: string[]) => void;
 }): Promise<UnlistenFn> {
-  if (!isTauriRuntime()) {
-    return () => {};
-  }
+  if (!isTauriRuntime()) return () => {};
   return getCurrentWebview().onDragDropEvent((event) => {
     const payload = event.payload;
     if (payload.type === 'enter' || payload.type === 'over') {

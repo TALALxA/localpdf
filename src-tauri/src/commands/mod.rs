@@ -1,8 +1,16 @@
+use crate::fs_safe::explorer::{
+    create_subfolder, delete_to_recycle_bin, list_folder_contents, move_pdfs_to_folder,
+    rename_entry, reveal_in_explorer, FolderContents,
+};
+use crate::index::db::{IndexedPdfRecord, LibrarySearchHit};
 use crate::pdf::engine::PdfQuickSummary;
+use crate::pdf::viewer::{InDocSearchMatch, PdfDocumentInfo};
 use crate::settings::{strip_win_verbatim_prefix, AppSettings, ThemePreference};
 use crate::AppState;
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tauri::ipc::Response;
 use tauri::State;
 
 #[derive(Debug, Clone, Serialize)]
@@ -33,7 +41,9 @@ pub fn add_linked_folder(
     state: State<'_, AppState>,
     folder_path: String,
 ) -> Result<AppSettings, String> {
-    state.settings.add_linked_folder(&folder_path)
+    let updated = state.settings.add_linked_folder(&folder_path)?;
+    state.indexer.sync_watched_folders(&updated.linked_folders);
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -41,7 +51,15 @@ pub fn remove_linked_folder(
     state: State<'_, AppState>,
     folder_path: String,
 ) -> Result<AppSettings, String> {
-    state.settings.remove_linked_folder(&folder_path)
+    let updated = state.settings.remove_linked_folder(&folder_path)?;
+    state.indexer.sync_watched_folders(&updated.linked_folders);
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn rescan_linked_folders(state: State<'_, AppState>) {
+    let settings = state.settings.get();
+    state.indexer.sync_watched_folders(&settings.linked_folders);
 }
 
 #[tauri::command]
@@ -65,12 +83,177 @@ pub fn consume_startup_open_pdf(state: State<'_, AppState>) -> Option<String> {
 }
 
 #[tauri::command]
-pub fn inspect_pdf_summary(
+pub async fn inspect_pdf_summary(
     state: State<'_, AppState>,
     path: String,
     password: Option<String>,
-) -> PdfQuickSummary {
-    state
-        .pdf_engine
-        .inspect_pdf_summary(Path::new(&path), password)
+) -> Result<PdfQuickSummary, String> {
+    let engine = Arc::clone(&state.pdf_engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine.inspect_pdf_summary(Path::new(&path), password)
+    })
+    .await
+    .map_err(|e| format!("Inspect worker join error: {e}"))
+}
+
+// --- Milestone 2: Folder Browser, Search & Filesystem Actions ---
+
+#[tauri::command]
+pub async fn browse_folder(
+    state: State<'_, AppState>,
+    folder_path: String,
+) -> Result<FolderContents, String> {
+    let linked_roots = state.settings.get().linked_folders;
+    let db = Arc::clone(&state.db);
+    let engine = Arc::clone(&state.pdf_engine);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        list_folder_contents(Path::new(&folder_path), &linked_roots, &db, &engine)
+    })
+    .await
+    .map_err(|e| format!("Browse folder worker error: {e}"))?
+}
+
+#[tauri::command]
+pub fn list_recent_pdfs(state: State<'_, AppState>) -> Result<Vec<IndexedPdfRecord>, String> {
+    state.db.list_recents(50)
+}
+
+#[tauri::command]
+pub fn list_favorite_pdfs(state: State<'_, AppState>) -> Result<Vec<IndexedPdfRecord>, String> {
+    state.db.list_favorites()
+}
+
+#[tauri::command]
+pub fn toggle_favorite_pdf(state: State<'_, AppState>, path: String) -> Result<bool, String> {
+    // Ensure external files exist in DB before toggling favorite
+    let p = Path::new(&path);
+    if p.is_file() {
+        let _ = crate::index::watcher::index_single_pdf_if_needed(p, &state.db, &state.pdf_engine);
+    }
+    let norm = crate::index::db::normalize_path_str(p);
+    state.db.toggle_favorite(&norm)
+}
+
+#[tauri::command]
+pub async fn search_library(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<Vec<LibrarySearchHit>, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || db.search(&query, 40))
+        .await
+        .map_err(|e| format!("Search worker error: {e}"))?
+}
+
+#[tauri::command]
+pub fn create_subfolder_cmd(parent_dir: String, folder_name: String) -> Result<String, String> {
+    create_subfolder(Path::new(&parent_dir), &folder_name)
+}
+
+#[tauri::command]
+pub fn rename_entry_cmd(
+    state: State<'_, AppState>,
+    path: String,
+    new_name: String,
+) -> Result<String, String> {
+    let new_path = rename_entry(Path::new(&path), &new_name, &state.db)?;
+    let p = PathBuf::from(&new_path);
+    if p.is_dir() {
+        state
+            .indexer
+            .sync_watched_folders(&state.settings.get().linked_folders);
+    } else if p.is_file() {
+        state.indexer.enqueue_file(p);
+    }
+    Ok(new_path)
+}
+
+#[tauri::command]
+pub fn move_pdfs_cmd(
+    state: State<'_, AppState>,
+    pdf_paths: Vec<String>,
+    target_dir: String,
+) -> Result<Vec<String>, String> {
+    move_pdfs_to_folder(&pdf_paths, Path::new(&target_dir), &state.db)
+}
+
+#[tauri::command]
+pub fn delete_to_recycle_bin_cmd(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<(), String> {
+    delete_to_recycle_bin(&paths, &state.db)
+}
+
+#[tauri::command]
+pub fn reveal_in_explorer_cmd(path: String) -> Result<(), String> {
+    reveal_in_explorer(Path::new(&path))
+}
+
+// --- Milestone 2: High-DPI Clean PDF Viewer, Binary Page Renderer & Ctrl+F ---
+
+#[tauri::command]
+pub async fn get_pdf_document_info(
+    state: State<'_, AppState>,
+    path: String,
+    password: Option<String>,
+    record_recent: Option<bool>,
+) -> Result<PdfDocumentInfo, String> {
+    let engine = Arc::clone(&state.pdf_engine);
+    let db = Arc::clone(&state.db);
+    let should_record = record_recent.unwrap_or(true);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = Path::new(&path);
+        let info = engine.get_document_info(p, password);
+        if should_record && !info.needs_password && info.error_message.is_none() {
+            let _ = crate::index::watcher::index_single_pdf_if_needed(p, &db, &engine);
+            let _ = db.record_opened(p);
+        }
+        info
+    })
+    .await
+    .map_err(|e| format!("Document info worker error: {e}"))
+}
+
+#[tauri::command]
+pub async fn render_pdf_page_png(
+    state: State<'_, AppState>,
+    path: String,
+    page_index: u32,
+    target_width_px: u32,
+    password: Option<String>,
+) -> Result<Response, String> {
+    let engine = Arc::clone(&state.pdf_engine);
+    let thumbs_dir = state.thumbnails_dir.clone();
+
+    let png_bytes = tauri::async_runtime::spawn_blocking(move || {
+        engine.render_page_png(
+            Path::new(&path),
+            page_index,
+            target_width_px,
+            password,
+            Some(thumbs_dir.as_path()),
+        )
+    })
+    .await
+    .map_err(|e| format!("Render worker error: {e}"))??;
+
+    Ok(Response::new(png_bytes))
+}
+
+#[tauri::command]
+pub async fn search_in_pdf(
+    state: State<'_, AppState>,
+    path: String,
+    query: String,
+    password: Option<String>,
+) -> Result<Vec<InDocSearchMatch>, String> {
+    let engine = Arc::clone(&state.pdf_engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine.search_in_document(Path::new(&path), &query, password)
+    })
+    .await
+    .map_err(|e| format!("In-document search worker error: {e}"))?
 }
