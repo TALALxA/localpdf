@@ -17,6 +17,7 @@ export function App() {
   const initialize = useAppStore((s) => s.initialize);
   const theme = useAppStore((s) => s.theme);
   const activeView = useAppStore((s) => s.activeView);
+  const activeTool = useAppStore((s) => s.activeTool);
   const isDraggingFiles = useAppStore((s) => s.isDraggingFiles);
   const setDraggingFiles = useAppStore((s) => s.setDraggingFiles);
   const openPdfInViewer = useAppStore((s) => s.openPdfInViewer);
@@ -80,7 +81,14 @@ export function App() {
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
         <TopBar />
 
-        <main className="flex-1 overflow-y-auto">
+        <main
+          className={`flex-1 ${
+            activeView === 'viewer' ||
+            (activeView === 'tool' && activeTool === 'edit')
+              ? 'overflow-hidden'
+              : 'overflow-y-auto'
+          }`}
+        >
           {activeView === 'hub' && <ToolHub />}
           {activeView === 'viewer' && <ViewerShell />}
           {activeView === 'tool' && <ToolShell />}

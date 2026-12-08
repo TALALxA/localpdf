@@ -48,7 +48,8 @@ export function SignatureModal({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const drawingRef = useRef(false);
   const hasDrawnRef = useRef(false);
-  const lastPtRef = useRef<{ x: number; y: number } | null>(null);
+  const pointsRef = useRef<{ x: number; y: number; t: number }[]>([]);
+  const lastWidthRef = useRef<number>(3.8);
 
   useEffect(() => {
     listSavedSignatures()
@@ -75,6 +76,7 @@ export function SignatureModal({
     return {
       x: ((e.clientX - rect.left) / rect.width) * c.width,
       y: ((e.clientY - rect.top) / rect.height) * c.height,
+      t: performance.now(),
     };
   };
 
@@ -82,28 +84,76 @@ export function SignatureModal({
     e.currentTarget.setPointerCapture(e.pointerId);
     drawingRef.current = true;
     hasDrawnRef.current = true;
-    lastPtRef.current = getCanvasPoint(e);
+    const pt = getCanvasPoint(e);
+    pointsRef.current = [pt];
+    lastWidthRef.current = 3.8;
+
+    const ctx = canvasRef.current?.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = inkColor;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, 1.9, 0, Math.PI * 2);
+      ctx.fill();
+    }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!drawingRef.current || !canvasRef.current || !lastPtRef.current) return;
+    if (!drawingRef.current || !canvasRef.current) return;
     const ctx = canvasRef.current.getContext('2d');
     if (!ctx) return;
+
     const pt = getCanvasPoint(e);
+    const pts = pointsRef.current;
+    const prev = pts[pts.length - 1];
+    if (!prev) {
+      pts.push(pt);
+      return;
+    }
+
+    const dx = pt.x - prev.x;
+    const dy = pt.y - prev.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 1.5) return;
+
+    const dt = Math.max(1, pt.t - prev.t);
+    const velocity = dist / dt; // px per ms
+    // Stylus pressure if available (>0 && !== 0.5 mouse default), otherwise smooth velocity curve
+    const hasStylusPressure =
+      e.pointerType === 'pen' && e.pressure > 0 && e.pressure <= 1;
+    const targetWidth = hasStylusPressure
+      ? 1.8 + e.pressure * 4.4
+      : Math.max(2.1, Math.min(5.2, 5.1 - velocity * 1.45));
+    const smoothWidth = lastWidthRef.current * 0.65 + targetWidth * 0.35;
+    lastWidthRef.current = smoothWidth;
+
+    pts.push(pt);
+
     ctx.strokeStyle = inkColor;
-    ctx.lineWidth = 4.2;
+    ctx.lineWidth = smoothWidth;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.beginPath();
-    ctx.moveTo(lastPtRef.current.x, lastPtRef.current.y);
-    ctx.lineTo(pt.x, pt.y);
+
+    if (pts.length === 2) {
+      ctx.moveTo(pts[0].x, pts[0].y);
+      ctx.lineTo(pts[1].x, pts[1].y);
+    } else {
+      const p0 = pts[pts.length - 3];
+      const p1 = pts[pts.length - 2];
+      const p2 = pts[pts.length - 1];
+      const mid1x = (p0.x + p1.x) / 2;
+      const mid1y = (p0.y + p1.y) / 2;
+      const mid2x = (p1.x + p2.x) / 2;
+      const mid2y = (p1.y + p2.y) / 2;
+      ctx.moveTo(mid1x, mid1y);
+      ctx.quadraticCurveTo(p1.x, p1.y, mid2x, mid2y);
+    }
     ctx.stroke();
-    lastPtRef.current = pt;
   };
 
   const handlePointerUp = () => {
     drawingRef.current = false;
-    lastPtRef.current = null;
+    pointsRef.current = [];
   };
 
   const handleSaveDrawn = async () => {
@@ -133,6 +183,13 @@ export function SignatureModal({
     setBusy(true);
     setErrMsg(null);
     try {
+      if (typeof document !== 'undefined' && 'fonts' in document) {
+        try {
+          await document.fonts.load(`108px "${selectedFont}"`);
+        } catch {
+          // Proceed with fallback if font face API reports warning
+        }
+      }
       const offscreen = document.createElement('canvas');
       offscreen.width = 900;
       offscreen.height = 260;

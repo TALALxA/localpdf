@@ -1543,4 +1543,425 @@ mod tests {
             1
         );
     }
+
+    #[test]
+    fn fills_and_flattens_acroforms_samples_scanned_cover_background_and_guards_recovery_privacy() {
+        use lopdf::{dictionary, Stream};
+
+        let engine = PdfEngine::discover(None, None);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let rec_dir = tmp.path().join("recovery");
+
+        // --------------------------------------------------------------------
+        // Part A: Scanned / Image-Only Page Detection + Perimeter Background
+        //         Color Sampling + Cover & Text + All Remaining Markup Types
+        // --------------------------------------------------------------------
+        let scanned_pdf = tmp.path().join("scanned_receipt.pdf");
+        engine
+            .with_pdfium(|pdfium| {
+                let mut doc = pdfium.create_new_pdf().map_err(|e| e.to_string())?;
+                let mut page = doc
+                    .pages_mut()
+                    .create_page_at_end(PdfPagePaperSize::a4())
+                    .map_err(|e| e.to_string())?;
+                let pw = page.width();
+                let ph = page.height();
+
+                // Warm off-white scanned paper tint RGB(244, 239, 230) = #F4EFE6
+                let scan_img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+                    240,
+                    340,
+                    Rgba([244, 239, 230, 255]),
+                ));
+                page.objects_mut()
+                    .create_image_object(
+                        PdfPoints::new(0.0),
+                        PdfPoints::new(0.0),
+                        &scan_img,
+                        Some(pw),
+                        Some(ph),
+                    )
+                    .map_err(|e| e.to_string())?;
+                doc.save_to_file(&scanned_pdf).map_err(|e| e.to_string())
+            })
+            .expect("create scanned pdf");
+
+        let scan_report =
+            crate::pdf::text_edit::inspect_page_editable_text(&engine, &scanned_pdf, 0, None)
+                .expect("inspect scanned page");
+        assert!(scan_report.spans.is_empty());
+        assert!(
+            scan_report.is_scanned_image_page,
+            "full-page image with 0 text spans must be flagged as scanned image page"
+        );
+
+        let sampled_hex = crate::pdf::text_edit::sample_region_background_hex(
+            &engine,
+            &scanned_pdf,
+            0,
+            NormalizedRect {
+                left: 0.2,
+                top: 0.2,
+                width: 0.3,
+                height: 0.08,
+            },
+            None,
+        )
+        .expect("sample scanned paper background");
+        assert_eq!(sampled_hex, "#F4EFE6");
+
+        // Privacy Guard & Fingerprint Invalidation checks on recovery drafts
+        save_editor_recovery_draft(&rec_dir, &scanned_pdf, true, r#"{"secret":1}"#)
+            .expect("encrypted draft no-op");
+        assert!(
+            load_editor_recovery_draft(&rec_dir, &scanned_pdf).is_none(),
+            "encrypted PDFs must never persist recovery drafts to disk"
+        );
+
+        let covered_out = tmp.path().join("scanned_receipt_covered.pdf");
+        let cover_req = PdfEditCommitRequest {
+            source_path: scanned_pdf.to_string_lossy().into_owned(),
+            password: None,
+            in_place_text_edits: vec![],
+            added_texts: vec![AddedTextBoxOp {
+                page_index: 0,
+                left: 0.2,
+                top: 0.2,
+                width: 0.45,
+                height: 0.08,
+                text: "Corrected Scanned Line #42".to_string(),
+                font_family: "serif".to_string(),
+                font_size_pts: 13.0,
+                color_hex: "#111827".to_string(),
+                bold: false,
+                italic: true,
+                cover_background_hex: Some(sampled_hex),
+            }],
+            added_images: vec![],
+            annotations: vec![
+                EditorAnnotationOp::TextMarkup {
+                    page_index: 0,
+                    markup_type: "underline".to_string(),
+                    left: 0.2,
+                    top: 0.32,
+                    width: 0.3,
+                    height: 0.02,
+                    color_hex: "#1D4ED8".to_string(),
+                },
+                EditorAnnotationOp::TextMarkup {
+                    page_index: 0,
+                    markup_type: "strikeout".to_string(),
+                    left: 0.2,
+                    top: 0.36,
+                    width: 0.3,
+                    height: 0.02,
+                    color_hex: "#DC2626".to_string(),
+                },
+                EditorAnnotationOp::FreehandInk {
+                    page_index: 0,
+                    points: vec![(0.15, 0.50), (0.22, 0.53), (0.30, 0.49)],
+                    color_hex: "#047857".to_string(),
+                    stroke_width_pts: 2.2,
+                },
+                EditorAnnotationOp::Shape {
+                    page_index: 0,
+                    shape_type: "rectangle".to_string(),
+                    start_x: 0.15,
+                    start_y: 0.60,
+                    end_x: 0.40,
+                    end_y: 0.70,
+                    stroke_color_hex: "#7C3AED".to_string(),
+                    fill_color_hex: None,
+                    stroke_width_pts: 2.0,
+                },
+                EditorAnnotationOp::Shape {
+                    page_index: 0,
+                    shape_type: "ellipse".to_string(),
+                    start_x: 0.45,
+                    start_y: 0.60,
+                    end_x: 0.65,
+                    end_y: 0.70,
+                    stroke_color_hex: "#D97706".to_string(),
+                    fill_color_hex: None,
+                    stroke_width_pts: 2.0,
+                },
+                EditorAnnotationOp::Shape {
+                    page_index: 0,
+                    shape_type: "line".to_string(),
+                    start_x: 0.15,
+                    start_y: 0.75,
+                    end_x: 0.65,
+                    end_y: 0.75,
+                    stroke_color_hex: "#0F172A".to_string(),
+                    fill_color_hex: None,
+                    stroke_width_pts: 1.5,
+                },
+            ],
+            form_updates: vec![],
+            flatten_forms: false,
+        };
+
+        execute_commit_pdf_edits(
+            &engine,
+            &cover_req,
+            SaveMode::SaveAsCopy {
+                destination_path: covered_out.clone(),
+            },
+        )
+        .expect("commit cover & text + all markup shapes");
+
+        assert_eq!(
+            engine
+                .search_in_document(&covered_out, "Corrected Scanned Line #42", None)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // --------------------------------------------------------------------
+        // Part B: Interactive AcroForm Inspection, Filling (Text, Checkbox,
+        //         Combo, Radio) & Form Flattening
+        // --------------------------------------------------------------------
+        let form_pdf = tmp.path().join("application_form.pdf");
+        {
+            let mut doc = LoDocument::with_version("1.7");
+            let pages_id = doc.new_object_id();
+            let page_id = doc.new_object_id();
+            let helv_id = doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => "Helvetica",
+            });
+
+            // Minimal appearance streams for Checkbox & Radio widgets
+            let ap_off_id = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "BBox" => vec![0.into(), 0.into(), 16.into(), 16.into()],
+                },
+                b"q Q".to_vec(),
+            ));
+            let ap_yes_id = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "BBox" => vec![0.into(), 0.into(), 16.into(), 16.into()],
+                },
+                b"q 0 0 16 16 re f Q".to_vec(),
+            ));
+
+            // 1. Text field
+            let tx_id = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Widget",
+                "FT" => "Tx",
+                "T" => Object::string_literal("ApplicantName"),
+                "V" => Object::string_literal(""),
+                "DA" => Object::string_literal("/Helv 12 Tf 0 g"),
+                "Rect" => vec![72.into(), 700.into(), 280.into(), 724.into()],
+                "P" => page_id,
+            });
+
+            // 2. Checkbox field
+            let cb_id = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Widget",
+                "FT" => "Btn",
+                "T" => Object::string_literal("AcceptTerms"),
+                "V" => "Off",
+                "AS" => "Off",
+                "Rect" => vec![72.into(), 660.into(), 88.into(), 676.into()],
+                "AP" => dictionary! {
+                    "N" => dictionary! {
+                        "Yes" => ap_yes_id,
+                        "Off" => ap_off_id,
+                    }
+                },
+                "P" => page_id,
+            });
+
+            // 3. ComboBox field (/Ff 131072 = Combo flag bit 18)
+            let combo_id = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Widget",
+                "FT" => "Ch",
+                "Ff" => 131_072i64,
+                "T" => Object::string_literal("Country"),
+                "V" => Object::string_literal("USA"),
+                "Opt" => vec![
+                    Object::string_literal("USA"),
+                    Object::string_literal("Canada"),
+                    Object::string_literal("Germany"),
+                ],
+                "DA" => Object::string_literal("/Helv 11 Tf 0 g"),
+                "Rect" => vec![72.into(), 620.into(), 220.into(), 642.into()],
+                "P" => page_id,
+            });
+
+            // 4. Radio Button group (/Ff 49152 = Radio + NoToggleToOff)
+            let radio_parent_id = doc.new_object_id();
+            let r1_id = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Widget",
+                "Parent" => radio_parent_id,
+                "AS" => "Basic",
+                "Rect" => vec![72.into(), 580.into(), 88.into(), 596.into()],
+                "AP" => dictionary! {
+                    "N" => dictionary! {
+                        "Basic" => ap_yes_id,
+                        "Off" => ap_off_id,
+                    }
+                },
+                "P" => page_id,
+            });
+            let r2_id = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Widget",
+                "Parent" => radio_parent_id,
+                "AS" => "Off",
+                "Rect" => vec![140.into(), 580.into(), 156.into(), 596.into()],
+                "AP" => dictionary! {
+                    "N" => dictionary! {
+                        "Pro" => ap_yes_id,
+                        "Off" => ap_off_id,
+                    }
+                },
+                "P" => page_id,
+            });
+            doc.objects.insert(
+                radio_parent_id,
+                Object::Dictionary(dictionary! {
+                    "FT" => "Btn",
+                    "Ff" => 49_152i64,
+                    "T" => Object::string_literal("Tier"),
+                    "V" => "Basic",
+                    "Kids" => vec![r1_id.into(), r2_id.into()],
+                }),
+            );
+
+            let content_id = doc.add_object(Stream::new(dictionary! {}, b"BT /Helv 14 Tf 72 760 Td (Application Form) Tj ET".to_vec()));
+            doc.objects.insert(
+                page_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Page",
+                    "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                    "Contents" => content_id,
+                    "Resources" => dictionary! {
+                        "Font" => dictionary! { "Helv" => helv_id }
+                    },
+                    "Annots" => vec![tx_id.into(), cb_id.into(), combo_id.into(), r1_id.into(), r2_id.into()],
+                }),
+            );
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![page_id.into()],
+                    "Count" => 1,
+                }),
+            );
+            let acro_id = doc.add_object(dictionary! {
+                "Fields" => vec![tx_id.into(), cb_id.into(), combo_id.into(), radio_parent_id.into()],
+                "DR" => dictionary! {
+                    "Font" => dictionary! { "Helv" => helv_id }
+                },
+                "DA" => Object::string_literal("/Helv 12 Tf 0 g"),
+            });
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+                "AcroForm" => acro_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            doc.save(&form_pdf).expect("save synthetic acroform pdf");
+        }
+
+        let inspected = inspect_pdf_form_fields(&engine, &form_pdf, None).expect("inspect forms");
+        assert_eq!(inspected.len(), 5, "expected 5 interactive widgets");
+
+        // Fill all 4 form field types without flattening
+        let filled_pdf = tmp.path().join("application_form_filled.pdf");
+        let fill_req = PdfEditCommitRequest {
+            source_path: form_pdf.to_string_lossy().into_owned(),
+            password: None,
+            in_place_text_edits: vec![],
+            added_texts: vec![],
+            added_images: vec![],
+            annotations: vec![],
+            form_updates: vec![
+                FormFieldUpdateOp {
+                    page_index: 0,
+                    annotation_index: 0,
+                    field_name: "ApplicantName".to_string(),
+                    field_kind: "text".to_string(),
+                    text_value: Some("Talal LocalPDF".to_string()),
+                    checked: None,
+                },
+                FormFieldUpdateOp {
+                    page_index: 0,
+                    annotation_index: 1,
+                    field_name: "AcceptTerms".to_string(),
+                    field_kind: "checkbox".to_string(),
+                    text_value: None,
+                    checked: Some(true),
+                },
+                FormFieldUpdateOp {
+                    page_index: 0,
+                    annotation_index: 2,
+                    field_name: "Country".to_string(),
+                    field_kind: "combo".to_string(),
+                    text_value: Some("Canada".to_string()),
+                    checked: None,
+                },
+                FormFieldUpdateOp {
+                    page_index: 0,
+                    annotation_index: 4,
+                    field_name: "Tier".to_string(),
+                    field_kind: "radio".to_string(),
+                    text_value: None,
+                    checked: Some(true),
+                },
+            ],
+            flatten_forms: false,
+        };
+
+        execute_commit_pdf_edits(
+            &engine,
+            &fill_req,
+            SaveMode::SaveAsCopy {
+                destination_path: filled_pdf.clone(),
+            },
+        )
+        .expect("commit filled acroform");
+
+        let reinspected =
+            inspect_pdf_form_fields(&engine, &filled_pdf, None).expect("reinspect filled forms");
+        assert_eq!(reinspected[0].text_value, "Talal LocalPDF");
+        assert!(reinspected[1].checked, "checkbox must persist checked=true");
+        assert_eq!(reinspected[2].text_value, "Canada");
+        assert!(!reinspected[3].checked, "radio 1 must switch to unchecked");
+        assert!(reinspected[4].checked, "radio 2 (Pro) must switch to checked");
+
+        // Now save a flattened copy and confirm interactive form widgets are flattened into static content
+        let flattened_pdf = tmp.path().join("application_form_flattened.pdf");
+        let mut flatten_req = fill_req;
+        flatten_req.flatten_forms = true;
+        execute_commit_pdf_edits(
+            &engine,
+            &flatten_req,
+            SaveMode::SaveAsCopy {
+                destination_path: flattened_pdf.clone(),
+            },
+        )
+        .expect("commit flattened acroform");
+
+        let post_flatten =
+            inspect_pdf_form_fields(&engine, &flattened_pdf, None).expect("inspect flattened pdf");
+        assert!(
+            post_flatten.is_empty(),
+            "flattened PDF must have 0 remaining interactive AcroForm widgets"
+        );
+    }
 }

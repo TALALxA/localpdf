@@ -46,6 +46,7 @@ import {
   renderPdfPageBlobUrl,
   sampleRegionBackground,
   saveRecoveryDraft,
+  suggestOutputCopyPath,
 } from '../../lib/ipc';
 import type {
   AddedImageOp,
@@ -146,12 +147,42 @@ function makeId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
-function defaultEditedCopyPath(srcPath: string): string {
-  const dot = srcPath.lastIndexOf('.');
-  if (dot > 0) {
-    return `${srcPath.slice(0, dot)}_edited.pdf`;
-  }
-  return `${srcPath}_edited.pdf`;
+function measureImageDimensions(
+  dataUrl: string
+): Promise<{ width: number; height: number }> {
+  return new Promise((resolve) => {
+    const img = new window.Image();
+    img.onload = () => {
+      resolve({
+        width: Math.max(1, img.naturalWidth),
+        height: Math.max(1, img.naturalHeight),
+      });
+    };
+    img.onerror = () => resolve({ width: 300, height: 120 });
+    img.src = dataUrl;
+  });
+}
+
+function rotateDataUrl90Cw(dataUrl: string): Promise<string> {
+  return new Promise((resolve) => {
+    const img = new window.Image();
+    img.onload = () => {
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, img.naturalHeight);
+      c.height = Math.max(1, img.naturalWidth);
+      const ctx = c.getContext('2d');
+      if (!ctx) {
+        resolve(dataUrl);
+        return;
+      }
+      ctx.translate(c.width, 0);
+      ctx.rotate(Math.PI / 2);
+      ctx.drawImage(img, 0, 0);
+      resolve(c.toDataURL('image/png'));
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
 }
 
 function isSnapshotNonEmpty(
@@ -347,11 +378,36 @@ export function EditTool() {
   } | null>(null);
 
   // Commit a discrete state transition onto the Undo stack
+  const lastCoalesceRef = useRef<{ key: string; at: number } | null>(null);
+
   const commitSnapshot = useCallback(
     (updater: (prev: EditorSnapshot) => EditorSnapshot) => {
+      lastCoalesceRef.current = null;
       setPresent((prev) => {
         const next = updater(prev);
         setPast((h) => [...h.slice(-(MAX_HISTORY_STEPS - 1)), prev]);
+        setFuture([]);
+        return next;
+      });
+    },
+    []
+  );
+
+  // Coalesce rapid keystrokes in the same input field into a single Undo checkpoint
+  const commitCoalescedSnapshot = useCallback(
+    (groupKey: string, updater: (prev: EditorSnapshot) => EditorSnapshot) => {
+      const now = performance.now();
+      const shouldCoalesce =
+        lastCoalesceRef.current !== null &&
+        lastCoalesceRef.current.key === groupKey &&
+        now - lastCoalesceRef.current.at < 950;
+      lastCoalesceRef.current = { key: groupKey, at: now };
+
+      setPresent((prev) => {
+        const next = updater(prev);
+        if (!shouldCoalesce) {
+          setPast((h) => [...h.slice(-(MAX_HISTORY_STEPS - 1)), prev]);
+        }
         setFuture([]);
         return next;
       });
@@ -533,9 +589,18 @@ export function EditTool() {
   }, []);
 
   // Inspect existing editable PDF text objects on activePage when in `editText` mode
+  // OR when `present.inPlaceEdits` contains edits on `activePage` (e.g. restored crash-recovery draft)
+  const activePageHasInPlaceEdits = useMemo(
+    () =>
+      Object.values(present.inPlaceEdits).some(
+        (op) => op.pageIndex === activePage
+      ),
+    [present.inPlaceEdits, activePage]
+  );
+
   useEffect(() => {
     if (
-      mode !== 'editText' ||
+      (mode !== 'editText' && !activePageHasInPlaceEdits) ||
       !sourcePath ||
       !docInfo ||
       docInfo.needsPassword ||
@@ -561,7 +626,15 @@ export function EditTool() {
     return () => {
       cancelled = true;
     };
-  }, [mode, sourcePath, docInfo, activePage, passwordMemory, textReports]);
+  }, [
+    mode,
+    activePageHasInPlaceEdits,
+    sourcePath,
+    docInfo,
+    activePage,
+    passwordMemory,
+    textReports,
+  ]);
 
   const hasUnsavedChanges = useMemo(
     () => isSnapshotNonEmpty(present, initialFormMap),
@@ -585,7 +658,9 @@ export function EditTool() {
     return () => clearTimeout(timer);
   }, [sourcePath, docInfo, present, hasUnsavedChanges]);
 
-  // Global keyboard shortcuts: Ctrl+Z (Undo), Ctrl+Y / Ctrl+Shift+Z (Redo), Delete selected item
+  // Global keyboard shortcuts: Ctrl+S (Save Copy), Ctrl+Z (Undo), Ctrl+Y / Ctrl+Shift+Z (Redo), Delete selected item
+  const saveAsCopyRef = useRef<() => Promise<void>>(async () => {});
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -595,6 +670,12 @@ export function EditTool() {
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
           target.isContentEditable);
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void saveAsCopyRef.current();
+        return;
+      }
 
       if ((e.ctrlKey || e.metaKey) && !inEditableField) {
         if (e.key.toLowerCase() === 'z' && !e.shiftKey) {
@@ -787,10 +868,22 @@ export function EditTool() {
           g.kind === 'resize'
             ? Math.max(0.03, Math.min(1 - g.origLeft, g.origWidth + dx))
             : g.origWidth;
+        const aspectLockedImageHeight =
+          g.kind === 'resize' && g.targetType === 'image' && !e.shiftKey
+            ? Math.max(
+                0.015,
+                Math.min(
+                  1 - g.origTop,
+                  nextWidth * (g.origHeight / Math.max(0.005, g.origWidth))
+                )
+              )
+            : null;
         const nextHeight =
-          g.kind === 'resize'
-            ? Math.max(0.02, Math.min(1 - g.origTop, g.origHeight + dy))
-            : g.origHeight;
+          aspectLockedImageHeight !== null
+            ? aspectLockedImageHeight
+            : g.kind === 'resize'
+              ? Math.max(0.02, Math.min(1 - g.origTop, g.origHeight + dy))
+              : g.origHeight;
 
         if (g.targetType === 'text') {
           return {
@@ -1067,9 +1160,20 @@ export function EditTool() {
     };
   };
 
-  // Insert signature PNG data URL onto current page
-  const handlePlaceSignature = (pngDataUrl: string) => {
+  // Insert signature PNG data URL onto current page with exact natural aspect ratio
+  const handlePlaceSignature = async (pngDataUrl: string) => {
     setSigModalOpen(false);
+    const dims = await measureImageDimensions(pngDataUrl);
+    const pageW = Math.max(1, activePageMeta.widthPts);
+    const pageH = Math.max(1, activePageMeta.heightPts);
+    const targetWidthNorm = 0.24;
+    const widthPts = targetWidthNorm * pageW;
+    const heightPts = widthPts * (dims.height / dims.width);
+    const targetHeightNorm = Math.max(
+      0.025,
+      Math.min(0.35, heightPts / pageH)
+    );
+
     const id = makeId('sig');
     commitSnapshot((prev) => ({
       ...prev,
@@ -1078,10 +1182,10 @@ export function EditTool() {
         {
           id,
           pageIndex: activePage,
-          left: 0.34,
-          top: 0.72,
-          width: 0.26,
-          height: 0.085,
+          left: 0.36,
+          top: Math.min(0.88 - targetHeightNorm, 0.72),
+          width: targetWidthNorm,
+          height: targetHeightNorm,
           imageSource: pngDataUrl,
           rotationDegrees: 0,
           isSignature: true,
@@ -1092,12 +1196,23 @@ export function EditTool() {
     setMode('select');
   };
 
-  // Insert local image stamp onto current page
+  // Insert local image stamp onto current page with exact natural aspect ratio
   const handleInsertLocalImage = async () => {
     const picked = await pickImageFile('Insert Local Image');
     if (!picked) return;
     try {
       const dataUrl = await readLocalImageDataUrl(picked);
+      const dims = await measureImageDimensions(dataUrl);
+      const pageW = Math.max(1, activePageMeta.widthPts);
+      const pageH = Math.max(1, activePageMeta.heightPts);
+      let widthNorm = 0.32;
+      let heightNorm = (widthNorm * pageW * (dims.height / dims.width)) / pageH;
+      if (heightNorm > 0.48) {
+        const scale = 0.48 / heightNorm;
+        heightNorm = 0.48;
+        widthNorm = Math.max(0.05, widthNorm * scale);
+      }
+
       const id = makeId('img');
       commitSnapshot((prev) => ({
         ...prev,
@@ -1106,10 +1221,10 @@ export function EditTool() {
           {
             id,
             pageIndex: activePage,
-            left: 0.28,
-            top: 0.3,
-            width: 0.32,
-            height: 0.22,
+            left: Math.max(0.05, (1 - widthNorm) / 2),
+            top: 0.26,
+            width: widthNorm,
+            height: Math.max(0.03, heightNorm),
             imageSource: dataUrl,
             rotationDegrees: 0,
             isSignature: false,
@@ -1159,13 +1274,14 @@ export function EditTool() {
   };
 
   const handleSaveAsCopy = async () => {
-    if (!sourcePath) return;
+    if (!sourcePath || saving) return;
     const req = buildCommitRequest();
     if (!req) return;
 
+    const suggested = await suggestOutputCopyPath(sourcePath, '_edited');
     const dest = await save({
       title: 'Save Edited PDF Copy',
-      defaultPath: defaultEditedCopyPath(sourcePath),
+      defaultPath: suggested,
       filters: [{ name: 'PDF Document', extensions: ['pdf'] }],
     });
     if (!dest) return;
@@ -1186,6 +1302,7 @@ export function EditTool() {
       setSaving(false);
     }
   };
+  saveAsCopyRef.current = handleSaveAsCopy;
 
   const executeReplaceOriginal = async () => {
     if (!sourcePath) return;
@@ -1788,20 +1905,44 @@ export function EditTool() {
                 </span>
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={async () => {
+                    const targetId = selectedImageItem.id;
+                    const rotatedUrl = await rotateDataUrl90Cw(
+                      selectedImageItem.imageSource
+                    );
+                    const pageW = Math.max(1, activePageMeta.widthPts);
+                    const pageH = Math.max(1, activePageMeta.heightPts);
+                    const oldWPts = selectedImageItem.width * pageW;
+                    const oldHPts = selectedImageItem.height * pageH;
+                    let newWNorm = oldHPts / pageW;
+                    let newHNorm = oldWPts / pageH;
+                    if (newWNorm > 0.92) {
+                      const s = 0.92 / newWNorm;
+                      newWNorm = 0.92;
+                      newHNorm *= s;
+                    }
+                    if (newHNorm > 0.92) {
+                      const s = 0.92 / newHNorm;
+                      newHNorm = 0.92;
+                      newWNorm *= s;
+                    }
                     commitSnapshot((prev) => ({
                       ...prev,
                       addedImages: prev.addedImages.map((img) =>
-                        img.id === selectedImageItem.id
+                        img.id === targetId
                           ? {
                               ...img,
-                              rotationDegrees:
-                                (img.rotationDegrees + 90) % 360,
+                              imageSource: rotatedUrl,
+                              width: newWNorm,
+                              height: newHNorm,
+                              left: Math.min(img.left, 1 - newWNorm),
+                              top: Math.min(img.top, 1 - newHNorm),
+                              rotationDegrees: 0,
                             }
                           : img
                       ),
-                    }))
-                  }
+                    }));
+                  }}
                   className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700"
                 >
                   <RotateCw className="w-3 h-3" />
@@ -1834,15 +1975,18 @@ export function EditTool() {
                     value={selectedAnnotationItem.contents}
                     onChange={(e) => {
                       const val = e.target.value;
-                      commitSnapshot((prev) => ({
-                        ...prev,
-                        annotations: prev.annotations.map((a) =>
-                          a.id === selectedAnnotationItem.id &&
-                          a.kind === 'stickyNote'
-                            ? { ...a, contents: val }
-                            : a
-                        ),
-                      }));
+                      commitCoalescedSnapshot(
+                        `note_${selectedAnnotationItem.id}`,
+                        (prev) => ({
+                          ...prev,
+                          annotations: prev.annotations.map((a) =>
+                            a.id === selectedAnnotationItem.id &&
+                            a.kind === 'stickyNote'
+                              ? { ...a, contents: val }
+                              : a
+                          ),
+                        })
+                      );
                     }}
                     placeholder="Sticky note comment..."
                     className="w-60 px-2 py-1 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700"
@@ -2254,7 +2398,7 @@ export function EditTool() {
                             value={editedOp ? editedOp.newText : span.text}
                             onChange={(e) => {
                               const val = e.target.value;
-                              commitSnapshot((prev) => ({
+                              commitCoalescedSnapshot(`span_${key}`, (prev) => ({
                                 ...prev,
                                 inPlaceEdits: {
                                   ...prev.inPlaceEdits,
@@ -2283,6 +2427,43 @@ export function EditTool() {
                               color: editedOp?.colorHex ?? span.colorHex,
                             }}
                             className="min-w-[140px] px-1 py-0.5 bg-white focus:outline-none"
+                          />
+                          <input
+                            type="number"
+                            min={5}
+                            max={96}
+                            value={Math.round(
+                              editedOp?.fontSizePts ?? span.fontSizePts
+                            )}
+                            onChange={(e) => {
+                              const sz = Math.max(
+                                5,
+                                Math.min(96, Number(e.target.value) || 12)
+                              );
+                              commitCoalescedSnapshot(
+                                `spansz_${key}`,
+                                (prev) => ({
+                                  ...prev,
+                                  inPlaceEdits: {
+                                    ...prev.inPlaceEdits,
+                                    [key]: {
+                                      pageIndex: activePage,
+                                      objectIndex: span.objectIndex,
+                                      originalText: span.text,
+                                      newText:
+                                        prev.inPlaceEdits[key]?.newText ??
+                                        span.text,
+                                      colorHex:
+                                        prev.inPlaceEdits[key]?.colorHex ??
+                                        span.colorHex,
+                                      fontSizePts: sz,
+                                    },
+                                  },
+                                })
+                              );
+                            }}
+                            title="Font size (pt)"
+                            className="w-12 px-1 py-0.5 text-[11px] rounded border border-slate-200 text-slate-800 bg-slate-50"
                           />
                           <input
                             type="color"
@@ -2361,18 +2542,28 @@ export function EditTool() {
                           </button>
                         </div>
                       ) : editedOp ? (
-                        <div
-                          style={{
-                            fontSize: `${fontPx}px`,
-                            lineHeight: 1.05,
-                            color: editedOp.colorHex ?? span.colorHex,
-                            fontWeight: span.isBold ? 700 : 400,
-                            fontStyle: span.isItalic ? 'italic' : 'normal',
-                          }}
-                          className="whitespace-pre px-0.5"
-                        >
-                          {editedOp.newText}
-                        </div>
+                        editedOp.newText.trim() === '' ? (
+                          <div className="w-full h-full min-h-[12px] flex items-center">
+                            {mode === 'editText' && (
+                              <span className="text-[9px] text-rose-500/80 px-1 italic">
+                                [Cleared — click to revert]
+                              </span>
+                            )}
+                          </div>
+                        ) : (
+                          <div
+                            style={{
+                              fontSize: `${fontPx}px`,
+                              lineHeight: 1.05,
+                              color: editedOp.colorHex ?? span.colorHex,
+                              fontWeight: span.isBold ? 700 : 400,
+                              fontStyle: span.isItalic ? 'italic' : 'normal',
+                            }}
+                            className="whitespace-pre px-0.5"
+                          >
+                            {editedOp.newText}
+                          </div>
+                        )
                       ) : null}
                     </div>
                   );
@@ -2507,7 +2698,7 @@ export function EditTool() {
                         }}
                         onChange={(e) => {
                           const val = e.target.value;
-                          commitSnapshot((prev) => ({
+                          commitCoalescedSnapshot(`tb_${tb.id}`, (prev) => ({
                             ...prev,
                             addedTexts: prev.addedTexts.map((item) =>
                               item.id === tb.id ? { ...item, text: val } : item
@@ -2599,12 +2790,7 @@ export function EditTool() {
                         src={img.imageSource}
                         alt={img.isSignature ? 'E-Signature' : 'Inserted image'}
                         draggable={false}
-                        style={{
-                          transform: img.rotationDegrees
-                            ? `rotate(${img.rotationDegrees}deg)`
-                            : undefined,
-                        }}
-                        className="w-full h-full object-contain pointer-events-none"
+                        className="w-full h-full object-fill pointer-events-none"
                       />
                       {isSel && (
                         <div
@@ -2726,16 +2912,19 @@ export function EditTool() {
                             value={state.textValue}
                             onChange={(e) => {
                               const val = e.target.value;
-                              commitSnapshot((prev) => ({
-                                ...prev,
-                                formValues: {
-                                  ...prev.formValues,
-                                  [field.widgetId]: {
-                                    ...state,
-                                    textValue: val,
+                              commitCoalescedSnapshot(
+                                `form_${field.widgetId}`,
+                                (prev) => ({
+                                  ...prev,
+                                  formValues: {
+                                    ...prev.formValues,
+                                    [field.widgetId]: {
+                                      ...state,
+                                      textValue: val,
+                                    },
                                   },
-                                },
-                              }));
+                                })
+                              );
                             }}
                             style={{ fontSize: `${Math.max(10, 10.5 * zoom)}px` }}
                             className="w-full h-full p-1 bg-transparent text-slate-900 resize-none focus:outline-none"
@@ -2747,16 +2936,19 @@ export function EditTool() {
                             value={state.textValue}
                             onChange={(e) => {
                               const val = e.target.value;
-                              commitSnapshot((prev) => ({
-                                ...prev,
-                                formValues: {
-                                  ...prev.formValues,
-                                  [field.widgetId]: {
-                                    ...state,
-                                    textValue: val,
+                              commitCoalescedSnapshot(
+                                `form_${field.widgetId}`,
+                                (prev) => ({
+                                  ...prev,
+                                  formValues: {
+                                    ...prev.formValues,
+                                    [field.widgetId]: {
+                                      ...state,
+                                      textValue: val,
+                                    },
                                   },
-                                },
-                              }));
+                                })
+                              );
                             }}
                             style={{ fontSize: `${Math.max(10, 10.5 * zoom)}px` }}
                             className="w-full h-full px-1 bg-transparent text-slate-900 focus:outline-none"
