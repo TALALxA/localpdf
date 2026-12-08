@@ -163,3 +163,31 @@ export interface SplitExecutionResult {
   outputDir: string;
   files: SafeSaveOutcome[];
 }
+
+// --- Milestone 4: Compress PDF ---
+
+export type CompressionMode =
+  | { kind: 'highQuality' }
+  | { kind: 'balanced' }
+  | { kind: 'maximum' }
+  | { kind: 'targetMaxMb'; maxMb: number };
+
+export interface CompressInputItem {
+  path: string;
+  password?: string | null;
+}
+
+export interface CompressionAnalysisItem {
+  previewId: string;
+  sourcePath: string;
+  fileName: string;
+  pageCount: number;
+  originalBytes: number;
+  compressedBytes: number;
+  savedBytes: number;
+  savedPercent: number;
+  alreadyOptimal: boolean;
+  targetCeilingBytes: number | null;
+  reachedTarget: boolean;
+  isEncrypted: boolean;
+}

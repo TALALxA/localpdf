@@ -8,6 +8,7 @@ pub mod settings;
 use crate::cli_open::extract_pdf_arg;
 use crate::index::db::LibraryDb;
 use crate::index::watcher::LibraryIndexer;
+use crate::pdf::compress::CompressionPreviewCache;
 use crate::pdf::engine::PdfEngine;
 use crate::settings::{resolve_data_dir_from_exe, SettingsStore};
 use std::path::PathBuf;
@@ -19,6 +20,7 @@ pub struct AppState {
     pub pdf_engine: Arc<PdfEngine>,
     pub db: Arc<LibraryDb>,
     pub indexer: Arc<LibraryIndexer>,
+    pub compression_cache: Arc<CompressionPreviewCache>,
     pub thumbnails_dir: PathBuf,
     pub startup_open_pdf: Mutex<Option<String>>,
 }
@@ -79,6 +81,7 @@ pub fn run() {
                 pdf_engine,
                 db,
                 indexer,
+                compression_cache: Arc::new(CompressionPreviewCache::new(32)),
                 thumbnails_dir,
                 startup_open_pdf: Mutex::new(startup_pdf),
             });
@@ -110,6 +113,10 @@ pub fn run() {
             commands::suggest_output_copy_path,
             commands::assemble_pdf_cmd,
             commands::split_pdf_cmd,
+            commands::analyze_compress_batch_cmd,
+            commands::render_compressed_preview_page_png,
+            commands::save_compressed_single_cmd,
+            commands::save_compressed_batch_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LocalPDF Tauri application");

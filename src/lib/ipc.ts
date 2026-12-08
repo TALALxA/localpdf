@@ -4,6 +4,9 @@ import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import type {
   AppSettings,
+  CompressInputItem,
+  CompressionAnalysisItem,
+  CompressionMode,
   EngineHealth,
   FolderContents,
   InDocSearchMatch,
@@ -280,6 +283,64 @@ export async function splitPdf(params: {
     singleOutputFile: params.singleOutputFile ?? null,
     outputDir: params.outputDir ?? null,
     createSubfolder: params.createSubfolder,
+  });
+}
+
+// --- Milestone 4: Compress PDF & Side-by-Side Preview ---
+
+export async function analyzeCompressBatch(
+  inputs: CompressInputItem[],
+  mode: CompressionMode
+): Promise<CompressionAnalysisItem[]> {
+  return invoke<CompressionAnalysisItem[]>('analyze_compress_batch_cmd', {
+    inputs,
+    mode,
+  });
+}
+
+export async function renderCompressedPreviewBlobUrl(
+  previewId: string,
+  pageIndex: number,
+  targetWidthPx: number
+): Promise<string> {
+  const raw = await invoke<ArrayBuffer | Uint8Array>(
+    'render_compressed_preview_page_png',
+    {
+      previewId,
+      pageIndex,
+      targetWidthPx: Math.round(targetWidthPx),
+    }
+  );
+  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+  const blob = new Blob([bytes], { type: 'image/png' });
+  return URL.createObjectURL(blob);
+}
+
+export async function saveCompressedSingle(params: {
+  previewId: string;
+  source: CompressInputItem;
+  mode: CompressionMode;
+  destinationPath?: string;
+  replaceOriginalPath?: string;
+}): Promise<SafeSaveOutcome> {
+  return invoke<SafeSaveOutcome>('save_compressed_single_cmd', {
+    previewId: params.previewId,
+    source: params.source,
+    mode: params.mode,
+    destinationPath: params.destinationPath ?? null,
+    replaceOriginalPath: params.replaceOriginalPath ?? null,
+  });
+}
+
+export async function saveCompressedBatch(params: {
+  items: { previewId: string; source: CompressInputItem }[];
+  mode: CompressionMode;
+  outputDir: string;
+}): Promise<SafeSaveOutcome[]> {
+  return invoke<SafeSaveOutcome[]>('save_compressed_batch_cmd', {
+    items: params.items,
+    mode: params.mode,
+    outputDir: params.outputDir,
   });
 }
 

@@ -27,9 +27,21 @@ rusqlite = { version = "0.33", features = ["bundled"] }
 notify = "8"
 trash = "5"
 sha2 = "0.10"
-image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 zeroize = { version = "1.8", features = ["derive"] }
 thiserror = "2"
 
 [dev-dependencies]
 tempfile = "3"
+
+# Optimize pixel resampling & compression crates even in `tauri dev` / `cargo test`
+[profile.dev.package.image]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+

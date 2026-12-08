@@ -6,6 +6,11 @@ use crate::fs_safe::transaction::{
     suggest_non_colliding_copy_path, SafeSaveError, SafeSaveOutcome, SaveMode,
 };
 use crate::index::db::{IndexedPdfRecord, LibrarySearchHit};
+use crate::pdf::compress::{
+    compress_pdf_in_memory, render_in_memory_pdf_page_png, save_compressed_batch_to_dir,
+    save_compressed_output, CachedCompressionEntry, CompressInputItem, CompressionAnalysisItem,
+    CompressionMode,
+};
 use crate::pdf::engine::PdfQuickSummary;
 use crate::pdf::merge_split::{
     execute_assemble_and_save, execute_split_pdf, PageRecipeItem, SourcePdfInput,
@@ -336,4 +341,153 @@ pub async fn split_pdf_cmd(
         indexer.enqueue_file(PathBuf::from(&f.saved_path));
     }
     Ok(res)
+}
+
+// --- Milestone 4: Compress PDF (3 Presets + < 2 MB Portal Mode + Side-by-Side Preview) ---
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchSaveCompressItem {
+    pub preview_id: String,
+    pub source: CompressInputItem,
+}
+
+#[tauri::command]
+pub async fn analyze_compress_batch_cmd(
+    state: State<'_, AppState>,
+    inputs: Vec<CompressInputItem>,
+    mode: CompressionMode,
+) -> Result<Vec<CompressionAnalysisItem>, SafeSaveError> {
+    let engine = Arc::clone(&state.pdf_engine);
+    let cache = Arc::clone(&state.compression_cache);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut results = Vec::with_capacity(inputs.len());
+        for item in inputs {
+            let (compressed_bytes, mut analysis) = compress_pdf_in_memory(
+                &engine,
+                Path::new(&item.path),
+                item.password,
+                mode,
+            )?;
+            let preview_id = cache.insert(CachedCompressionEntry {
+                source_path: analysis.source_path.clone(),
+                page_count: analysis.page_count,
+                compressed_bytes,
+            });
+            analysis.preview_id = preview_id;
+            results.push(analysis);
+        }
+        Ok(results)
+    })
+    .await
+    .map_err(|e| SafeSaveError::io_error(format!("Compression worker error: {e}")))?
+}
+
+#[tauri::command]
+pub async fn render_compressed_preview_page_png(
+    state: State<'_, AppState>,
+    preview_id: String,
+    page_index: u32,
+    target_width_px: u32,
+) -> Result<Response, String> {
+    let (_, _, bytes) = state
+        .compression_cache
+        .get_bytes(&preview_id)
+        .ok_or_else(|| "Preview buffer expired; click Re-analyze to refresh preview.".to_string())?;
+
+    let engine = Arc::clone(&state.pdf_engine);
+    let png = tauri::async_runtime::spawn_blocking(move || {
+        render_in_memory_pdf_page_png(&engine, &bytes, page_index, target_width_px)
+    })
+    .await
+    .map_err(|e| format!("Preview render worker error: {e}"))??;
+
+    Ok(Response::new(png))
+}
+
+#[tauri::command]
+pub async fn save_compressed_single_cmd(
+    state: State<'_, AppState>,
+    preview_id: String,
+    source: CompressInputItem,
+    mode: CompressionMode,
+    destination_path: Option<String>,
+    replace_original_path: Option<String>,
+) -> Result<SafeSaveOutcome, SafeSaveError> {
+    let save_mode = if let Some(orig) = replace_original_path {
+        SaveMode::ReplaceOriginal {
+            original_path: PathBuf::from(orig),
+        }
+    } else if let Some(dest) = destination_path {
+        SaveMode::SaveAsCopy {
+            destination_path: PathBuf::from(dest),
+        }
+    } else {
+        return Err(SafeSaveError::io_error(
+            "No output destination path provided.",
+        ));
+    };
+
+    let cached = state.compression_cache.get_bytes(&preview_id);
+    let engine = Arc::clone(&state.pdf_engine);
+    let indexer = Arc::clone(&state.indexer);
+
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        let (page_count, bytes) = match cached {
+            Some((_, pc, b)) => (pc, b),
+            None => {
+                let (b, analysis) = compress_pdf_in_memory(
+                    &engine,
+                    Path::new(&source.path),
+                    source.password,
+                    mode,
+                )?;
+                (analysis.page_count, b)
+            }
+        };
+        save_compressed_output(&engine, &bytes, page_count, save_mode)
+    })
+    .await
+    .map_err(|e| SafeSaveError::io_error(format!("Save compressed worker error: {e}")))??;
+
+    indexer.enqueue_file(PathBuf::from(&outcome.saved_path));
+    Ok(outcome)
+}
+
+#[tauri::command]
+pub async fn save_compressed_batch_cmd(
+    state: State<'_, AppState>,
+    items: Vec<BatchSaveCompressItem>,
+    mode: CompressionMode,
+    output_dir: String,
+) -> Result<Vec<SafeSaveOutcome>, SafeSaveError> {
+    let engine = Arc::clone(&state.pdf_engine);
+    let cache = Arc::clone(&state.compression_cache);
+    let indexer = Arc::clone(&state.indexer);
+
+    let outcomes = tauri::async_runtime::spawn_blocking(move || {
+        let mut prepared: Vec<(String, u32, Vec<u8>)> = Vec::with_capacity(items.len());
+        for entry in items {
+            if let Some((src_path, pc, bytes)) = cache.get_bytes(&entry.preview_id) {
+                prepared.push((src_path, pc, bytes));
+            } else {
+                let (bytes, analysis) = compress_pdf_in_memory(
+                    &engine,
+                    Path::new(&entry.source.path),
+                    entry.source.password,
+                    mode,
+                )?;
+                prepared.push((analysis.source_path, analysis.page_count, bytes));
+            }
+        }
+        save_compressed_batch_to_dir(&engine, &prepared, Path::new(&output_dir))
+    })
+    .await
+    .map_err(|e| SafeSaveError::io_error(format!("Batch save worker error: {e}")))??;
+
+    for out in &outcomes {
+        indexer.enqueue_file(PathBuf::from(&out.saved_path));
+    }
+    Ok(outcomes)
 }

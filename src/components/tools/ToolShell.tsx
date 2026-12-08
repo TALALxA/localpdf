@@ -1,25 +1,10 @@
 import { ArrowLeft, FilePlus2, FileText } from 'lucide-react';
 import { pickPdfFiles } from '../../lib/ipc';
-import type { ToolId } from '../../lib/types';
 import { useAppStore } from '../../stores/appStore';
+import { CompressTool } from './CompressTool';
 import { MergeTool } from './MergeTool';
 import { OrganizeTool } from './OrganizeTool';
 import { SplitTool } from './SplitTool';
-
-const REMAINING_TOOLS: Record<
-  Exclude<ToolId, 'merge' | 'organize' | 'split'>,
-  { title: string; milestone: string }
-> = {
-  compress: {
-    title: 'Compress PDF',
-    milestone: 'Milestone 4 — 3 quality presets + < 2 MB Portal Target mode',
-  },
-  edit: {
-    title: 'Edit PDF',
-    milestone:
-      'Milestone 5 — In-place text edit, e-signatures, markup & AcroForms',
-  },
-};
 
 export function ToolShell() {
   const activeTool = useAppStore((s) => s.activeTool);
@@ -32,17 +17,14 @@ export function ToolShell() {
   if (activeTool === 'merge') return <MergeTool />;
   if (activeTool === 'organize') return <OrganizeTool />;
   if (activeTool === 'split') return <SplitTool />;
+  if (activeTool === 'compress') return <CompressTool />;
 
-  const info = REMAINING_TOOLS[activeTool];
-  const allowMultiple = activeTool === 'compress';
-
-  const handleAddFiles = async () => {
-    const picked = await pickPdfFiles(allowMultiple);
-    if (picked.length === 0) return;
-    const next = allowMultiple
-      ? Array.from(new Set([...queuedToolPaths, ...picked]))
-      : [picked[0]];
-    openTool(activeTool, next);
+  // Milestone 5: Edit PDF
+  const handleSelectEditPdf = async () => {
+    const picked = await pickPdfFiles(false);
+    if (picked[0]) {
+      openTool('edit', [picked[0]]);
+    }
   };
 
   return (
@@ -60,26 +42,25 @@ export function ToolShell() {
         <div className="flex items-center justify-between gap-4">
           <div>
             <h1 className="text-xl font-bold text-slate-900 dark:text-zinc-100">
-              {info.title}
+              Edit PDF
             </h1>
             <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
-              {info.milestone}
+              Milestone 5 — In-place text edit, e-signatures, markup & AcroForms
             </p>
           </div>
           <button
             type="button"
-            onClick={handleAddFiles}
+            onClick={handleSelectEditPdf}
             className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium bg-rose-600 hover:bg-rose-700 text-white transition-colors"
           >
             <FilePlus2 className="w-4 h-4" />
-            <span>{allowMultiple ? 'Select PDFs' : 'Select PDF'}</span>
+            <span>Select PDF</span>
           </button>
         </div>
 
         {queuedToolPaths.length === 0 ? (
           <div className="mt-6 p-8 rounded-xl border border-dashed border-slate-300 dark:border-zinc-800 text-center text-xs text-slate-500 dark:text-zinc-400">
-            Drop {allowMultiple ? 'one or more PDFs' : 'a PDF'} here or click
-            Select above.
+            Drop a PDF here or click Select above.
           </div>
         ) : (
           <ul className="mt-6 divide-y divide-slate-200 dark:divide-zinc-800 border border-slate-200 dark:border-zinc-800 rounded-lg overflow-hidden">
