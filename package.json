@@ -1,0 +1,35 @@
+{
+  "name": "localpdf-app",
+  "private": true,
+  "version": "0.1.0",
+  "description": "100% local, offline, minimal Windows PDF manager and editor",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "setup:pdfium": "powershell -ExecutionPolicy Bypass -File ./scripts/setup-pdfium.ps1",
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "tauri": "tauri",
+    "tauri:dev": "npm run setup:pdfium && tauri dev",
+    "tauri:build": "npm run setup:pdfium && tauri build"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.2.0",
+    "@tauri-apps/plugin-dialog": "^2.2.0",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "zustand": "^5.0.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.7",
+    "@tauri-apps/cli": "^2.2.0",
+    "@types/react": "^19.0.8",
+    "@types/react-dom": "^19.0.3",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tailwindcss": "^4.0.7",
+    "typescript": "~5.7.3",
+    "vite": "^6.1.0"
+  }
+}

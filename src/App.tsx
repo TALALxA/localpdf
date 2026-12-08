@@ -1,0 +1,96 @@
+import { useEffect } from 'react';
+import { FileUp } from 'lucide-react';
+import { BrowserShell } from './components/browser/BrowserShell';
+import { ToolHub } from './components/hub/ToolHub';
+import { Sidebar } from './components/layout/Sidebar';
+import { TopBar } from './components/layout/TopBar';
+import { ToolShell } from './components/tools/ToolShell';
+import { ViewerShell } from './components/viewer/ViewerShell';
+import {
+  subscribeCliOpenPdf,
+  subscribeNativeFileDrop,
+} from './lib/ipc';
+import { applyThemeToDom, useAppStore } from './stores/appStore';
+
+export function App() {
+  const initialize = useAppStore((s) => s.initialize);
+  const theme = useAppStore((s) => s.theme);
+  const activeView = useAppStore((s) => s.activeView);
+  const isDraggingFiles = useAppStore((s) => s.isDraggingFiles);
+  const setDraggingFiles = useAppStore((s) => s.setDraggingFiles);
+  const openPdfInViewer = useAppStore((s) => s.openPdfInViewer);
+  const handleDroppedPdfs = useAppStore((s) => s.handleDroppedPdfs);
+
+  useEffect(() => {
+    void initialize();
+  }, [initialize]);
+
+  // Keep 'system' theme synced with Windows OS Dark/Light preference changes
+  useEffect(() => {
+    const mql = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = () => {
+      if (useAppStore.getState().theme === 'system') {
+        applyThemeToDom('system');
+      }
+    };
+    mql.addEventListener('change', onChange);
+    return () => mql.removeEventListener('change', onChange);
+  }, [theme]);
+
+  // Listen for Windows File Explorer "Open With" CLI events & native drag-and-drop
+  useEffect(() => {
+    let unlistenCli: (() => void) | undefined;
+    let unlistenDrop: (() => void) | undefined;
+
+    void subscribeCliOpenPdf((pdfPath) => {
+      void openPdfInViewer(pdfPath);
+    }).then((fn) => {
+      unlistenCli = fn;
+    });
+
+    void subscribeNativeFileDrop({
+      onHoverChange: setDraggingFiles,
+      onDropPdfPaths: (paths) => {
+        void handleDroppedPdfs(paths);
+      },
+    }).then((fn) => {
+      unlistenDrop = fn;
+    });
+
+    return () => {
+      unlistenCli?.();
+      unlistenDrop?.();
+    };
+  }, [openPdfInViewer, handleDroppedPdfs, setDraggingFiles]);
+
+  return (
+    <div className="h-screen w-screen flex overflow-hidden bg-slate-50 text-slate-900 dark:bg-zinc-950 dark:text-zinc-100 relative">
+      <Sidebar />
+
+      <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+        <TopBar />
+
+        <main className="flex-1 overflow-y-auto">
+          {activeView === 'hub' && <ToolHub />}
+          {activeView === 'viewer' && <ViewerShell />}
+          {activeView === 'tool' && <ToolShell />}
+          {(activeView === 'recents' ||
+            activeView === 'favorites' ||
+            activeView === 'folder') && <BrowserShell />}
+        </main>
+      </div>
+
+      {/* Global Windows PDF Drop Overlay */}
+      {isDraggingFiles && (
+        <div className="pointer-events-none absolute inset-3 z-50 rounded-2xl border-2 border-dashed border-rose-500 bg-rose-500/10 backdrop-blur-[2px] flex flex-col items-center justify-center">
+          <div className="px-6 py-4 rounded-xl bg-white dark:bg-zinc-900 shadow-lg border border-rose-500/30 flex items-center gap-3">
+            <FileUp className="w-5 h-5 text-rose-600 dark:text-rose-400" />
+            <span className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+              Drop PDF file(s) to open locally
+            </span>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

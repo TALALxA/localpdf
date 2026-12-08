@@ -1,0 +1,28 @@
+[package]
+name = "localpdf-app"
+version = "0.1.0"
+description = "100% local, offline, minimal Windows PDF manager and editor"
+authors = ["TALAL"]
+license = "MIT"
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+name = "localpdf_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+pdfium-render = { version = "0.8", features = ["thread_safe"] }
+zeroize = { version = "1.8", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
