@@ -12,11 +12,17 @@ import type {
   InDocSearchMatch,
   IndexedPdfRecord,
   LibrarySearchHit,
+  NormalizedRect,
+  PageEditableTextReport,
   PageRecipeItem,
   PdfDocumentInfo,
+  PdfEditCommitRequest,
+  PdfFormFieldInfo,
   PdfQuickSummary,
+  RecoveryDraftEnvelope,
   SafeSaveError,
   SafeSaveOutcome,
+  SavedSignatureItem,
   SourcePdfInput,
   SplitExecutionResult,
   SplitModeSpec,
@@ -342,6 +348,135 @@ export async function saveCompressedBatch(params: {
     mode: params.mode,
     outputDir: params.outputDir,
   });
+}
+
+// --- Milestone 5: Edit PDF, Signatures, Annotations, AcroForms & Crash Recovery ---
+
+export async function inspectPageEditableText(
+  path: string,
+  pageIndex: number,
+  password?: string
+): Promise<PageEditableTextReport> {
+  return invoke<PageEditableTextReport>('inspect_page_editable_text_cmd', {
+    path,
+    pageIndex,
+    password: password ?? null,
+  });
+}
+
+export async function sampleRegionBackground(
+  path: string,
+  pageIndex: number,
+  rect: NormalizedRect,
+  password?: string
+): Promise<string> {
+  return invoke<string>('sample_region_background_cmd', {
+    path,
+    pageIndex,
+    rect,
+    password: password ?? null,
+  });
+}
+
+export async function inspectPdfFormFields(
+  path: string,
+  password?: string
+): Promise<PdfFormFieldInfo[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<PdfFormFieldInfo[]>('inspect_pdf_form_fields_cmd', {
+    path,
+    password: password ?? null,
+  });
+}
+
+export async function listSavedSignatures(): Promise<SavedSignatureItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<SavedSignatureItem[]>('list_saved_signatures_cmd');
+}
+
+export async function saveSignatureDataUrl(
+  label: string,
+  pngDataUrl: string
+): Promise<SavedSignatureItem> {
+  return invoke<SavedSignatureItem>('save_signature_data_url_cmd', {
+    label,
+    pngDataUrl,
+  });
+}
+
+export async function importAndCleanSignatureImage(
+  label: string,
+  imagePath: string
+): Promise<SavedSignatureItem> {
+  return invoke<SavedSignatureItem>('import_and_clean_signature_image_cmd', {
+    label,
+    imagePath,
+  });
+}
+
+export async function deleteSavedSignature(id: string): Promise<void> {
+  await invoke('delete_saved_signature_cmd', { id });
+}
+
+export async function readLocalImageDataUrl(
+  imagePath: string
+): Promise<string> {
+  return invoke<string>('read_local_image_data_url_cmd', { imagePath });
+}
+
+export async function pickImageFile(
+  title = 'Select Image'
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await open({
+    multiple: false,
+    directory: false,
+    title,
+    filters: [
+      { name: 'Images (PNG, JPEG, WebP)', extensions: ['png', 'jpg', 'jpeg', 'webp'] },
+    ],
+  });
+  if (!selected || Array.isArray(selected)) return null;
+  return selected;
+}
+
+export async function commitPdfEdits(params: {
+  request: PdfEditCommitRequest;
+  destinationPath?: string;
+  replaceOriginalPath?: string;
+}): Promise<SafeSaveOutcome> {
+  return invoke<SafeSaveOutcome>('commit_pdf_edits_cmd', {
+    request: params.request,
+    destinationPath: params.destinationPath ?? null,
+    replaceOriginalPath: params.replaceOriginalPath ?? null,
+  });
+}
+
+export async function saveRecoveryDraft(
+  sourcePath: string,
+  isEncrypted: boolean,
+  draftJson: string
+): Promise<void> {
+  if (!isTauriRuntime() || isEncrypted) return;
+  await invoke('save_recovery_draft_cmd', {
+    sourcePath,
+    isEncrypted,
+    draftJson,
+  });
+}
+
+export async function loadRecoveryDraft(
+  sourcePath: string
+): Promise<RecoveryDraftEnvelope | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<RecoveryDraftEnvelope | null>('load_recovery_draft_cmd', {
+    sourcePath,
+  });
+}
+
+export async function clearRecoveryDraft(sourcePath: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('clear_recovery_draft_cmd', { sourcePath });
 }
 
 export function normalizeSaveError(err: unknown): SafeSaveError {

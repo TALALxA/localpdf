@@ -191,3 +191,153 @@ export interface CompressionAnalysisItem {
   reachedTarget: boolean;
   isEncrypted: boolean;
 }
+
+// --- Milestone 5: Edit PDF, Signatures, Annotations, AcroForms & Recovery ---
+
+export interface EditableTextSpan {
+  objectIndex: number;
+  text: string;
+  rect: NormalizedRect;
+  baselineXPts: number;
+  baselineYPts: number;
+  fontSizePts: number;
+  colorHex: string;
+  fontName: string;
+  isBold: boolean;
+  isItalic: boolean;
+  isSerif: boolean;
+  isMonospace: boolean;
+}
+
+export interface PageEditableTextReport {
+  pageIndex: number;
+  isScannedImagePage: boolean;
+  spans: EditableTextSpan[];
+}
+
+export interface SavedSignatureItem {
+  id: string;
+  label: string;
+  createdAtUnix: number;
+  pngDataUrl: string;
+}
+
+export interface PdfFormFieldInfo {
+  widgetId: string;
+  pageIndex: number;
+  annotationIndex: number;
+  fieldName: string;
+  fieldKind:
+    | 'text'
+    | 'multilineText'
+    | 'checkbox'
+    | 'radio'
+    | 'combo'
+    | 'list'
+    | string;
+  rect: NormalizedRect;
+  textValue: string;
+  checked: boolean;
+  options: string[];
+  readOnly: boolean;
+}
+
+export interface InPlaceTextEditOp {
+  pageIndex: number;
+  objectIndex: number;
+  originalText: string;
+  newText: string;
+  colorHex?: string | null;
+  fontSizePts?: number | null;
+}
+
+export interface AddedTextBoxOp {
+  pageIndex: number;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  text: string;
+  fontFamily: string;
+  fontSizePts: number;
+  colorHex: string;
+  bold: boolean;
+  italic: boolean;
+  coverBackgroundHex?: string | null;
+}
+
+export interface AddedImageOp {
+  pageIndex: number;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  imageSource: string;
+  rotationDegrees: number;
+}
+
+export type EditorAnnotationOp =
+  | {
+      kind: 'textMarkup';
+      pageIndex: number;
+      markupType: 'highlight' | 'underline' | 'strikeout';
+      left: number;
+      top: number;
+      width: number;
+      height: number;
+      colorHex: string;
+    }
+  | {
+      kind: 'stickyNote';
+      pageIndex: number;
+      left: number;
+      top: number;
+      contents: string;
+      colorHex: string;
+    }
+  | {
+      kind: 'freehandInk';
+      pageIndex: number;
+      points: [number, number][];
+      colorHex: string;
+      strokeWidthPts: number;
+    }
+  | {
+      kind: 'shape';
+      pageIndex: number;
+      shapeType: 'rectangle' | 'ellipse' | 'line' | 'arrow';
+      startX: number;
+      startY: number;
+      endX: number;
+      endY: number;
+      strokeColorHex: string;
+      fillColorHex?: string | null;
+      strokeWidthPts: number;
+    };
+
+export interface FormFieldUpdateOp {
+  pageIndex: number;
+  annotationIndex: number;
+  fieldName: string;
+  fieldKind: string;
+  textValue?: string | null;
+  checked?: boolean | null;
+}
+
+export interface PdfEditCommitRequest {
+  sourcePath: string;
+  password?: string | null;
+  inPlaceTextEdits: InPlaceTextEditOp[];
+  addedTexts: AddedTextBoxOp[];
+  addedImages: AddedImageOp[];
+  annotations: EditorAnnotationOp[];
+  formUpdates: FormFieldUpdateOp[];
+  flattenForms: boolean;
+}
+
+export interface RecoveryDraftEnvelope {
+  sourcePath: string;
+  fileFingerprint: string;
+  savedAtUnix: number;
+  draftJson: string;
+}

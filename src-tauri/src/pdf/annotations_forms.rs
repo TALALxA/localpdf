@@ -1,0 +1,1546 @@
+use crate::fs_safe::transaction::{
+    commit_pdf_bytes_safely, SafeSaveError, SafeSaveOutcome, SaveMode,
+};
+use crate::index::db::{compute_file_fingerprint, normalize_path_str};
+use crate::pdf::engine::PdfEngine;
+use crate::pdf::text_edit::{
+    apply_in_place_text_edits, parse_hex_color, FallbackFontLoader, FontFamilyCategory,
+    InPlaceTextEditOp,
+};
+use crate::pdf::viewer::NormalizedRect;
+use image::codecs::png::PngEncoder;
+use image::{ColorType, DynamicImage, ImageEncoder, Rgba, RgbaImage};
+use lopdf::xref::XrefType;
+use lopdf::{Document as LoDocument, Object};
+use pdfium_render::prelude::*;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+// ============================================================================
+// 1. Local Visual E-Signature Store & Paper-Background Transparency Cleaner
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedSignatureMeta {
+    pub id: String,
+    pub label: String,
+    pub created_at_unix: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedSignatureItem {
+    pub id: String,
+    pub label: String,
+    pub created_at_unix: i64,
+    /// Raw PNG bytes encoded as `data:image/png;base64,...` for instant offline rendering
+    pub png_data_url: String,
+}
+
+pub fn list_saved_signatures(signatures_dir: &Path) -> Result<Vec<SavedSignatureItem>, String> {
+    let manifest_path = signatures_dir.join("manifest.json");
+    if !manifest_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("Failed reading signatures manifest: {e}"))?;
+    let metas: Vec<SavedSignatureMeta> = serde_json::from_str(&raw).unwrap_or_default();
+
+    let mut out = Vec::new();
+    for m in metas {
+        let png_path = signatures_dir.join(format!("{}.png", m.id));
+        if let Ok(bytes) = fs::read(&png_path) {
+            if !bytes.is_empty() {
+                out.push(SavedSignatureItem {
+                    id: m.id,
+                    label: m.label,
+                    created_at_unix: m.created_at_unix,
+                    png_data_url: format!("data:image/png;base64,{}", encode_base64(&bytes)),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn save_signature_png(
+    signatures_dir: &Path,
+    label: &str,
+    png_bytes: &[u8],
+) -> Result<SavedSignatureItem, String> {
+    fs::create_dir_all(signatures_dir)
+        .map_err(|e| format!("Failed creating signatures folder: {e}"))?;
+
+    // Verify valid image & auto-crop excess transparent border
+    let img = image::load_from_memory(png_bytes)
+        .map_err(|e| format!("Invalid signature image data: {e}"))?;
+    let cropped_png = crop_and_encode_rgba_png(&img.to_rgba8())?;
+
+    let id = format!("sig_{}", Uuid::new_v4().simple());
+    let png_path = signatures_dir.join(format!("{id}.png"));
+    fs::write(&png_path, &cropped_png)
+        .map_err(|e| format!("Failed saving signature PNG: {e}"))?;
+
+    let manifest_path = signatures_dir.join("manifest.json");
+    let mut metas: Vec<SavedSignatureMeta> = if manifest_path.is_file() {
+        fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let now = unix_now_secs();
+    let clean_label = if label.trim().is_empty() {
+        "Signature".to_string()
+    } else {
+        label.trim().to_string()
+    };
+
+    metas.insert(
+        0,
+        SavedSignatureMeta {
+            id: id.clone(),
+            label: clean_label.clone(),
+            created_at_unix: now,
+        },
+    );
+
+    // Cap at 10 saved local signatures to keep picker clean
+    while metas.len() > 10 {
+        if let Some(removed) = metas.pop() {
+            let _ = fs::remove_file(signatures_dir.join(format!("{}.png", removed.id)));
+        }
+    }
+
+    let json = serde_json::to_string_pretty(&metas)
+        .map_err(|e| format!("Serialize manifest failed: {e}"))?;
+    fs::write(&manifest_path, json).map_err(|e| format!("Write manifest failed: {e}"))?;
+
+    Ok(SavedSignatureItem {
+        id,
+        label: clean_label,
+        created_at_unix: now,
+        png_data_url: format!("data:image/png;base64,{}", encode_base64(&cropped_png)),
+    })
+}
+
+pub fn delete_saved_signature(signatures_dir: &Path, id: &str) -> Result<(), String> {
+    let manifest_path = signatures_dir.join("manifest.json");
+    if manifest_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&manifest_path) {
+            let mut metas: Vec<SavedSignatureMeta> = serde_json::from_str(&raw).unwrap_or_default();
+            metas.retain(|m| m.id != id);
+            if let Ok(json) = serde_json::to_string_pretty(&metas) {
+                let _ = fs::write(&manifest_path, json);
+            }
+        }
+    }
+    let _ = fs::remove_file(signatures_dir.join(format!("{id}.png")));
+    Ok(())
+}
+
+/// Loads an uploaded photo/scan of a handwritten signature on paper, strips the
+/// white/light paper background into clean anti-aliased alpha transparency,
+/// tightly crops empty borders, and returns a `data:image/png;base64,...` URL + raw PNG bytes.
+pub fn clean_uploaded_signature_image_file(image_path: &Path) -> Result<Vec<u8>, String> {
+    let raw = fs::read(image_path)
+        .map_err(|e| format!("Failed reading signature image {:?}: {e}", image_path))?;
+    clean_signature_image_bytes(&raw)
+}
+
+pub fn clean_signature_image_bytes(raw_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let decoded = image::load_from_memory(raw_bytes)
+        .map_err(|e| format!("Unsupported signature image format: {e}"))?;
+    let mut rgba = decoded.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return Err("Signature image has empty dimensions.".to_string());
+    }
+
+    // Check if image ALREADY has a genuine transparent background
+    let total_px = (w as usize) * (h as usize);
+    let transparent_px = rgba.pixels().filter(|p| p.0[3] < 128).count();
+    let already_transparent = (transparent_px * 100) / total_px.max(1) >= 15;
+
+    if !already_transparent {
+        // Measure median border paper luminance
+        let mut border_lums: Vec<u8> = Vec::with_capacity(((w + h) * 2) as usize);
+        for x in 0..w {
+            border_lums.push(pixel_luminance(rgba.get_pixel(x, 0)));
+            border_lums.push(pixel_luminance(rgba.get_pixel(x, h - 1)));
+        }
+        for y in 0..h {
+            border_lums.push(pixel_luminance(rgba.get_pixel(0, y)));
+            border_lums.push(pixel_luminance(rgba.get_pixel(w - 1, y)));
+        }
+        border_lums.sort_unstable();
+        let paper_lum = border_lums
+            .get(border_lums.len() / 2)
+            .copied()
+            .unwrap_or(240) as f32;
+
+        let high_cut = (paper_lum * 0.88).max(150.0);
+        let low_cut = (high_cut - 48.0).max(85.0);
+
+        for px in rgba.pixels_mut() {
+            let lum = pixel_luminance(px) as f32;
+            if lum >= high_cut {
+                px.0[3] = 0;
+            } else if lum <= low_cut {
+                px.0[3] = 255;
+            } else {
+                let ratio = (high_cut - lum) / (high_cut - low_cut).max(1.0);
+                px.0[3] = (ratio.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+    }
+
+    crop_and_encode_rgba_png(&rgba)
+}
+
+fn pixel_luminance(p: &Rgba<u8>) -> u8 {
+    let r = p.0[0] as u32;
+    let g = p.0[1] as u32;
+    let b = p.0[2] as u32;
+    ((r * 299 + g * 587 + b * 114) / 1000) as u8
+}
+
+fn crop_and_encode_rgba_png(rgba: &RgbaImage) -> Result<Vec<u8>, String> {
+    let (w, h) = rgba.dimensions();
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+
+    for (x, y, p) in rgba.enumerate_pixels() {
+        if p.0[3] > 16 {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+
+    let cropped: RgbaImage = if min_x <= max_x && min_y <= max_y {
+        let pad = 6u32;
+        let x0 = min_x.saturating_sub(pad);
+        let y0 = min_y.saturating_sub(pad);
+        let x1 = (max_x + pad).min(w - 1);
+        let y1 = (max_y + pad).min(h - 1);
+        image::imageops::crop_imm(rgba, x0, y0, x1 - x0 + 1, y1 - y0 + 1).to_image()
+    } else {
+        rgba.clone()
+    };
+
+    let mut out = Vec::new();
+    PngEncoder::new(&mut out)
+        .write_image(
+            cropped.as_raw(),
+            cropped.width(),
+            cropped.height(),
+            ColorType::Rgba8.into(),
+        )
+        .map_err(|e| format!("PNG encode failed: {e}"))?;
+    Ok(out)
+}
+
+// ============================================================================
+// 2. Interactive AcroForm Inspection & Value Updates
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfFormFieldInfo {
+    pub widget_id: String,
+    pub page_index: u32,
+    pub annotation_index: u32,
+    pub field_name: String,
+    /// `"text"`, `"multilineText"`, `"checkbox"`, `"radio"`, `"combo"`, `"list"`
+    pub field_kind: String,
+    pub rect: NormalizedRect,
+    pub text_value: String,
+    pub checked: bool,
+    pub options: Vec<String>,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormFieldUpdateOp {
+    pub page_index: u32,
+    pub annotation_index: u32,
+    pub field_name: String,
+    pub field_kind: String,
+    pub text_value: Option<String>,
+    pub checked: Option<bool>,
+}
+
+pub fn inspect_pdf_form_fields(
+    pdf_engine: &PdfEngine,
+    pdf_path: &Path,
+    password: Option<String>,
+) -> Result<Vec<PdfFormFieldInfo>, String> {
+    if !pdf_path.is_file() {
+        return Err("PDF file does not exist.".to_string());
+    }
+    let zero_pwd: Option<Zeroizing<String>> =
+        password.filter(|s| !s.is_empty()).map(Zeroizing::new);
+
+    pdf_engine.with_pdfium(|pdfium| {
+        let pwd_ref = zero_pwd.as_ref().map(|z| z.as_str());
+        let doc = pdfium
+            .load_pdf_from_file(pdf_path, pwd_ref)
+            .map_err(|e| format!("Failed opening PDF for form inspection: {e}"))?;
+
+        let mut fields = Vec::new();
+
+        for (p_idx, page) in doc.pages().iter().enumerate() {
+            let page_w = page.width().value.max(1.0);
+            let page_h = page.height().value.max(1.0);
+
+            for (a_idx, annot) in page.annotations().iter().enumerate() {
+                let Some(field) = annot.as_form_field() else {
+                    continue;
+                };
+                let Ok(b) = annot.bounds() else {
+                    continue;
+                };
+
+                let left = (b.left().value / page_w).clamp(0.0, 1.0);
+                let right = (b.right().value / page_w).clamp(0.0, 1.0);
+                let top = (1.0 - (b.top().value / page_h)).clamp(0.0, 1.0);
+                let bottom = (1.0 - (b.bottom().value / page_h)).clamp(0.0, 1.0);
+
+                let rect = NormalizedRect {
+                    left,
+                    top,
+                    width: (right - left).max(0.01),
+                    height: (bottom - top).max(0.01),
+                };
+
+                let field_name = field.name().unwrap_or_default();
+                let read_only = field.is_read_only();
+
+                match field {
+                    PdfFormField::Text(tf) => {
+                        if tf.is_password() || tf.is_file_select() {
+                            continue;
+                        }
+                        fields.push(PdfFormFieldInfo {
+                            widget_id: format!("p{p_idx}_a{a_idx}"),
+                            page_index: p_idx as u32,
+                            annotation_index: a_idx as u32,
+                            field_name,
+                            field_kind: if tf.is_multiline() {
+                                "multilineText".to_string()
+                            } else {
+                                "text".to_string()
+                            },
+                            rect,
+                            text_value: tf.value().unwrap_or_default(),
+                            checked: false,
+                            options: Vec::new(),
+                            read_only,
+                        });
+                    }
+                    PdfFormField::Checkbox(cb) => {
+                        fields.push(PdfFormFieldInfo {
+                            widget_id: format!("p{p_idx}_a{a_idx}"),
+                            page_index: p_idx as u32,
+                            annotation_index: a_idx as u32,
+                            field_name,
+                            field_kind: "checkbox".to_string(),
+                            rect,
+                            text_value: String::new(),
+                            checked: cb.is_checked().unwrap_or(false),
+                            options: Vec::new(),
+                            read_only,
+                        });
+                    }
+                    PdfFormField::RadioButton(rb) => {
+                        fields.push(PdfFormFieldInfo {
+                            widget_id: format!("p{p_idx}_a{a_idx}"),
+                            page_index: p_idx as u32,
+                            annotation_index: a_idx as u32,
+                            field_name,
+                            field_kind: "radio".to_string(),
+                            rect,
+                            text_value: rb.group_value().unwrap_or_default(),
+                            checked: rb.is_checked().unwrap_or(false),
+                            options: Vec::new(),
+                            read_only,
+                        });
+                    }
+                    PdfFormField::ComboBox(combo) => {
+                        let opts: Vec<String> = combo
+                            .options()
+                            .iter()
+                            .filter_map(|o| o.label().cloned())
+                            .collect();
+                        fields.push(PdfFormFieldInfo {
+                            widget_id: format!("p{p_idx}_a{a_idx}"),
+                            page_index: p_idx as u32,
+                            annotation_index: a_idx as u32,
+                            field_name,
+                            field_kind: "combo".to_string(),
+                            rect,
+                            text_value: combo.value().unwrap_or_default(),
+                            checked: false,
+                            options: opts,
+                            read_only,
+                        });
+                    }
+                    PdfFormField::ListBox(lb) => {
+                        let opts: Vec<String> = lb
+                            .options()
+                            .iter()
+                            .filter_map(|o| o.label().cloned())
+                            .collect();
+                        fields.push(PdfFormFieldInfo {
+                            widget_id: format!("p{p_idx}_a{a_idx}"),
+                            page_index: p_idx as u32,
+                            annotation_index: a_idx as u32,
+                            field_name,
+                            field_kind: "list".to_string(),
+                            rect,
+                            text_value: lb.value().unwrap_or_default(),
+                            checked: false,
+                            options: opts,
+                            read_only,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        Ok(fields)
+    })
+}
+
+// ============================================================================
+// 3. Complete Edit PDF Operations & Atomic Commit Pipeline
+// ============================================================================
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddedTextBoxOp {
+    pub page_index: u32,
+    /// Top-left normalized `[0..1]` box on page
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub text: String,
+    pub font_family: String,
+    pub font_size_pts: f32,
+    pub color_hex: String,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    /// When `Some("#FFFFFF")` / sampled paper hex, draws an opaque mask behind the text
+    /// (**Cover & Text** mode for scanned pages & non-decomposable vector spans).
+    pub cover_background_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddedImageOp {
+    pub page_index: u32,
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+    /// Either a `data:image/...;base64,...` URL (for signatures / inline stamps) OR a local image file path
+    pub image_source: String,
+    #[serde(default)]
+    pub rotation_degrees: f32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum EditorAnnotationOp {
+    /// Highlight, Underline, or Strikethrough
+    #[serde(rename_all = "camelCase")]
+    TextMarkup {
+        page_index: u32,
+        /// `"highlight"`, `"underline"`, or `"strikeout"`
+        markup_type: String,
+        left: f32,
+        top: f32,
+        width: f32,
+        height: f32,
+        color_hex: String,
+    },
+    /// Standard PDF pop-up Sticky Note comment
+    #[serde(rename_all = "camelCase")]
+    StickyNote {
+        page_index: u32,
+        left: f32,
+        top: f32,
+        contents: String,
+        color_hex: String,
+    },
+    /// Smooth freehand ink polyline
+    #[serde(rename_all = "camelCase")]
+    FreehandInk {
+        page_index: u32,
+        /// Normalized `(x, y)` points in `[0.0..1.0]` top-left coordinates
+        points: Vec<(f32, f32)>,
+        color_hex: String,
+        stroke_width_pts: f32,
+    },
+    /// Rectangle, Ellipse, Line, or Arrow
+    #[serde(rename_all = "camelCase")]
+    Shape {
+        page_index: u32,
+        /// `"rectangle"`, `"ellipse"`, `"line"`, or `"arrow"`
+        shape_type: String,
+        start_x: f32,
+        start_y: f32,
+        end_x: f32,
+        end_y: f32,
+        stroke_color_hex: String,
+        fill_color_hex: Option<String>,
+        stroke_width_pts: f32,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfEditCommitRequest {
+    pub source_path: String,
+    pub password: Option<String>,
+    #[serde(default)]
+    pub in_place_text_edits: Vec<InPlaceTextEditOp>,
+    #[serde(default)]
+    pub added_texts: Vec<AddedTextBoxOp>,
+    #[serde(default)]
+    pub added_images: Vec<AddedImageOp>,
+    #[serde(default)]
+    pub annotations: Vec<EditorAnnotationOp>,
+    #[serde(default)]
+    pub form_updates: Vec<FormFieldUpdateOp>,
+    #[serde(default)]
+    pub flatten_forms: bool,
+}
+
+pub fn execute_commit_pdf_edits(
+    pdf_engine: &PdfEngine,
+    req: &PdfEditCommitRequest,
+    save_mode: SaveMode,
+) -> Result<SafeSaveOutcome, SafeSaveError> {
+    let src_path = Path::new(&req.source_path);
+    if !src_path.is_file() {
+        return Err(SafeSaveError::io_error("Source PDF does not exist on disk."));
+    }
+
+    let zero_pwd: Option<Zeroizing<String>> = req
+        .password
+        .clone()
+        .filter(|s| !s.is_empty())
+        .map(Zeroizing::new);
+
+    let bundled_fonts_dir = pdf_engine.bundled_fonts_dir();
+
+    // Pre-decode any added images / visual e-signatures before entering the PDFium lock
+    let mut decoded_added_images: Vec<(&AddedImageOp, DynamicImage)> =
+        Vec::with_capacity(req.added_images.len());
+    for img_op in &req.added_images {
+        let dyn_img = load_image_from_source(&img_op.image_source)
+            .map_err(SafeSaveError::io_error)?;
+        decoded_added_images.push((img_op, dyn_img));
+    }
+
+    // Step 1: Apply PDFium mutations (in-place text edits, cover+text, new text, images/signatures,
+    //         standard annotations, vector ink/shapes, Text & Checkbox AcroForm fields)
+    let (mut edited_bytes, page_count) = pdf_engine
+        .with_pdfium(|pdfium| {
+            let pwd_ref = zero_pwd.as_ref().map(|z| z.as_str());
+            let mut doc = pdfium
+                .load_pdf_from_file(src_path, pwd_ref)
+                .map_err(|e| format!("Failed opening PDF for editing: {e}"))?;
+
+            let total_pages = u32::from(doc.pages().len());
+            let mut font_loader = FallbackFontLoader::new(bundled_fonts_dir);
+
+            // 1A. Direct content-stream existing-text edits
+            apply_in_place_text_edits(&mut doc, &req.in_place_text_edits, &mut font_loader)?;
+
+            // 1B. Added free-text & Cover-and-Text boxes
+            for tb in &req.added_texts {
+                if tb.text.trim().is_empty() && tb.cover_background_hex.is_none() {
+                    continue;
+                }
+                apply_added_text_or_cover_box(&mut doc, tb, &mut font_loader)?;
+            }
+
+            // 1C. Added images & visual e-signatures (preserving full RGBA alpha `/SMask`)
+            for (img_op, dyn_img) in &decoded_added_images {
+                apply_added_image(&mut doc, img_op, dyn_img)?;
+            }
+
+            // 1D. Markup annotations (Highlight, Underline, Strikeout, Sticky Note) & vector Ink/Shapes
+            for annot_op in &req.annotations {
+                apply_annotation_or_vector_markup(&mut doc, annot_op)?;
+            }
+
+            // 1E. AcroForm Text & Checkbox updates directly via PDFium
+            for fu in &req.form_updates {
+                apply_pdfium_form_field_update(&mut doc, fu)?;
+            }
+
+            let bytes = doc
+                .save_to_bytes()
+                .map_err(|e| format!("Failed serializing edited PDF: {e}"))?;
+            Ok((bytes, total_pages))
+        })
+        .map_err(SafeSaveError::io_error)?;
+
+    // Step 2: Apply Choice (Combo/List) & Radio `/V` updates + `/NeedAppearances true` via `lopdf`
+    if !req.form_updates.is_empty() {
+        if let Ok(updated) = apply_lopdf_form_updates_and_need_appearances(&edited_bytes, &req.form_updates) {
+            edited_bytes = updated;
+        }
+    }
+
+    // Step 3: Optional form flattening (`page.flatten()`) via PDFium so portal uploads are permanent
+    if req.flatten_forms {
+        edited_bytes = pdf_engine
+            .with_pdfium(|pdfium| {
+                let mut doc = pdfium
+                    .load_pdf_from_byte_slice(&edited_bytes, None)
+                    .map_err(|e| format!("Failed reloading PDF for flattening: {e}"))?;
+                let count = doc.pages().len();
+                for idx in 0..count {
+                    if let Ok(mut page) = doc.pages_mut().get(idx) {
+                        let _ = page.flatten();
+                    }
+                }
+                doc.save_to_bytes()
+                    .map_err(|e| format!("Failed saving flattened PDF: {e}"))
+            })
+            .map_err(SafeSaveError::io_error)?;
+    }
+
+    // Step 4: Commit atomically (`.tmp` write + fsync + PDFium verify + lock check + Recycle Bin swap)
+    commit_pdf_bytes_safely(&edited_bytes, page_count, save_mode, pdf_engine)
+}
+
+fn apply_added_text_or_cover_box<'a>(
+    doc: &mut PdfDocument<'a>,
+    tb: &AddedTextBoxOp,
+    font_loader: &mut FallbackFontLoader,
+) -> Result<(), String> {
+    let page_u16 =
+        u16::try_from(tb.page_index).map_err(|_| "Page index overflow".to_string())?;
+    let (page_w, page_h) = {
+        let page = doc
+            .pages()
+            .get(page_u16)
+            .map_err(|e| format!("Failed accessing page {}: {e}", tb.page_index + 1))?;
+        (page.width().value.max(1.0), page.height().value.max(1.0))
+    };
+
+    let left_pts = tb.left * page_w;
+    let right_pts = (tb.left + tb.width) * page_w;
+    let top_pts = page_h * (1.0 - tb.top);
+    let bottom_pts = page_h * (1.0 - (tb.top + tb.height));
+
+    // Optional opaque background cover rectangle (Cover & Text mode)
+    if let Some(ref bg_hex) = tb.cover_background_hex {
+        let bg_color = parse_hex_color(bg_hex);
+        let rect = PdfRect::new_from_values(
+            bottom_pts.min(top_pts),
+            left_pts.min(right_pts),
+            top_pts.max(bottom_pts),
+            right_pts.max(left_pts),
+        );
+        let mut page = doc
+            .pages_mut()
+            .get(page_u16)
+            .map_err(|e| format!("Failed accessing page: {e}"))?;
+        page.objects_mut()
+            .create_path_object_rect(rect, None, None, Some(bg_color))
+            .map_err(|e| format!("Failed creating cover mask rectangle: {e}"))?;
+    }
+
+    if tb.text.trim().is_empty() {
+        return Ok(());
+    }
+
+    let category = FontFamilyCategory::from_ui_family(&tb.font_family);
+    let font_size = tb.font_size_pts.clamp(5.0, 144.0);
+    let text_color = parse_hex_color(&tb.color_hex);
+    let line_height = font_size * 1.24;
+
+    let lines: Vec<&str> = tb.text.lines().collect();
+    for (line_idx, raw_line) in lines.iter().enumerate() {
+        if raw_line.trim().is_empty() {
+            continue;
+        }
+        let tok = font_loader.resolve_font(doc, category, tb.bold, tb.italic, raw_line);
+        let mut text_obj = PdfPageTextObject::new(doc, *raw_line, tok, PdfPoints::new(font_size))
+            .map_err(|e| format!("Failed creating text object: {e}"))?;
+        let _ = text_obj.set_fill_color(text_color);
+
+        let baseline_x = left_pts + 2.0;
+        let baseline_y = top_pts - font_size - (line_idx as f32 * line_height);
+        text_obj
+            .translate(PdfPoints::new(baseline_x), PdfPoints::new(baseline_y))
+            .map_err(|e| format!("Failed positioning text line: {e}"))?;
+
+        let mut page = doc
+            .pages_mut()
+            .get(page_u16)
+            .map_err(|e| format!("Failed opening page for text insert: {e}"))?;
+        page.objects_mut()
+            .add_text_object(text_obj)
+            .map_err(|e| format!("Failed adding text object: {e}"))?;
+    }
+
+    Ok(())
+}
+
+fn apply_added_image<'a>(
+    doc: &mut PdfDocument<'a>,
+    img_op: &AddedImageOp,
+    dyn_img: &DynamicImage,
+) -> Result<(), String> {
+    let page_u16 =
+        u16::try_from(img_op.page_index).map_err(|_| "Page index overflow".to_string())?;
+    let mut page = doc
+        .pages_mut()
+        .get(page_u16)
+        .map_err(|e| format!("Failed opening page {}: {e}", img_op.page_index + 1))?;
+
+    let page_w = page.width().value.max(1.0);
+    let page_h = page.height().value.max(1.0);
+
+    let x_pts = img_op.left * page_w;
+    let w_pts = (img_op.width * page_w).max(4.0);
+    let h_pts = (img_op.height * page_h).max(4.0);
+    let y_bottom_pts = page_h * (1.0 - (img_op.top + img_op.height));
+
+    let rotated_cow;
+    let effective_img = if img_op.rotation_degrees.abs() > 0.5 {
+        let norm = (img_op.rotation_degrees.round() as i32).rem_euclid(360);
+        rotated_cow = match norm {
+            90 => Some(dyn_img.rotate90()),
+            180 => Some(dyn_img.rotate180()),
+            270 => Some(dyn_img.rotate270()),
+            _ => None,
+        };
+        rotated_cow.as_ref().unwrap_or(dyn_img)
+    } else {
+        dyn_img
+    };
+
+    page.objects_mut()
+        .create_image_object(
+            PdfPoints::new(x_pts),
+            PdfPoints::new(y_bottom_pts),
+            effective_img,
+            Some(PdfPoints::new(w_pts)),
+            Some(PdfPoints::new(h_pts)),
+        )
+        .map_err(|e| format!("Failed placing image/signature on page: {e}"))?;
+
+    Ok(())
+}
+
+fn apply_annotation_or_vector_markup<'a>(
+    doc: &mut PdfDocument<'a>,
+    op: &EditorAnnotationOp,
+) -> Result<(), String> {
+    match op {
+        EditorAnnotationOp::TextMarkup {
+            page_index,
+            markup_type,
+            left,
+            top,
+            width,
+            height,
+            color_hex,
+        } => {
+            let page_u16 =
+                u16::try_from(*page_index).map_err(|_| "Page index overflow".to_string())?;
+            let mut page = doc
+                .pages_mut()
+                .get(page_u16)
+                .map_err(|e| format!("Failed opening page: {e}"))?;
+            let page_w = page.width().value.max(1.0);
+            let page_h = page.height().value.max(1.0);
+
+            let l = left * page_w;
+            let r = (left + width) * page_w;
+            let t = page_h * (1.0 - top);
+            let b = page_h * (1.0 - (top + height));
+            let rect = PdfRect::new_from_values(b.min(t), l.min(r), t.max(b), r.max(l));
+            let quad = rect.to_quad_points();
+
+            let base_c = parse_hex_color(color_hex);
+
+            match markup_type.as_str() {
+                "underline" => {
+                    let mut annot = page
+                        .annotations_mut()
+                        .create_underline_annotation()
+                        .map_err(|e| format!("Underline annotation failed: {e}"))?;
+                    let _ = annot.set_stroke_color(base_c);
+                    let _ = annot.set_bounds(rect);
+                    let _ = annot
+                        .attachment_points_mut()
+                        .create_attachment_point_at_end(quad);
+                }
+                "strikeout" => {
+                    let mut annot = page
+                        .annotations_mut()
+                        .create_strikeout_annotation()
+                        .map_err(|e| format!("Strikeout annotation failed: {e}"))?;
+                    let _ = annot.set_stroke_color(base_c);
+                    let _ = annot.set_bounds(rect);
+                    let _ = annot
+                        .attachment_points_mut()
+                        .create_attachment_point_at_end(quad);
+                }
+                _ => {
+                    let hl_color = PdfColor::new(base_c.red(), base_c.green(), base_c.blue(), 105);
+                    let mut annot = page
+                        .annotations_mut()
+                        .create_highlight_annotation()
+                        .map_err(|e| format!("Highlight annotation failed: {e}"))?;
+                    let _ = annot.set_stroke_color(hl_color);
+                    let _ = annot.set_bounds(rect);
+                    let _ = annot
+                        .attachment_points_mut()
+                        .create_attachment_point_at_end(quad);
+                }
+            }
+        }
+        EditorAnnotationOp::StickyNote {
+            page_index,
+            left,
+            top,
+            contents,
+            color_hex,
+        } => {
+            let page_u16 =
+                u16::try_from(*page_index).map_err(|_| "Page index overflow".to_string())?;
+            let mut page = doc
+                .pages_mut()
+                .get(page_u16)
+                .map_err(|e| format!("Failed opening page: {e}"))?;
+            let page_w = page.width().value.max(1.0);
+            let page_h = page.height().value.max(1.0);
+
+            let x = left * page_w;
+            let y_top = page_h * (1.0 - top);
+            let note_size = 20.0f32;
+            let rect = PdfRect::new_from_values(y_top - note_size, x, y_top, x + note_size);
+            let c = parse_hex_color(color_hex);
+
+            let mut annot = page
+                .annotations_mut()
+                .create_text_annotation(contents)
+                .map_err(|e| format!("Sticky note creation failed: {e}"))?;
+            // NOTE: Never call `annot.set_fill_color` on FPDF_ANNOT_TEXT (`StickyNote`):
+            // FPDFAnnot_SetColor(InteriorColor) returns false on Text annotations, triggering an
+            // invalid `FPDF_ANNOTATION as FPDF_PAGEOBJECT` cast inside pdfium-render 0.8.37.
+            let _ = annot.set_stroke_color(c);
+            let _ = annot.set_bounds(rect);
+        }
+        EditorAnnotationOp::FreehandInk {
+            page_index,
+            points,
+            color_hex,
+            stroke_width_pts,
+        } => {
+            if points.len() < 2 {
+                return Ok(());
+            }
+            let page_u16 =
+                u16::try_from(*page_index).map_err(|_| "Page index overflow".to_string())?;
+            let (page_w, page_h) = {
+                let p = doc
+                    .pages()
+                    .get(page_u16)
+                    .map_err(|e| format!("Page error: {e}"))?;
+                (p.width().value.max(1.0), p.height().value.max(1.0))
+            };
+
+            let stroke_c = parse_hex_color(color_hex);
+            let sw = PdfPoints::new(stroke_width_pts.clamp(0.5, 24.0));
+            let (x0, y0) = (points[0].0 * page_w, page_h * (1.0 - points[0].1));
+
+            let mut path = PdfPagePathObject::new(
+                doc,
+                PdfPoints::new(x0),
+                PdfPoints::new(y0),
+                Some(stroke_c),
+                Some(sw),
+                None,
+            )
+            .map_err(|e| format!("Create ink path failed: {e}"))?;
+
+            for &(nx, ny) in &points[1..] {
+                let px = nx * page_w;
+                let py = page_h * (1.0 - ny);
+                let _ = path.line_to(PdfPoints::new(px), PdfPoints::new(py));
+            }
+
+            let mut page = doc
+                .pages_mut()
+                .get(page_u16)
+                .map_err(|e| format!("Page error: {e}"))?;
+            page.objects_mut()
+                .add_path_object(path)
+                .map_err(|e| format!("Add ink path failed: {e}"))?;
+        }
+        EditorAnnotationOp::Shape {
+            page_index,
+            shape_type,
+            start_x,
+            start_y,
+            end_x,
+            end_y,
+            stroke_color_hex,
+            fill_color_hex,
+            stroke_width_pts,
+        } => {
+            let page_u16 =
+                u16::try_from(*page_index).map_err(|_| "Page index overflow".to_string())?;
+            let mut page = doc
+                .pages_mut()
+                .get(page_u16)
+                .map_err(|e| format!("Page error: {e}"))?;
+            let page_w = page.width().value.max(1.0);
+            let page_h = page.height().value.max(1.0);
+
+            let x1 = start_x * page_w;
+            let y1 = page_h * (1.0 - start_y);
+            let x2 = end_x * page_w;
+            let y2 = page_h * (1.0 - end_y);
+
+            let stroke_c = parse_hex_color(stroke_color_hex);
+            let fill_c = fill_color_hex.as_deref().map(parse_hex_color);
+            let sw = PdfPoints::new(stroke_width_pts.clamp(0.5, 24.0));
+
+            match shape_type.as_str() {
+                "ellipse" => {
+                    let rect = PdfRect::new_from_values(
+                        y1.min(y2),
+                        x1.min(x2),
+                        y1.max(y2),
+                        x1.max(x2),
+                    );
+                    page.objects_mut()
+                        .create_path_object_ellipse(rect, Some(stroke_c), Some(sw), fill_c)
+                        .map_err(|e| format!("Ellipse shape failed: {e}"))?;
+                }
+                "line" => {
+                    page.objects_mut()
+                        .create_path_object_line(
+                            PdfPoints::new(x1),
+                            PdfPoints::new(y1),
+                            PdfPoints::new(x2),
+                            PdfPoints::new(y2),
+                            stroke_c,
+                            sw,
+                        )
+                        .map_err(|e| format!("Line shape failed: {e}"))?;
+                }
+                "arrow" => {
+                    page.objects_mut()
+                        .create_path_object_line(
+                            PdfPoints::new(x1),
+                            PdfPoints::new(y1),
+                            PdfPoints::new(x2),
+                            PdfPoints::new(y2),
+                            stroke_c,
+                            sw,
+                        )
+                        .map_err(|e| format!("Arrow shaft failed: {e}"))?;
+
+                    let dx = x2 - x1;
+                    let dy = y2 - y1;
+                    let len = (dx * dx + dy * dy).sqrt();
+                    if len > 2.0 {
+                        let angle = dy.atan2(dx);
+                        let head_len = (stroke_width_pts * 4.2).clamp(8.0, 22.0);
+                        let spread = 0.48f32;
+                        for sign in [-1.0f32, 1.0f32] {
+                            let wing_angle = angle + std::f32::consts::PI + sign * spread;
+                            let wx = x2 + head_len * wing_angle.cos();
+                            let wy = y2 + head_len * wing_angle.sin();
+                            let _ = page.objects_mut().create_path_object_line(
+                                PdfPoints::new(x2),
+                                PdfPoints::new(y2),
+                                PdfPoints::new(wx),
+                                PdfPoints::new(wy),
+                                stroke_c,
+                                sw,
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    let rect = PdfRect::new_from_values(
+                        y1.min(y2),
+                        x1.min(x2),
+                        y1.max(y2),
+                        x1.max(x2),
+                    );
+                    page.objects_mut()
+                        .create_path_object_rect(rect, Some(stroke_c), Some(sw), fill_c)
+                        .map_err(|e| format!("Rectangle shape failed: {e}"))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_pdfium_form_field_update<'a>(
+    doc: &mut PdfDocument<'a>,
+    fu: &FormFieldUpdateOp,
+) -> Result<(), String> {
+    let Ok(page_u16) = u16::try_from(fu.page_index) else {
+        return Ok(());
+    };
+    let Ok(mut page) = doc.pages_mut().get(page_u16) else {
+        return Ok(());
+    };
+    let Ok(mut annot) = page.annotations_mut().get(fu.annotation_index as usize) else {
+        return Ok(());
+    };
+    let Some(field) = annot.as_form_field_mut() else {
+        return Ok(());
+    };
+
+    match field {
+        PdfFormField::Text(tf) => {
+            if let Some(ref val) = fu.text_value {
+                let _ = tf.set_value(val);
+            }
+        }
+        PdfFormField::Checkbox(cb) => {
+            if let Some(checked) = fu.checked {
+                let _ = cb.set_checked(checked);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_lopdf_form_updates_and_need_appearances(
+    pdf_bytes: &[u8],
+    updates: &[FormFieldUpdateOp],
+) -> Result<Vec<u8>, String> {
+    let mut doc = LoDocument::load_mem(pdf_bytes)
+        .map_err(|e| format!("lopdf load form update failed: {e}"))?;
+
+    let choice_or_text_by_name: HashMap<&str, &FormFieldUpdateOp> = updates
+        .iter()
+        .filter(|u| !u.field_name.is_empty())
+        .map(|u| (u.field_name.as_str(), u))
+        .collect();
+
+    // Ensure `/AcroForm << /NeedAppearances true >>` so all viewers render updated values cleanly
+    if let Ok(cat) = doc.catalog() {
+        if let Ok(acro_ref) = cat.get(b"AcroForm").and_then(Object::as_reference) {
+            if let Ok(acro_dict) = doc.get_object_mut(acro_ref).and_then(Object::as_dict_mut) {
+                acro_dict.set("NeedAppearances", true);
+            }
+        }
+    }
+
+    if !choice_or_text_by_name.is_empty() {
+        let all_ids: Vec<_> = doc.objects.keys().copied().collect();
+        for oid in all_ids {
+            let matched_name: Option<String> = doc
+                .get_object(oid)
+                .and_then(Object::as_dict)
+                .ok()
+                .and_then(|d| d.get(b"T").ok())
+                .and_then(|t| t.as_str().ok())
+                .map(|b| String::from_utf8_lossy(b).into_owned());
+
+            if let Some(name) = matched_name {
+                if let Some(op) = choice_or_text_by_name.get(name.as_str()) {
+                    if matches!(op.field_kind.as_str(), "combo" | "list") {
+                        if let Some(ref val) = op.text_value {
+                            if let Ok(dict) = doc.get_object_mut(oid).and_then(Object::as_dict_mut)
+                            {
+                                dict.set("V", Object::string_literal(val.as_str()));
+                                dict.remove(b"AP");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Apply Radio Button selections directly via PDF 1.7 `/AP /N` state names (`/AS` + `/Parent /V`)
+    let page_ids: Vec<lopdf::ObjectId> = doc.get_pages().into_values().collect();
+    for op in updates
+        .iter()
+        .filter(|u| u.field_kind == "radio" && u.checked == Some(true))
+    {
+        let Some(&page_oid) = page_ids.get(op.page_index as usize) else {
+            continue;
+        };
+        let annot_oid = doc
+            .get_object(page_oid)
+            .and_then(Object::as_dict)
+            .ok()
+            .and_then(|d| d.get(b"Annots").ok())
+            .and_then(|a| match a {
+                Object::Reference(r) => doc.get_object(*r).ok(),
+                other => Some(other),
+            })
+            .and_then(|a| a.as_array().ok())
+            .and_then(|arr| arr.get(op.annotation_index as usize))
+            .and_then(|item| item.as_reference().ok());
+
+        let Some(widget_oid) = annot_oid else {
+            continue;
+        };
+
+        // Discover the widget's non-`/Off` appearance state name from `/AP /N`
+        let (on_name, parent_oid) = {
+            let Ok(wdict) = doc.get_object(widget_oid).and_then(Object::as_dict) else {
+                continue;
+            };
+            let parent = wdict.get(b"Parent").and_then(Object::as_reference).ok();
+            let ap_n_dict = wdict
+                .get(b"AP")
+                .ok()
+                .and_then(|ap| match ap {
+                    Object::Reference(r) => doc.get_object(*r).ok(),
+                    other => Some(other),
+                })
+                .and_then(|ap| ap.as_dict().ok())
+                .and_then(|apd| apd.get(b"N").ok())
+                .and_then(|n| match n {
+                    Object::Reference(r) => doc.get_object(*r).ok(),
+                    other => Some(other),
+                })
+                .and_then(|n| n.as_dict().ok());
+
+            let found_key = ap_n_dict
+                .and_then(|nd| {
+                    nd.iter()
+                        .map(|(k, _)| k.clone())
+                        .find(|k| k.as_slice() != b"Off")
+                })
+                .unwrap_or_else(|| b"Yes".to_vec());
+            (found_key, parent)
+        };
+
+        // Reset sibling widgets in the same radio group to `/Off`, then select `widget_oid`
+        if let Some(p_oid) = parent_oid {
+            let sibling_ids: Vec<lopdf::ObjectId> = doc
+                .get_object(p_oid)
+                .and_then(Object::as_dict)
+                .ok()
+                .and_then(|pd| pd.get(b"Kids").ok())
+                .and_then(|k| k.as_array().ok())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_reference().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            for sib in sibling_ids {
+                if let Ok(sdict) = doc.get_object_mut(sib).and_then(Object::as_dict_mut) {
+                    let state = if sib == widget_oid {
+                        on_name.clone()
+                    } else {
+                        b"Off".to_vec()
+                    };
+                    sdict.set("AS", Object::Name(state));
+                }
+            }
+            if let Ok(pdict) = doc.get_object_mut(p_oid).and_then(Object::as_dict_mut) {
+                pdict.set("V", Object::Name(on_name));
+            }
+        } else if let Ok(wdict) = doc.get_object_mut(widget_oid).and_then(Object::as_dict_mut) {
+            wdict.set("AS", Object::Name(on_name.clone()));
+            wdict.set("V", Object::Name(on_name));
+        }
+    }
+
+    doc.reference_table.cross_reference_type = XrefType::CrossReferenceTable;
+    for stale_key in [
+        b"Type".as_slice(),
+        b"W".as_slice(),
+        b"Index".as_slice(),
+        b"Filter".as_slice(),
+        b"DecodeParms".as_slice(),
+        b"Length".as_slice(),
+        b"Prev".as_slice(),
+    ] {
+        doc.trailer.remove(stale_key);
+    }
+
+    let mut out = Vec::with_capacity(pdf_bytes.len() + 512);
+    doc.save_to(&mut out)
+        .map_err(|e| format!("lopdf form save failed: {e}"))?;
+    Ok(out)
+}
+
+fn load_image_from_source(source: &str) -> Result<DynamicImage, String> {
+    let trimmed = source.trim();
+    if let Some(b64_idx) = trimmed.find(";base64,") {
+        let b64 = &trimmed[b64_idx + 8..];
+        let bytes = decode_base64(b64)?;
+        image::load_from_memory(&bytes)
+            .map_err(|e| format!("Failed decoding inline image/signature: {e}"))
+    } else {
+        let p = Path::new(trimmed);
+        let bytes = fs::read(p)
+            .map_err(|e| format!("Failed reading image file {:?}: {e}", p))?;
+        image::load_from_memory(&bytes)
+            .map_err(|e| format!("Unsupported image file {:?}: {e}", p))
+    }
+}
+
+// ============================================================================
+// 4. Crash-Recovery Draft Persistence (`%LOCALAPPDATA%\LocalPDF\recovery\`)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryDraftEnvelope {
+    pub source_path: String,
+    pub file_fingerprint: String,
+    pub saved_at_unix: i64,
+    pub draft_json: String,
+}
+
+fn recovery_file_for_path(recovery_dir: &Path, source_path: &Path) -> std::path::PathBuf {
+    let norm = normalize_path_str(source_path).to_ascii_lowercase();
+    let mut hasher = Sha256::new();
+    hasher.update(norm.as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    recovery_dir.join(format!("draft_{hex}.json"))
+}
+
+pub fn save_editor_recovery_draft(
+    recovery_dir: &Path,
+    source_path: &Path,
+    is_encrypted: bool,
+    draft_json: &str,
+) -> Result<(), String> {
+    // Privacy rule (SPEC.md 4.7.3): Never write crash-recovery disk journals for encrypted PDFs
+    if is_encrypted || !source_path.is_file() {
+        return Ok(());
+    }
+    fs::create_dir_all(recovery_dir)
+        .map_err(|e| format!("Failed creating recovery folder: {e}"))?;
+
+    let fp = compute_file_fingerprint(source_path)?;
+    let env = RecoveryDraftEnvelope {
+        source_path: normalize_path_str(source_path),
+        file_fingerprint: fp,
+        saved_at_unix: unix_now_secs(),
+        draft_json: draft_json.to_string(),
+    };
+    let serialized = serde_json::to_string(&env)
+        .map_err(|e| format!("Failed serializing recovery draft: {e}"))?;
+
+    let target = recovery_file_for_path(recovery_dir, source_path);
+    let tmp = target.with_extension("json.tmp");
+    fs::write(&tmp, serialized.as_bytes())
+        .map_err(|e| format!("Failed writing recovery temp file: {e}"))?;
+    fs::rename(&tmp, &target)
+        .map_err(|e| format!("Failed finalizing recovery draft: {e}"))?;
+    Ok(())
+}
+
+pub fn load_editor_recovery_draft(
+    recovery_dir: &Path,
+    source_path: &Path,
+) -> Option<RecoveryDraftEnvelope> {
+    if !source_path.is_file() {
+        return None;
+    }
+    let target = recovery_file_for_path(recovery_dir, source_path);
+    let raw = fs::read_to_string(&target).ok()?;
+    let env: RecoveryDraftEnvelope = serde_json::from_str(&raw).ok()?;
+    let current_fp = compute_file_fingerprint(source_path).ok()?;
+
+    if env.file_fingerprint == current_fp {
+        Some(env)
+    } else {
+        // Source file changed on disk since draft was recorded -> discard stale draft
+        let _ = fs::remove_file(&target);
+        None
+    }
+}
+
+pub fn clear_editor_recovery_draft(recovery_dir: &Path, source_path: &Path) {
+    let target = recovery_file_for_path(recovery_dir, source_path);
+    let _ = fs::remove_file(target);
+}
+
+// ============================================================================
+// Minimal zero-dependency RFC 4648 Base64 helpers (for local signature data URLs)
+// ============================================================================
+
+const B64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn encode_base64(input: &[u8]) -> String {
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+
+        out.push(B64_ALPHABET[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(B64_ALPHABET[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64_ALPHABET[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_ALPHABET[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut table = [255u8; 256];
+    for (i, &ch) in B64_ALPHABET.iter().enumerate() {
+        table[ch as usize] = i as u8;
+    }
+
+    let filtered: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
+        .collect();
+
+    let mut out = Vec::with_capacity((filtered.len() * 3) / 4);
+    for chunk in filtered.chunks(4) {
+        if chunk.len() < 2 {
+            break;
+        }
+        let v0 = table[chunk[0] as usize];
+        let v1 = table[chunk[1] as usize];
+        if v0 == 255 || v1 == 255 {
+            return Err("Invalid base64 byte.".to_string());
+        }
+        out.push((v0 << 2) | (v1 >> 4));
+        if chunk.len() > 2 {
+            let v2 = table[chunk[2] as usize];
+            if v2 == 255 {
+                return Err("Invalid base64 byte.".to_string());
+            }
+            out.push((v1 << 4) | (v2 >> 2));
+            if chunk.len() > 3 {
+                let v3 = table[chunk[3] as usize];
+                if v3 == 255 {
+                    return Err("Invalid base64 byte.".to_string());
+                }
+                out.push((v2 << 6) | v3);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edits_existing_text_with_subset_fallback_places_transparent_signature_and_annotations() {
+        let engine = PdfEngine::discover(None, None);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src_pdf = tmp.path().join("draft_contract.pdf");
+        let sig_dir = tmp.path().join("sigs");
+        let rec_dir = tmp.path().join("recovery");
+
+        // 1. Create a PDF with existing text "Invoice #104 — Status: Unpaid"
+        engine
+            .with_pdfium(|pdfium| {
+                let mut doc = pdfium.create_new_pdf().map_err(|e| e.to_string())?;
+                let mut page = doc
+                    .pages_mut()
+                    .create_page_at_end(PdfPagePaperSize::a4())
+                    .map_err(|e| e.to_string())?;
+                let font = doc.fonts_mut().helvetica();
+                let mut txt = PdfPageTextObject::new(
+                    &doc,
+                    "Invoice #104 - Status: Unpaid",
+                    font,
+                    PdfPoints::new(14.0),
+                )
+                .map_err(|e| e.to_string())?;
+                txt.translate(PdfPoints::new(72.0), PdfPoints::new(720.0))
+                    .map_err(|e| e.to_string())?;
+                page.objects_mut()
+                    .add_text_object(txt)
+                    .map_err(|e| e.to_string())?;
+                doc.save_to_file(&src_pdf).map_err(|e| e.to_string())
+            })
+            .expect("create contract");
+
+        // 2. Inspect editable text spans
+        let report = crate::pdf::text_edit::inspect_page_editable_text(&engine, &src_pdf, 0, None)
+            .expect("inspect spans");
+        assert!(!report.is_scanned_image_page);
+        assert_eq!(report.spans.len(), 1);
+        assert!(report.spans[0].text.contains("Unpaid"));
+
+        // 3. Test paper-background signature cleaner on synthetic dark ink over white paper
+        let mut paper_sig = RgbaImage::from_pixel(120, 50, Rgba([250, 248, 245, 255]));
+        for x in 20..100 {
+            paper_sig.put_pixel(x, 25, Rgba([15, 25, 95, 255]));
+            paper_sig.put_pixel(x, 26, Rgba([15, 25, 95, 255]));
+        }
+        let mut raw_sig_png = Vec::new();
+        PngEncoder::new(&mut raw_sig_png)
+            .write_image(paper_sig.as_raw(), 120, 50, ColorType::Rgba8.into())
+            .unwrap();
+
+        let cleaned_png = clean_signature_image_bytes(&raw_sig_png).expect("clean sig bg");
+        let saved_sig =
+            save_signature_png(&sig_dir, "My Signature", &cleaned_png).expect("save sig");
+        assert!(saved_sig.png_data_url.starts_with("data:image/png;base64,"));
+
+        // 4. Test crash-recovery draft save/load/privacy guard
+        save_editor_recovery_draft(&rec_dir, &src_pdf, false, r#"{"ops":1}"#).expect("save draft");
+        assert!(load_editor_recovery_draft(&rec_dir, &src_pdf).is_some());
+        clear_editor_recovery_draft(&rec_dir, &src_pdf);
+        assert!(load_editor_recovery_draft(&rec_dir, &src_pdf).is_none());
+
+        // 5. Execute full edit commit: replace existing text with brand-new characters ("PAID #999"),
+        //    add new text box, stamp transparent signature, add Highlight + StickyNote + Arrow!
+        let edited_out = tmp.path().join("draft_contract_edited.pdf");
+        let req = PdfEditCommitRequest {
+            source_path: src_pdf.to_string_lossy().into_owned(),
+            password: None,
+            in_place_text_edits: vec![InPlaceTextEditOp {
+                page_index: 0,
+                object_index: report.spans[0].object_index,
+                original_text: report.spans[0].text.clone(),
+                new_text: "Invoice #999 - Status: PAID IN FULL".to_string(),
+                color_hex: Some("#047857".to_string()),
+                font_size_pts: Some(15.0),
+            }],
+            added_texts: vec![AddedTextBoxOp {
+                page_index: 0,
+                left: 0.12,
+                top: 0.25,
+                width: 0.4,
+                height: 0.08,
+                text: "Approved by Finance Department".to_string(),
+                font_family: "sans".to_string(),
+                font_size_pts: 12.0,
+                color_hex: "#1E293B".to_string(),
+                bold: true,
+                italic: false,
+                cover_background_hex: None,
+            }],
+            added_images: vec![AddedImageOp {
+                page_index: 0,
+                left: 0.12,
+                top: 0.40,
+                width: 0.25,
+                height: 0.08,
+                image_source: saved_sig.png_data_url,
+                rotation_degrees: 0.0,
+            }],
+            annotations: vec![
+                EditorAnnotationOp::TextMarkup {
+                    page_index: 0,
+                    markup_type: "highlight".to_string(),
+                    left: 0.12,
+                    top: 0.12,
+                    width: 0.35,
+                    height: 0.03,
+                    color_hex: "#FACC15".to_string(),
+                },
+                EditorAnnotationOp::StickyNote {
+                    page_index: 0,
+                    left: 0.75,
+                    top: 0.15,
+                    contents: "Verified offline receipt".to_string(),
+                    color_hex: "#F59E0B".to_string(),
+                },
+                EditorAnnotationOp::Shape {
+                    page_index: 0,
+                    shape_type: "arrow".to_string(),
+                    start_x: 0.5,
+                    start_y: 0.45,
+                    end_x: 0.38,
+                    end_y: 0.44,
+                    stroke_color_hex: "#E11D48".to_string(),
+                    fill_color_hex: None,
+                    stroke_width_pts: 2.0,
+                },
+            ],
+            form_updates: vec![],
+            flatten_forms: false,
+        };
+
+        let outcome = execute_commit_pdf_edits(
+            &engine,
+            &req,
+            SaveMode::SaveAsCopy {
+                destination_path: edited_out.clone(),
+            },
+        )
+        .expect("commit full pdf edits");
+        assert_eq!(outcome.page_count, 1);
+
+        // Verify old text "Unpaid" is GONE from PDF stream and new text "PAID IN FULL" + "Approved by Finance" are searchable!
+        assert!(engine
+            .search_in_document(&edited_out, "Unpaid", None)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            engine
+                .search_in_document(&edited_out, "PAID IN FULL", None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            engine
+                .search_in_document(&edited_out, "Approved by Finance", None)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}

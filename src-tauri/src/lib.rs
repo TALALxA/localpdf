@@ -22,6 +22,8 @@ pub struct AppState {
     pub indexer: Arc<LibraryIndexer>,
     pub compression_cache: Arc<CompressionPreviewCache>,
     pub thumbnails_dir: PathBuf,
+    pub signatures_dir: PathBuf,
+    pub recovery_dir: PathBuf,
     pub startup_open_pdf: Mutex<Option<String>>,
 }
 
@@ -56,6 +58,8 @@ pub fn run() {
 
             let data_dir = settings.data_dir().to_path_buf();
             let thumbnails_dir = data_dir.join("thumbnails");
+            let signatures_dir = data_dir.join("signatures");
+            let recovery_dir = data_dir.join("recovery");
             let db_path = data_dir.join("index.db");
 
             let db = Arc::new(
@@ -83,6 +87,8 @@ pub fn run() {
                 indexer,
                 compression_cache: Arc::new(CompressionPreviewCache::new(32)),
                 thumbnails_dir,
+                signatures_dir,
+                recovery_dir,
                 startup_open_pdf: Mutex::new(startup_pdf),
             });
 
@@ -117,6 +123,18 @@ pub fn run() {
             commands::render_compressed_preview_page_png,
             commands::save_compressed_single_cmd,
             commands::save_compressed_batch_cmd,
+            commands::inspect_page_editable_text_cmd,
+            commands::sample_region_background_cmd,
+            commands::inspect_pdf_form_fields_cmd,
+            commands::list_saved_signatures_cmd,
+            commands::save_signature_data_url_cmd,
+            commands::import_and_clean_signature_image_cmd,
+            commands::delete_saved_signature_cmd,
+            commands::read_local_image_data_url_cmd,
+            commands::commit_pdf_edits_cmd,
+            commands::save_recovery_draft_cmd,
+            commands::load_recovery_draft_cmd,
+            commands::clear_recovery_draft_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LocalPDF Tauri application");

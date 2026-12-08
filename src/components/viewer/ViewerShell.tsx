@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { save } from '@tauri-apps/plugin-dialog';
 import {
   ArrowLeft,
   BookOpen,
+  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -16,14 +18,22 @@ import {
   Maximize2,
   Minus,
   Plus,
+  Save,
   Scissors,
   Search,
   X,
 } from 'lucide-react';
-import { renderPdfPageBlobUrl, searchInPdf } from '../../lib/ipc';
+import {
+  commitPdfEdits,
+  inspectPdfFormFields,
+  renderPdfPageBlobUrl,
+  searchInPdf,
+} from '../../lib/ipc';
 import type {
+  FormFieldUpdateOp,
   InDocSearchMatch,
   PdfBookmarkNode,
+  PdfFormFieldInfo,
   PdfPageDimension,
 } from '../../lib/types';
 import { useAppStore } from '../../stores/appStore';
@@ -43,6 +53,12 @@ interface PdfPageSlotProps {
   scrollRootRef: React.RefObject<HTMLDivElement | null>;
   pageMatches: PageSearchOverlayMatch[];
   activeGlobalMatchIndex: number;
+  pageFormFields: PdfFormFieldInfo[];
+  formValues: Record<string, { textValue: string; checked: boolean }>;
+  onUpdateFormField: (
+    field: PdfFormFieldInfo,
+    next: { textValue: string; checked: boolean }
+  ) => void;
   registerPageEl: (pageIndex: number, el: HTMLDivElement | null) => void;
   onPageVisible: (pageIndex: number) => void;
 }
@@ -56,6 +72,9 @@ function PdfPageSlot({
   scrollRootRef,
   pageMatches,
   activeGlobalMatchIndex,
+  pageFormFields,
+  formValues,
+  onUpdateFormField,
   registerPageEl,
   onPageVisible,
 }: PdfPageSlotProps) {
@@ -200,6 +219,100 @@ function PdfPageSlot({
             }`}
           />
         ));
+      })}
+
+      {/* Interactive AcroForm Widgets directly inside Viewer */}
+      {pageFormFields.map((field) => {
+        const state = formValues[field.widgetId] ?? {
+          textValue: field.textValue,
+          checked: field.checked,
+        };
+        return (
+          <div
+            key={field.widgetId}
+            style={{
+              left: `${field.rect.left * 100}%`,
+              top: `${field.rect.top * 100}%`,
+              width: `${field.rect.width * 100}%`,
+              height: `${field.rect.height * 100}%`,
+            }}
+            title={field.fieldName || 'Interactive form field'}
+            className="absolute z-15 bg-sky-500/10 hover:bg-sky-500/18 ring-1 ring-sky-500/40 focus-within:ring-2 focus-within:ring-rose-500 focus-within:bg-white/95 rounded-[2px] flex items-center"
+          >
+            {field.fieldKind === 'checkbox' ? (
+              <input
+                type="checkbox"
+                disabled={field.readOnly}
+                checked={state.checked}
+                onChange={(e) =>
+                  onUpdateFormField(field, {
+                    ...state,
+                    checked: e.target.checked,
+                  })
+                }
+                className="w-full h-full accent-rose-600 cursor-pointer m-0"
+              />
+            ) : field.fieldKind === 'radio' ? (
+              <input
+                type="radio"
+                disabled={field.readOnly}
+                name={`viewer_radio_${field.fieldName}`}
+                checked={state.checked}
+                onChange={() =>
+                  onUpdateFormField(field, {
+                    ...state,
+                    checked: true,
+                  })
+                }
+                className="w-full h-full accent-rose-600 cursor-pointer m-0"
+              />
+            ) : field.fieldKind === 'combo' || field.fieldKind === 'list' ? (
+              <select
+                disabled={field.readOnly}
+                value={state.textValue}
+                onChange={(e) =>
+                  onUpdateFormField(field, {
+                    ...state,
+                    textValue: e.target.value,
+                  })
+                }
+                className="w-full h-full text-xs px-1 bg-transparent text-slate-900 focus:outline-none"
+              >
+                <option value="">—</option>
+                {field.options.map((opt) => (
+                  <option key={opt} value={opt}>
+                    {opt}
+                  </option>
+                ))}
+              </select>
+            ) : field.fieldKind === 'multilineText' ? (
+              <textarea
+                disabled={field.readOnly}
+                value={state.textValue}
+                onChange={(e) =>
+                  onUpdateFormField(field, {
+                    ...state,
+                    textValue: e.target.value,
+                  })
+                }
+                className="w-full h-full p-1 text-xs bg-transparent text-slate-900 resize-none focus:outline-none"
+              />
+            ) : (
+              <input
+                type="text"
+                disabled={field.readOnly}
+                value={state.textValue}
+                onChange={(e) =>
+                  onUpdateFormField(field, {
+                    ...state,
+                    textValue: e.target.value,
+                  })
+                }
+                className="w-full h-full px-1 text-xs bg-transparent text-slate-900 focus:outline-none"
+              />
+            )}
+          </div>
+        );
       })}
     </div>
   );
@@ -374,6 +487,18 @@ export function ViewerShell() {
   const [activeMatchIdx, setActiveMatchIdx] = useState(0);
   const [findSearching, setFindSearching] = useState(false);
 
+  // Direct in-viewer AcroForm state
+  const [formFields, setFormFields] = useState<PdfFormFieldInfo[]>([]);
+  const [initialFormValues, setInitialFormValues] = useState<
+    Record<string, { textValue: string; checked: boolean }>
+  >({});
+  const [formValues, setFormValues] = useState<
+    Record<string, { textValue: string; checked: boolean }>
+  >({});
+  const [flattenOnViewerSave, setFlattenOnViewerSave] = useState(false);
+  const [savingFilledForm, setSavingFilledForm] = useState(false);
+  const [savedFormNotice, setSavedFormNotice] = useState<string | null>(null);
+
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const pageElementsRef = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -446,6 +571,133 @@ export function ViewerShell() {
     viewerInitialSearch,
     scrollToPage,
   ]);
+
+  // Inspect AcroForm fields when opening a document in Viewer
+  useEffect(() => {
+    setSavedFormNotice(null);
+    if (!viewerDoc || viewerDoc.needsPassword || viewerDoc.errorMessage) {
+      setFormFields([]);
+      setInitialFormValues({});
+      setFormValues({});
+      return;
+    }
+    let cancelled = false;
+    inspectPdfFormFields(viewerDoc.path, viewerPasswordMemory)
+      .then((fields) => {
+        if (cancelled) return;
+        setFormFields(fields);
+        const init: Record<string, { textValue: string; checked: boolean }> = {};
+        for (const f of fields) {
+          init[f.widgetId] = { textValue: f.textValue, checked: f.checked };
+        }
+        setInitialFormValues(init);
+        setFormValues(init);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setFormFields([]);
+          setInitialFormValues({});
+          setFormValues({});
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [viewerDoc?.path, viewerDoc?.needsPassword, viewerDoc?.errorMessage, viewerPasswordMemory]);
+
+  const handleUpdateViewerFormField = useCallback(
+    (
+      field: PdfFormFieldInfo,
+      next: { textValue: string; checked: boolean }
+    ) => {
+      setFormValues((prev) => {
+        const updated = { ...prev };
+        if (field.fieldKind === 'radio' && next.checked) {
+          for (const f of formFields) {
+            if (f.fieldKind === 'radio' && f.fieldName === field.fieldName) {
+              updated[f.widgetId] = {
+                textValue: f.textValue,
+                checked: f.widgetId === field.widgetId,
+              };
+            }
+          }
+        } else {
+          updated[field.widgetId] = next;
+        }
+        return updated;
+      });
+    },
+    [formFields]
+  );
+
+  const formFieldsByPage = useMemo(() => {
+    const map = new Map<number, PdfFormFieldInfo[]>();
+    for (const f of formFields) {
+      const list = map.get(f.pageIndex) ?? [];
+      list.push(f);
+      map.set(f.pageIndex, list);
+    }
+    return map;
+  }, [formFields]);
+
+  const modifiedFormUpdates = useMemo(() => {
+    const updates: FormFieldUpdateOp[] = [];
+    for (const f of formFields) {
+      const cur = formValues[f.widgetId];
+      const base = initialFormValues[f.widgetId];
+      if (!cur || !base) continue;
+      if (cur.textValue !== base.textValue || cur.checked !== base.checked) {
+        updates.push({
+          pageIndex: f.pageIndex,
+          annotationIndex: f.annotationIndex,
+          fieldName: f.fieldName,
+          fieldKind: f.fieldKind,
+          textValue: cur.textValue,
+          checked: cur.checked,
+        });
+      }
+    }
+    return updates;
+  }, [formFields, formValues, initialFormValues]);
+
+  const handleSaveFilledFormCopy = async () => {
+    if (!viewerDoc || modifiedFormUpdates.length === 0) return;
+    const dot = viewerDoc.path.lastIndexOf('.');
+    const defaultPath =
+      dot > 0
+        ? `${viewerDoc.path.slice(0, dot)}_filled.pdf`
+        : `${viewerDoc.path}_filled.pdf`;
+
+    const dest = await save({
+      title: 'Save Filled Form PDF Copy',
+      defaultPath,
+      filters: [{ name: 'PDF Document', extensions: ['pdf'] }],
+    });
+    if (!dest) return;
+
+    setSavingFilledForm(true);
+    try {
+      const outcome = await commitPdfEdits({
+        request: {
+          sourcePath: viewerDoc.path,
+          password: viewerPasswordMemory ?? null,
+          inPlaceTextEdits: [],
+          addedTexts: [],
+          addedImages: [],
+          annotations: [],
+          formUpdates: modifiedFormUpdates,
+          flattenForms: flattenOnViewerSave,
+        },
+        destinationPath: dest,
+      });
+      setSavedFormNotice(`Saved filled form copy to ${outcome.savedPath}`);
+      setInitialFormValues(formValues);
+    } catch (err) {
+      setSavedFormNotice(`Could not save form: ${String(err)}`);
+    } finally {
+      setSavingFilledForm(false);
+    }
+  };
 
   // Keyboard shortcuts inside Viewer: Ctrl+F & Ctrl+MouseWheel zoom
   useEffect(() => {
@@ -835,6 +1087,56 @@ export function ViewerShell() {
         </div>
       )}
 
+      {/* Minimal Conditional AcroForm Save Bar (only shown when form fields are modified or just saved) */}
+      {(modifiedFormUpdates.length > 0 || savedFormNotice) && (
+        <div className="px-4 py-2 bg-sky-500/10 border-b border-sky-500/25 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+          {modifiedFormUpdates.length > 0 ? (
+            <>
+              <span className="text-slate-800 dark:text-zinc-200 font-medium">
+                {modifiedFormUpdates.length} form field
+                {modifiedFormUpdates.length === 1 ? '' : 's'} modified
+              </span>
+              <div className="flex items-center gap-3">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer text-slate-700 dark:text-zinc-200">
+                  <input
+                    type="checkbox"
+                    checked={flattenOnViewerSave}
+                    onChange={(e) => setFlattenOnViewerSave(e.target.checked)}
+                    className="rounded accent-rose-600"
+                  />
+                  <span>Flatten fields</span>
+                </label>
+                <button
+                  type="button"
+                  disabled={savingFilledForm}
+                  onClick={handleSaveFilledFormCopy}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg font-semibold bg-rose-600 hover:bg-rose-700 text-white"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>
+                    {savingFilledForm ? 'Saving...' : 'Save Filled Copy...'}
+                  </span>
+                </button>
+              </div>
+            </>
+          ) : (
+            <div className="w-full flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-300 font-medium truncate">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{savedFormNotice}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setSavedFormNotice(null)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Main Body: Left Thumbnails/Bookmarks Drawer + Continuous High-DPI Canvas */}
       <div className="flex-1 flex overflow-hidden">
         {drawerOpen && !viewerDoc.needsPassword && totalPages > 0 && (
@@ -976,6 +1278,9 @@ export function ViewerShell() {
                     scrollRootRef={scrollContainerRef}
                     pageMatches={matchesByPage.get(p.pageIndex) ?? []}
                     activeGlobalMatchIndex={activeMatchIdx}
+                    pageFormFields={formFieldsByPage.get(p.pageIndex) ?? []}
+                    formValues={formValues}
+                    onUpdateFormField={handleUpdateViewerFormField}
                     registerPageEl={registerPageEl}
                     onPageVisible={handleVisiblePageChange}
                   />

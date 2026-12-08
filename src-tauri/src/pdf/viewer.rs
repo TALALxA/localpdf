@@ -43,7 +43,7 @@ pub struct PdfDocumentInfo {
 }
 
 /// Top-left normalized `[0.0, 1.0]` rectangle relative to a rendered page's width & height.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NormalizedRect {
     pub left: f32,

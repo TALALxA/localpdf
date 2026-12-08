@@ -58,6 +58,26 @@ impl PdfEngine {
             .unwrap_or_else(|| "pdfium.dll not found (run scripts/setup-pdfium.ps1)".to_string())
     }
 
+    pub fn bundled_fonts_dir(&self) -> Option<PathBuf> {
+        if let Some(dir) = self
+            .dll_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|d| d.join("fonts"))
+            .filter(|d| d.is_dir())
+        {
+            return Some(dir);
+        }
+        let manifest_fonts = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("fonts");
+        if manifest_fonts.is_dir() {
+            Some(manifest_fonts)
+        } else {
+            None
+        }
+    }
+
     /// Verifies that `pdfium.dll` can be dynamically bound cleanly.
     pub fn verify_available(&self) -> bool {
         let _guard = PDFIUM_GLOBAL_LOCK
