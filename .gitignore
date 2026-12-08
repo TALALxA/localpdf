@@ -1,0 +1,36 @@
+# Node / Frontend
+node_modules/
+dist/
+dist-ssr/
+*.local
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Rust / Tauri build outputs
+src-tauri/target/
+src-tauri/gen/
+src-tauri/WixTools/
+
+# Fetched native binary (downloaded & SHA-256 verified via scripts/setup-pdfium.ps1)
+src-tauri/resources/pdfium.dll
+
+# Portable mode & local runtime state
+data/
+portable.marker
+
+# Environment & temporary files
+.env
+.env.*
+*.tmp
+*.bak
+*.log
+
+# OS / Editor metadata
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
