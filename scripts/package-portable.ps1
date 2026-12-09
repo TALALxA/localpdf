@@ -18,7 +18,7 @@ if ((Test-Path $CargoBin) -and ($env:PATH -notlike "*$CargoBin*")) {
 if (-not $SkipBuild) {
     Push-Location $RepoRoot
     try {
-        Write-Host "[package-portable] Running full Tauri Windows release build (NSIS + MSI)..." -ForegroundColor Cyan
+        Write-Host "[package-portable] Running Tauri Windows release build (NSIS + MSI)..." -ForegroundColor Cyan
         & npm run tauri:build
         if ($LASTEXITCODE -ne 0) {
             throw "tauri:build failed with exit code $LASTEXITCODE"
@@ -59,28 +59,16 @@ if (Test-Path $ZipPath) {
     Remove-Item -Path $ZipPath -Force
 }
 
-New-Item -ItemType Directory -Force -Path (Join-Path $StageDir 'resources\fonts') | Out-Null
+New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
-# 1. Copy stripped release executable as LocalPDF.exe
+# 1. Copy stripped release executable and pdfium.dll side by side (no resources\ subfolder needed)
 Copy-Item -Path $BuiltExe -Destination (Join-Path $StageDir 'LocalPDF.exe') -Force
+Copy-Item -Path $PdfiumDll -Destination (Join-Path $StageDir 'pdfium.dll') -Force
 
-# 2. Bundle pdfium.dll, PDFIUM_LICENSE.txt, and offline SIL OFL-1.1 TrueType fallback fonts
-Copy-Item -Path $PdfiumDll -Destination (Join-Path $StageDir 'resources\pdfium.dll') -Force
+# 2. Write portable.marker so LocalPDF stores all runtime data in .\data\ beside LocalPDF.exe
+Set-Content -Path (Join-Path $StageDir 'portable.marker') -Value "LocalPDF Portable Mode`r`n" -Encoding UTF8
 
-$PdfiumLicense = Join-Path $ResourcesSrc 'PDFIUM_LICENSE.txt'
-if (Test-Path $PdfiumLicense) {
-    Copy-Item -Path $PdfiumLicense -Destination (Join-Path $StageDir 'resources\PDFIUM_LICENSE.txt') -Force
-}
-
-$FontsSrc = Join-Path $ResourcesSrc 'fonts'
-if (Test-Path $FontsSrc) {
-    Copy-Item -Path (Join-Path $FontsSrc '*') -Destination (Join-Path $StageDir 'resources\fonts') -Recurse -Force
-}
-
-# 3. Write portable.marker so LocalPDF stores all settings, FTS5 index, signatures & cache in .\data\
-Set-Content -Path (Join-Path $StageDir 'portable.marker') -Value "LocalPDF Portable Mode Marker - All local state is stored in .\data\ beside LocalPDF.exe.`r`n" -Encoding UTF8
-
-# 4. Create standalone Portable .zip archive
+# 3. Create standalone Portable .zip archive
 Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath -CompressionLevel Optimal -Force
 
 $ZipSizeMb = [math]::Round((Get-Item $ZipPath).Length / 1MB, 2)

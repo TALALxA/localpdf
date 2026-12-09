@@ -58,7 +58,6 @@ impl FontFamilyCategory {
             || lower.contains("courier")
             || lower.contains("consola")
             || lower.contains("mono")
-            || lower.contains("cousine")
             || lower.contains("code")
         {
             Self::Mono
@@ -67,11 +66,10 @@ impl FontFamilyCategory {
             || lower.contains("georgia")
             || lower.contains("cambria")
             || lower.contains("garamond")
-            || lower.contains("tinos")
             || lower.contains("serif")
         {
             Self::Serif
-        } else if lower.contains("calibri") || lower.contains("carlito") || lower.contains("segoe") {
+        } else if lower.contains("calibri") || lower.contains("segoe") {
             Self::CalibriLike
         } else {
             Self::Sans
@@ -82,7 +80,7 @@ impl FontFamilyCategory {
         match ui_name.to_ascii_lowercase().as_str() {
             "serif" | "times" => Self::Serif,
             "mono" | "monospace" | "courier" => Self::Mono,
-            "calibri" | "carlito" => Self::CalibriLike,
+            "calibri" | "segoe" => Self::CalibriLike,
             _ => Self::Sans,
         }
     }
@@ -326,18 +324,16 @@ struct FontCacheKey {
     cid_unicode: bool,
 }
 
-/// Resolves and embeds a TrueType fallback font (from `C:\Windows\Fonts\` or bundled
-/// `resources/fonts/` OFL files, with PDF built-in base-14 safety net).
+/// Resolves and embeds a TrueType fallback font from Windows system fonts (`C:\Windows\Fonts`),
+/// with the built-in PDF Base-14 font family as a guaranteed safety fallback.
 pub struct FallbackFontLoader {
-    bundled_dir: Option<PathBuf>,
     raw_ttf_cache: HashMap<FontCacheKey, Vec<u8>>,
     doc_tokens: HashMap<FontCacheKey, PdfFontToken>,
 }
 
 impl FallbackFontLoader {
-    pub fn new(bundled_dir: Option<PathBuf>) -> Self {
+    pub fn new() -> Self {
         Self {
-            bundled_dir,
             raw_ttf_cache: HashMap::new(),
             doc_tokens: HashMap::new(),
         }
@@ -410,64 +406,68 @@ impl FallbackFontLoader {
         }
 
         let win_fonts = PathBuf::from(r"C:\Windows\Fonts");
-        let win_candidates: &[&str] = match (category, bold, italic) {
-            (FontFamilyCategory::CalibriLike, true, true) => &["calibriz.ttf", "calibrib.ttf"],
-            (FontFamilyCategory::CalibriLike, true, false) => &["calibrib.ttf", "segoeuib.ttf"],
-            (FontFamilyCategory::CalibriLike, false, true) => &["calibrii.ttf", "calibri.ttf"],
-            (FontFamilyCategory::CalibriLike, false, false) => &["calibri.ttf", "segoeui.ttf"],
+        // Note: when `cid_unicode` is true (codepoints > U+00FF), PDFium cannot resolve the ASCII
+        // hyphen glyph of Windows `calibri*.ttf` and would draw an empty glyph instead. Calibri-like
+        // text therefore uses Segoe UI (pre-installed on Windows 10/11) in that mode. Shared-glyph
+        // `/ToUnicode` entries written for any embedded font are repaired after saving by
+        // `crate::pdf::tounicode::repair_tounicode_maps`.
+        let win_candidates: &[&str] = match (category, bold, italic, cid_unicode) {
+            (FontFamilyCategory::CalibriLike, true, true, true) => {
+                &["segoeuiz.ttf", "arialbi.ttf", "segoeuib.ttf"]
+            }
+            (FontFamilyCategory::CalibriLike, true, false, true) => {
+                &["segoeuib.ttf", "arialbd.ttf"]
+            }
+            (FontFamilyCategory::CalibriLike, false, true, true) => {
+                &["segoeuii.ttf", "ariali.ttf", "segoeui.ttf"]
+            }
+            (FontFamilyCategory::CalibriLike, false, false, true) => {
+                &["segoeui.ttf", "arial.ttf"]
+            }
 
-            (FontFamilyCategory::Sans, true, true) => &["arialbi.ttf", "arialbd.ttf"],
-            (FontFamilyCategory::Sans, true, false) => &["arialbd.ttf", "segoeuib.ttf"],
-            (FontFamilyCategory::Sans, false, true) => &["ariali.ttf", "arial.ttf"],
-            (FontFamilyCategory::Sans, false, false) => &["arial.ttf", "segoeui.ttf"],
+            (FontFamilyCategory::CalibriLike, true, true, false) => {
+                &["calibriz.ttf", "segoeuiz.ttf", "calibrib.ttf", "arialbi.ttf"]
+            }
+            (FontFamilyCategory::CalibriLike, true, false, false) => {
+                &["calibrib.ttf", "segoeuib.ttf", "arialbd.ttf"]
+            }
+            (FontFamilyCategory::CalibriLike, false, true, false) => {
+                &["calibrii.ttf", "segoeuii.ttf", "calibri.ttf", "ariali.ttf"]
+            }
+            (FontFamilyCategory::CalibriLike, false, false, false) => {
+                &["calibri.ttf", "segoeui.ttf", "arial.ttf"]
+            }
 
-            (FontFamilyCategory::Serif, true, true) => &["timesbi.ttf", "timesbd.ttf"],
-            (FontFamilyCategory::Serif, true, false) => &["timesbd.ttf", "georgiab.ttf"],
-            (FontFamilyCategory::Serif, false, true) => &["timesi.ttf", "times.ttf"],
-            (FontFamilyCategory::Serif, false, false) => &["times.ttf", "georgia.ttf"],
+            (FontFamilyCategory::Sans, true, true, _) => {
+                &["arialbi.ttf", "segoeuiz.ttf", "arialbd.ttf"]
+            }
+            (FontFamilyCategory::Sans, true, false, _) => &["arialbd.ttf", "segoeuib.ttf"],
+            (FontFamilyCategory::Sans, false, true, _) => {
+                &["ariali.ttf", "segoeuii.ttf", "arial.ttf"]
+            }
+            (FontFamilyCategory::Sans, false, false, _) => &["arial.ttf", "segoeui.ttf"],
 
-            (FontFamilyCategory::Mono, true, _) => &["consolab.ttf", "courbd.ttf"],
-            (FontFamilyCategory::Mono, false, _) => &["consola.ttf", "cour.ttf"],
+            (FontFamilyCategory::Serif, true, true, _) => {
+                &["timesbi.ttf", "georgiaz.ttf", "timesbd.ttf"]
+            }
+            (FontFamilyCategory::Serif, true, false, _) => &["timesbd.ttf", "georgiab.ttf"],
+            (FontFamilyCategory::Serif, false, true, _) => {
+                &["timesi.ttf", "georgiai.ttf", "times.ttf"]
+            }
+            (FontFamilyCategory::Serif, false, false, _) => &["times.ttf", "georgia.ttf"],
+
+            (FontFamilyCategory::Mono, true, true, _) => {
+                &["consolaz.ttf", "courbi.ttf", "consolab.ttf", "courbd.ttf"]
+            }
+            (FontFamilyCategory::Mono, true, false, _) => &["consolab.ttf", "courbd.ttf"],
+            (FontFamilyCategory::Mono, false, true, _) => {
+                &["consolai.ttf", "couri.ttf", "consola.ttf", "cour.ttf"]
+            }
+            (FontFamilyCategory::Mono, false, false, _) => &["consola.ttf", "cour.ttf"],
         };
 
-        let bundled_candidates: &[&str] = match (category, bold, italic) {
-            (FontFamilyCategory::CalibriLike, true, true) => &["Carlito-BoldItalic.ttf"],
-            (FontFamilyCategory::CalibriLike, true, false) => &["Carlito-Bold.ttf"],
-            (FontFamilyCategory::CalibriLike, false, true) => &["Carlito-Italic.ttf"],
-            (FontFamilyCategory::CalibriLike, false, false) => &["Carlito-Regular.ttf"],
-
-            (FontFamilyCategory::Sans, true, true) => &["Carlito-BoldItalic.ttf", "Arimo.ttf"],
-            (FontFamilyCategory::Sans, true, false) => &["Carlito-Bold.ttf", "Arimo.ttf"],
-            (FontFamilyCategory::Sans, false, true) => &["Carlito-Italic.ttf", "Arimo.ttf"],
-            (FontFamilyCategory::Sans, false, false) => &["Arimo.ttf", "Carlito-Regular.ttf"],
-
-            (FontFamilyCategory::Serif, true, _) => &["Tinos-Bold.ttf", "Tinos-Regular.ttf"],
-            (FontFamilyCategory::Serif, false, _) => &["Tinos-Regular.ttf"],
-
-            (FontFamilyCategory::Mono, true, _) => &["Cousine-Bold.ttf", "Cousine-Regular.ttf"],
-            (FontFamilyCategory::Mono, false, _) => &["Cousine-Regular.ttf"],
-        };
-
-        // Note: Windows `calibri*.ttf` aliases U+002D ('-') with U+00AD (Soft Hyphen) on the same
-        // TrueType glyph ID, causing PDFium's CID `/ToUnicode` reverse map to drop ASCII hyphens.
-        // Preferring bundled metric-identical `Carlito-*.ttf` when `cid_unicode == true` preserves
-        // exact Calibri metrics AND clean 1-to-1 `/ToUnicode` hyphen searchability.
-        let mut paths_to_try: Vec<PathBuf> = Vec::new();
-        if cid_unicode && category == FontFamilyCategory::CalibriLike {
-            if let Some(ref bdir) = self.bundled_dir {
-                for name in bundled_candidates {
-                    paths_to_try.push(bdir.join(name));
-                }
-            }
-        }
-        paths_to_try.extend(win_candidates.iter().map(|name| win_fonts.join(name)));
-        if let Some(ref bdir) = self.bundled_dir {
-            for name in bundled_candidates {
-                paths_to_try.push(bdir.join(name));
-            }
-        }
-
-        for candidate in paths_to_try {
+        for name in win_candidates {
+            let candidate = win_fonts.join(name);
             if candidate.is_file() {
                 if let Ok(bytes) = fs::read(&candidate) {
                     if bytes.len() > 1024 {

@@ -28,18 +28,18 @@ pub struct PdfEngine {
 }
 
 impl PdfEngine {
-    /// Discovers `pdfium.dll` across Tauri bundled resources, portable `<exe_dir>`,
-    /// or the workspace `src-tauri/resources/pdfium.dll` directory during development/tests.
+    /// Discovers `pdfium.dll` next to the executable, inside Tauri's resource directory,
+    /// or inside `src-tauri/resources/pdfium.dll` during development and tests.
     pub fn discover(resource_dir: Option<&Path>, exe_dir: Option<&Path>) -> Self {
         let mut candidates: Vec<PathBuf> = Vec::new();
 
         if let Some(res) = resource_dir {
-            candidates.push(res.join("resources").join("pdfium.dll"));
             candidates.push(res.join("pdfium.dll"));
+            candidates.push(res.join("resources").join("pdfium.dll"));
         }
         if let Some(exe) = exe_dir {
-            candidates.push(exe.join("resources").join("pdfium.dll"));
             candidates.push(exe.join("pdfium.dll"));
+            candidates.push(exe.join("resources").join("pdfium.dll"));
         }
 
         let manifest_res = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -56,26 +56,6 @@ impl PdfEngine {
             .as_ref()
             .map(|p| strip_win_verbatim_prefix(p))
             .unwrap_or_else(|| "pdfium.dll not found (run scripts/setup-pdfium.ps1)".to_string())
-    }
-
-    pub fn bundled_fonts_dir(&self) -> Option<PathBuf> {
-        if let Some(dir) = self
-            .dll_path
-            .as_ref()
-            .and_then(|p| p.parent())
-            .map(|d| d.join("fonts"))
-            .filter(|d| d.is_dir())
-        {
-            return Some(dir);
-        }
-        let manifest_fonts = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("resources")
-            .join("fonts");
-        if manifest_fonts.is_dir() {
-            Some(manifest_fonts)
-        } else {
-            None
-        }
     }
 
     /// Verifies that `pdfium.dll` can be dynamically bound cleanly.

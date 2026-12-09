@@ -496,7 +496,7 @@ fn encrypted_pdf_end_to_end_privacy_viewer_merge_split_compress_and_edit() {
 // ============================================================================
 
 #[test]
-fn subset_font_stripping_bundled_ofl_fallback_and_unicode_cid_roundtrip() {
+fn subset_font_stripping_system_font_fallback_and_unicode_cid_roundtrip() {
     assert_eq!(
         strip_subset_font_prefix("BCDFEE+Calibri-Bold"),
         "Calibri-Bold"
@@ -511,25 +511,9 @@ fn subset_font_stripping_bundled_ofl_fallback_and_unicode_cid_roundtrip() {
         "abc123+NotASubsetPrefix"
     );
 
-    // Verify bundled offline OFL fonts exist inside `src-tauri/resources/fonts/`
     let engine = PdfEngine::discover(None, None);
-    let fonts_dir = engine
-        .bundled_fonts_dir()
-        .expect("bundled resources/fonts directory must exist");
-    for required_font in [
-        "Carlito-Regular.ttf",
-        "Carlito-Bold.ttf",
-        "Arimo.ttf",
-        "Tinos-Regular.ttf",
-        "Cousine-Regular.ttf",
-    ] {
-        assert!(
-            fonts_dir.join(required_font).is_file(),
-            "missing required bundled OFL font: {required_font}"
-        );
-    }
 
-    // Create a base-14 PDF (ASCII Helvetica) and replace text in-place with Unicode CID glyphs (`€`, `—`, `Ω`)
+    // Create a base-14 PDF (ASCII Helvetica) and replace text in-place with Unicode CID glyphs (`€`, `—`, `Ł`)
     let tmp = tempfile::tempdir().expect("tempdir");
     let src_pdf = tmp.path().join("ascii_invoice.pdf");
     engine
@@ -606,6 +590,14 @@ fn subset_font_stripping_bundled_ofl_fallback_and_unicode_cid_roundtrip() {
             .len(),
         1,
         "embedded Unicode Latin Extended-A CID glyph (> U+00FF) must round-trip as searchable text"
+    );
+    assert_eq!(
+        engine
+            .search_in_document(&unicode_out, "Montant: €1,450", None)
+            .unwrap()
+            .len(),
+        1,
+        "regular spaces in Unicode CID text must stay searchable as plain spaces"
     );
 }
 

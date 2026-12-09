@@ -74,7 +74,7 @@ Release artifacts are written to `src-tauri/target/release/bundle/`:
 | :--- | :--- | :--- |
 | **Setup Installer (`.exe`)** | `nsis/LocalPDF_0.1.0_x64-setup.exe` | Standard per-user Windows installation with Start Menu shortcuts and `.pdf` `"Open with"` integration |
 | **MSI Installer (`.msi`)** | `msi/LocalPDF_0.1.0_x64_en-US.msi` | Managed or silent Windows deployments (`msiexec`) |
-| **Portable Archive (`.zip`)** | `portable/LocalPDF-0.1.0-win-x64-portable.zip` | Zero-install folder (`LocalPDF.exe` + `portable.marker`); stores all app data inside `.\data\` |
+| **Portable Archive (`.zip`)** | `portable/LocalPDF-0.1.0-win-x64-portable.zip` | Zero-install flat folder (`LocalPDF.exe`, `pdfium.dll`, `portable.marker`); stores all app data inside `.\data\` |
 
 ---
 
@@ -82,12 +82,14 @@ Release artifacts are written to `src-tauri/target/release/bundle/`:
 
 ```text
 localpdf-app/
+├── LICENSE                     # MIT License
+├── THIRD_PARTY_NOTICES.md      # Open-source and embedded font attributions
 ├── SPEC.md                     # Product and technical specification
 ├── scripts/
 │   ├── setup-pdfium.ps1        # Fetches and SHA-256 verifies pdfium.dll
 │   └── package-portable.ps1    # Builds installers and standalone portable .zip
 ├── src/                        # React + TypeScript UI
-│   ├── assets/fonts/           # Bundled SIL OFL-1.1 script fonts
+│   ├── assets/fonts/           # Embedded script fonts for typed signatures
 │   ├── components/
 │   │   ├── layout/             # Navigation sidebar and search header
 │   │   ├── hub/                # Tools dashboard
@@ -97,7 +99,7 @@ localpdf-app/
 │   ├── lib/                    # Typed IPC client and shared data models
 │   └── stores/                 # Application state
 └── src-tauri/                  # Rust backend
-    ├── resources/              # pdfium.dll and bundled SIL OFL-1.1 fallback fonts
+    ├── resources/              # Local build input location for pdfium.dll (gitignored)
     ├── src/
     │   ├── commands/           # IPC command handlers
     │   ├── fs_safe/            # Atomic save transactions and Recycle Bin actions
@@ -110,4 +112,4 @@ localpdf-app/
 
 ## License
 
-Released under the **MIT License**. All runtime dependencies and bundled fonts (`BSD-3-Clause`, `MIT`, `Apache-2.0`, `CC0-1.0`, `SIL OFL-1.1`) use permissive open-source licenses.
+Released under the [MIT License](LICENSE). Third-party open-source and font notices are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

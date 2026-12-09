@@ -35,7 +35,7 @@ All runtime libraries, native engines, UI packages, and bundled fonts use permis
 - **Structural PDF & Image Pipeline:** `lopdf`, `image`, and `flate2` (`MIT / Apache-2.0`) for DPI-aware image downsampling, JPEG/Flate recompression, `/SMask` alpha preservation, SHA-256 duplicate-stream deduplication, bookmark remapping, and form-field collision namespacing.
 - **Local Search & Folder Sync:** SQLite with **FTS5** via `rusqlite` (`bundled`, `MIT`) and `notify` (`CC0-1.0`, Windows `ReadDirectoryChangesW`).
 - **Windows File Safety:** `trash` (`MIT`, Windows Shell `IFileOperation` Recycle Bin integration) and `zeroize` (`MIT / Apache-2.0`, wiping session passwords from memory).
-- **Bundled Fonts (`SIL OFL-1.1`):** Metric-compatible fallback fonts (*Carlito*, *Arimo*, *Tinos*, *Cousine*) for TrueType subset embedding and 3 script fonts (*Dancing Script*, *Great Vibes*, *Caveat*) for typed signatures.
+- **Fonts:** Standard Windows system fonts (`C:\Windows\Fonts`) with built-in PDF Base-14 fallback for text editing, plus 3 embedded script fonts (*Dancing Script*, *Great Vibes*, *Caveat*, `SIL OFL-1.1`) compiled into the UI bundle for typed signatures.
 
 ### 2.2 Component Diagram
 
@@ -92,7 +92,7 @@ flowchart TD
 - Preserves vector text and `/SMask` alpha channels, deduplicates identical streams by SHA-256 hash, never outputs a file larger than its input, and provides a side-by-side **Before / After** visual zoom preview.
 
 ### 3.5 Edit PDF, Signatures, Markup & Forms
-- **Editing Existing Text:** Inspects `FPDF_PAGEOBJ_TEXT` spans on the active page for inline editing or removal. Reuses the embedded font when all characters exist and size is unchanged; otherwise resolves a matching Windows font (`C:\Windows\Fonts`) or bundled `SIL OFL-1.1` TrueType font (`Carlito`, `Arimo`, `Tinos`, `Cousine`) with CID Unicode support for codepoints above `U+00FF`.
+- **Editing Existing Text:** Inspects `FPDF_PAGEOBJ_TEXT` spans on the active page for inline editing or removal. Reuses the embedded font when all characters exist and size is unchanged; otherwise resolves a matching Windows system font (`C:\Windows\Fonts`) with CID Unicode support for codepoints above `U+00FF` (or built-in PDF Base-14 fallback).
 - **Cover & Text:** Detects scanned image-only pages and allows dragging a region to perimeter-sample the median paper background color (`#RRGGBB`), placing an opaque mask with editable text on top.
 - **Signatures & Images:** Supports variable-width Bezier ink drawing, typed signatures with bundled script fonts, uploaded signature photos with automatic paper-background transparency removal, and local image placement with aspect-locked resizing and 90° rotation.
 - **Markup & Forms:** Supports `Highlight`, `Underline`, `Strikethrough`, `Freehand Pen`, `Rectangle`, `Ellipse`, `Line`, `Arrow`, and `Sticky Note` annotations, plus interactive form filling (`Text`, `Multiline`, `Checkbox`, `Radio`, `Combo`, `List`) with optional flattening on save, multi-step Undo/Redo, and local crash-recovery drafts.

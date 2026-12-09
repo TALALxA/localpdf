@@ -551,8 +551,6 @@ pub fn execute_commit_pdf_edits(
         .filter(|s| !s.is_empty())
         .map(Zeroizing::new);
 
-    let bundled_fonts_dir = pdf_engine.bundled_fonts_dir();
-
     // Pre-decode any added images / visual e-signatures before entering the PDFium lock
     let mut decoded_added_images: Vec<(&AddedImageOp, DynamicImage)> =
         Vec::with_capacity(req.added_images.len());
@@ -584,7 +582,7 @@ pub fn execute_commit_pdf_edits(
             };
 
             let total_pages = u32::from(doc.pages().len());
-            let mut font_loader = FallbackFontLoader::new(bundled_fonts_dir);
+            let mut font_loader = FallbackFontLoader::new();
 
             // 1A. Direct content-stream existing-text edits
             apply_in_place_text_edits(&mut doc, &req.in_place_text_edits, &mut font_loader)?;
@@ -645,7 +643,14 @@ pub fn execute_commit_pdf_edits(
             .map_err(SafeSaveError::io_error)?;
     }
 
-    // Step 4: Commit atomically (`.tmp` write + fsync + PDFium verify + lock check + Recycle Bin swap)
+    // Step 4: Keep newly embedded text searchable by repairing shared-glyph `/ToUnicode` entries
+    if !req.in_place_text_edits.is_empty() || !req.added_texts.is_empty() {
+        if let Ok(Some(repaired)) = crate::pdf::tounicode::repair_tounicode_maps(&edited_bytes) {
+            edited_bytes = repaired;
+        }
+    }
+
+    // Step 5: Commit atomically (`.tmp` write + fsync + PDFium verify + lock check + Recycle Bin swap)
     commit_pdf_bytes_safely(&edited_bytes, page_count, save_mode, pdf_engine)
 }
 

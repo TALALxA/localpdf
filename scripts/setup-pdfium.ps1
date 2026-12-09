@@ -11,7 +11,6 @@ $ExpectedSha256 = '7AF887B8D1644395B5B2F536C67E58C8901E6CD5D3AE78B6D1AA94E6CB920
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $ResourcesDir = Join-Path $RepoRoot 'src-tauri\resources'
 $TargetDll = Join-Path $ResourcesDir 'pdfium.dll'
-$TargetLicense = Join-Path $ResourcesDir 'PDFIUM_LICENSE.txt'
 
 if ((Test-Path $TargetDll) -and -not $Force) {
     Write-Host "[setup-pdfium] pdfium.dll already exists at $TargetDll (use -Force to re-download)." -ForegroundColor Green
@@ -45,11 +44,6 @@ try {
     }
 
     Copy-Item -Path $ExtractedDll -Destination $TargetDll -Force
-
-    $ExtractedLicense = Join-Path $TempDir 'LICENSE'
-    if (Test-Path $ExtractedLicense) {
-        Copy-Item -Path $ExtractedLicense -Destination $TargetLicense -Force
-    }
 
     $DllSizeMb = [math]::Round((Get-Item $TargetDll).Length / 1MB, 2)
     Write-Host "[setup-pdfium] Installed verified pdfium.dll ($DllSizeMb MB) to $TargetDll" -ForegroundColor Green
