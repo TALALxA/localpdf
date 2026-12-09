@@ -207,7 +207,7 @@ export function InlinePasswordCard({
             {fileName} is password-protected
           </p>
           <p className="text-[11px] text-slate-500 dark:text-zinc-400">
-            {errorMessage || 'Unlock in memory to inspect and process its pages.'}
+            {errorMessage || 'Enter the document password to continue.'}
           </p>
         </div>
       </div>
@@ -274,8 +274,8 @@ export function SaveSuccessBanner({
                 {outcome.pageCount} page{outcome.pageCount === 1 ? '' : 's'} •{' '}
                 {formatFileSize(outcome.fileSizeBytes)}
                 {outcome.replacedOriginalToRecycleBin
-                  ? ' • Previous original moved safely to Windows Recycle Bin'
-                  : ' • Original file untouched'}
+                  ? ' • Previous version moved to Recycle Bin'
+                  : ''}
               </p>
             </>
           ) : multiSummary ? (
@@ -407,10 +407,10 @@ export function ReplaceOriginalConfirmModal({
           Replace Original PDF?
         </h3>
         <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-zinc-300">
-          LocalPDF will first write and verify the updated PDF, move the
-          existing <span className="font-semibold">{fileName}</span> to your{' '}
-          <span className="font-semibold">Windows Recycle Bin</span> (so you can
-          restore it anytime), and then swap the new version into place.
+          This will replace <span className="font-semibold">{fileName}</span>{' '}
+          with your updated version. The previous file will be moved to the{' '}
+          <span className="font-semibold">Recycle Bin</span> so you can restore
+          it if needed.
         </p>
         <div className="mt-5 flex items-center justify-end gap-2">
           <button
@@ -425,7 +425,7 @@ export function ReplaceOriginalConfirmModal({
             onClick={onConfirm}
             className="px-4 py-2 rounded-lg text-xs font-medium bg-rose-600 hover:bg-rose-700 text-white"
           >
-            Replace Original (Backup to Recycle Bin)
+            Replace Original
           </button>
         </div>
       </div>

@@ -1,75 +1,113 @@
 # LocalPDF
 
-**LocalPDF** is a 100% local, offline, minimal Windows 10/11 desktop PDF manager and editor built with **Tauri v2 (Rust + WebView2)**, **React 19**, **TypeScript**, and **Google PDFium (`BSD-3-Clause`)**.
+A minimal, fast desktop PDF viewer, organizer, and editor for Windows 10 and Windows 11.
 
-- **100% Offline by Construction:** Zero cloud uploads, zero telemetry, zero HTTP/network crates linked into the runtime binary, zero external font/icon CDNs, and a hardened WebView2 offline CSP.
-- **Safe by Default:** All tools default to **Save as Copy** with collision-free naming. Explicit **Replace Original** writes and fsyncs a staging `.tmp` file on the same volume, verifies output integrity via PDFium, checks Windows exclusive file locks, moves the previous original to the **Windows Recycle Bin**, and swaps atomically.
-- **100% Permissive Open-Source Stack:** Uses exclusively permissive licenses (`MIT`, `Apache-2.0`, `BSD-3-Clause`, `CC0-1.0`, `SIL OFL-1.1`) — zero `GPL` / `AGPL` dependencies.
+LocalPDF runs entirely on your computer with no accounts, no background network traffic, and non-destructive file saving by default.
 
 ---
 
-## Core Features
+## Features
 
-1. **iLovePDF-Style Tool Hub (5 Focused Workflows)**
-   - **Merge PDF:** Combine multiple PDFs in file order or expand into a visual page-thumbnail grid to interleave, rotate, and reorder pages across documents (preserving UTF-16BE bookmarks and namespacing colliding AcroForm root fields).
-   - **Split PDF:** Extract custom page ranges (separate files or 1 merged extract), split at fixed page intervals, or burst pages (auto-creating a clean `<name>_split\` subfolder when outputting >3 files).
-   - **Compress PDF (`< 2 MB` Portal Mode):** High Quality, Balanced, Maximum, and **Target `< 2 MB`** mode (enforcing `<= 1,980,000 bytes` per `2 MB` so files pass both decimal `2,000,000` and binary `2,097,152` upload portals), with batch support and a **Side-by-Side Before/After Visual Quality Preview**. Vector text stays 100% sharp and searchable.
-   - **Organize Pages:** Multi-select thumbnail grid (`Click`, `Ctrl+Click`, `Shift+Click`) to reorder, batch-rotate, delete, insert blank pages, or insert pages from another PDF.
-   - **Edit PDF:**
-     - **In-Place Existing Text Editing:** Click detected `FPDF_PAGEOBJ_TEXT` lines to edit or delete text directly in the PDF content stream, with automatic TrueType subset-font fallback (`C:\Windows\Fonts` + bundled offline `SIL OFL-1.1` fonts).
-     - **Cover & Text (Scanned Pages):** Perimeter-samples paper background color (`#RRGGBB`) to mask and type cleanly over scanned image pages.
-     - **Visual E-Signatures:** Draw variable-width Bezier ink, type with 3 bundled offline OFL cursive fonts (*Dancing Script*, *Great Vibes*, *Caveat*), or upload a signature photo with automatic paper-background transparency removal.
-     - **Markup & AcroForms:** Highlight, Underline, Strikethrough, Freehand Pen, Shapes (`Rectangle`, `Ellipse`, `Line`, `Arrow`), Sticky Notes, interactive AcroForm filling (`Text`, `Multiline`, `Checkbox`, `Radio`, `Combo`, `List`) + optional **Flatten form fields on save**, multi-step `Undo`/`Redo` (`Ctrl+Z` / `Ctrl+Y`), and local crash-recovery drafts.
-2. **Linked-Folder File Browser & Instant Full-Text Search**
-   - Link real Windows folders (`Documents`, `Downloads`, etc.) indexed in place via **SQLite FTS5** + live `notify` (`ReadDirectoryChangesW`) filesystem sync.
-   - Instant `Ctrl+K` full-text + filename search with matched page numbers and text snippets (encrypted PDFs are indexed by filename only; decrypted text, thumbnails, and recovery drafts never touch disk).
-   - Real filesystem actions: create subfolder, collision-safe rename/move, delete to Windows Recycle Bin, Reveal in File Explorer, `Favorites`, `Recents`, and right-side **Quick Preview**.
-3. **Clean PDF Viewer & Windows Explorer `"Open With"`**
-   - High-DPI continuous page canvas, Zoom (`Fit Width`, `Fit Page`, `Ctrl+Wheel`), page thumbnails & outline bookmarks drawer, `Ctrl+F` search highlighting, direct in-viewer AcroForm filling, and 1-click handoff to `Edit`, `Organize`, `Split`, or `Compress`.
+- **Read & Search**
+  - Clean continuous page viewer with zoom (`Fit Width`, `Fit Page`, `Ctrl+Wheel`), page thumbnails, document outline bookmarks, and `Ctrl+F` search highlighting.
+  - Link folders on your computer (`Documents`, `Downloads`, etc.) to browse subfolders, star **Favorites**, jump to **Recents**, preview pages in a side panel, and search across both file names and document text (`Ctrl+K`).
+  - Supports opening PDFs directly from Windows File Explorer (`Open with -> LocalPDF`).
+
+- **Merge, Split & Organize Pages**
+  - **Merge PDF:** Combine multiple PDFs in file order, filter page ranges per file, or expand into a visual page grid to mix and rotate individual pages across documents.
+  - **Split PDF:** Extract custom page ranges (as separate files or a single combined PDF), split every *N* pages, or separate pages into individual files.
+  - **Organize Pages:** Drag thumbnails to reorder, multi-select (`Click`, `Ctrl+Click`, `Shift+Click`) to rotate or delete pages, insert blank pages, or insert pages from another PDF.
+
+- **Compress PDF**
+  - Choose between **High Quality**, **Balanced**, **Maximum**, or **Target Size** (such as `< 2 MB`) while keeping text sharp and searchable.
+  - Compare **Before** and **After** visual quality side by side before saving, or compress multiple files in batch.
+
+- **Edit PDF, Sign & Fill Forms**
+  - **Edit Text:** Click existing text lines in digital PDFs to edit or clear them directly, or use **Cover & Text** on scanned pages to match the paper background color and type replacement text on top.
+  - **Signatures & Images:** Draw a smooth handwritten signature, type a signature using bundled script fonts, upload a photo of a signature on paper (with automatic background removal), or place images and stamps.
+  - **Markup & Forms:** Highlight, underline, strikethrough, draw freehand ink or shapes (`Box`, `Circle`, `Line`, `Arrow`), add sticky notes, and fill interactive PDF form fields (with an option to flatten fields on save).
+  - Full multi-step Undo/Redo (`Ctrl+Z` / `Ctrl+Y`) and automatic crash-recovery drafts.
+
+- **Safe File Handling**
+  - All tools default to **Save as Copy** with automatic collision-safe naming (`_edited.pdf`, `_compressed.pdf`, `_merged.pdf`).
+  - Choosing **Replace Original** verifies the new PDF before touching your file and moves the previous version to the Windows **Recycle Bin** so it can always be restored.
 
 ---
 
-## Development & Testing
+## Building from Source
 
 ### Prerequisites (Windows 10 / 11 x64)
-- **Node.js** `20+` & `npm`
-- **Rust** stable (`x86_64-pc-windows-msvc`) + Visual Studio C++ Build Tools
 
-### Commands
+- [Node.js](https://nodejs.org/) 20+ and `npm`
+- [Rust](https://www.rust-lang.org/) stable (`x86_64-pc-windows-msvc`) with Visual Studio C++ Build Tools
+
+### Development
 
 ```powershell
-# 1. Install frontend dependencies
+# Install frontend packages
 npm install
 
-# 2. Fetch & SHA-256 verify pinned BSD-3-Clause pdfium.dll into src-tauri/resources/
+# Download and verify the prebuilt PDFium binary into src-tauri/resources/
 npm run setup:pdfium
 
-# 3. Launch LocalPDF in desktop development mode
+# Start in desktop development mode
 npm run tauri:dev
+```
 
-# 4. Run full Rust unit & end-to-end integration test suite (src-tauri/)
+### Running Tests
+
+```powershell
 cd src-tauri
 cargo test
 ```
 
----
-
-## Windows Release Installer & Portable `.zip` Packaging
+### Building Release Packages
 
 ```powershell
-# Build Windows NSIS (.exe) + MSI (.msi) installers AND standalone Portable .zip
+# Build Windows Setup (.exe), Windows Installer (.msi), and Portable (.zip)
 npm run package:portable
 ```
 
-Build outputs under `src-tauri/target/release/bundle/`:
-- **NSIS Per-User Installer (`.exe`):** `nsis/LocalPDF_0.1.0_x64-setup.exe` (registers `.pdf` `"Open With"` association)
-- **Windows Installer (`.msi`):** `msi/LocalPDF_0.1.0_x64_en-US.msi`
-- **Standalone Portable Archive (`.zip`):** `portable/LocalPDF-0.1.0-win-x64-portable.zip` (includes `LocalPDF.exe`, `portable.marker`, `resources\pdfium.dll`, and `resources\fonts\`; stores all runtime data inside `.\data\`)
+Release artifacts are written to `src-tauri/target/release/bundle/`:
+
+| Package | Path | Use Case |
+| :--- | :--- | :--- |
+| **Setup Installer (`.exe`)** | `nsis/LocalPDF_0.1.0_x64-setup.exe` | Standard per-user Windows installation with Start Menu shortcuts and `.pdf` `"Open with"` integration |
+| **MSI Installer (`.msi`)** | `msi/LocalPDF_0.1.0_x64_en-US.msi` | Managed or silent Windows deployments (`msiexec`) |
+| **Portable Archive (`.zip`)** | `portable/LocalPDF-0.1.0-win-x64-portable.zip` | Zero-install folder (`LocalPDF.exe` + `portable.marker`); stores all app data inside `.\data\` |
 
 ---
 
-## Local Data Locations
-- **Installed Mode:** `%LOCALAPPDATA%\LocalPDF\` (`settings.json`, `index.db`, `thumbnails\`, `signatures\`, `recovery\`)
-- **Portable Mode (`portable.marker` next to `LocalPDF.exe`):** `.\data\`
+## Project Structure
 
-See [SPEC.md](./SPEC.md) for the complete architectural and product specification.
+```text
+localpdf-app/
+├── SPEC.md                     # Product and technical specification
+├── scripts/
+│   ├── setup-pdfium.ps1        # Fetches and SHA-256 verifies pdfium.dll
+│   └── package-portable.ps1    # Builds installers and standalone portable .zip
+├── src/                        # React + TypeScript UI
+│   ├── assets/fonts/           # Bundled SIL OFL-1.1 script fonts
+│   ├── components/
+│   │   ├── layout/             # Navigation sidebar and search header
+│   │   ├── hub/                # Tools dashboard
+│   │   ├── browser/            # Folder browser, search results, quick preview
+│   │   ├── viewer/             # Document viewer, search, and form filling
+│   │   └── tools/              # Merge, Split, Compress, Organize, and Edit tools
+│   ├── lib/                    # Typed IPC client and shared data models
+│   └── stores/                 # Application state
+└── src-tauri/                  # Rust backend
+    ├── resources/              # pdfium.dll and bundled SIL OFL-1.1 fallback fonts
+    ├── src/
+    │   ├── commands/           # IPC command handlers
+    │   ├── fs_safe/            # Atomic save transactions and Recycle Bin actions
+    │   ├── index/              # SQLite FTS5 full-text index and folder watcher
+    │   └── pdf/                # Rendering, merge/split, compression, text/form editing
+    └── tests/                  # End-to-end integration tests
+```
+
+---
+
+## License
+
+Released under the **MIT License**. All runtime dependencies and bundled fonts (`BSD-3-Clause`, `MIT`, `Apache-2.0`, `CC0-1.0`, `SIL OFL-1.1`) use permissive open-source licenses.

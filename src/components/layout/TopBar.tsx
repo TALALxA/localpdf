@@ -42,7 +42,7 @@ export function TopBar() {
     [
       { id: 'light', label: 'Light theme', icon: Sun },
       { id: 'dark', label: 'Dark theme', icon: Moon },
-      { id: 'system', label: 'Match Windows theme', icon: Monitor },
+      { id: 'system', label: 'System theme', icon: Monitor },
     ];
 
   return (
@@ -61,7 +61,7 @@ export function TopBar() {
               searchInputRef.current?.blur();
             }
           }}
-          placeholder="Search filenames & PDF contents across linked folders (Ctrl+K)"
+          placeholder="Search files and text (Ctrl+K)"
           className="w-full pl-9 pr-8 py-1.5 rounded-lg text-sm bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-rose-500/40 focus:border-rose-500 transition"
         />
         {searchQuery && (
@@ -81,7 +81,7 @@ export function TopBar() {
         <button
           type="button"
           onClick={handleOpenClick}
-          title="Open a local PDF file (Ctrl+O)"
+          title="Open PDF (Ctrl+O)"
           className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-sm font-medium bg-rose-600 hover:bg-rose-700 text-white shadow-xs transition-colors"
         >
           <FileUp className="w-4 h-4" />

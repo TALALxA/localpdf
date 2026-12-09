@@ -119,7 +119,7 @@ pub async fn inspect_pdf_summary(
     .map_err(|e| format!("Inspect worker join error: {e}"))
 }
 
-// --- Milestone 2: Folder Browser, Search & Filesystem Actions ---
+// --- Folder Browser, Search & Filesystem Actions ---
 
 #[tauri::command]
 pub async fn browse_folder(
@@ -213,7 +213,7 @@ pub fn reveal_in_explorer_cmd(path: String) -> Result<(), String> {
     reveal_in_explorer(Path::new(&path))
 }
 
-// --- Milestone 2: High-DPI Clean PDF Viewer, Binary Page Renderer & Ctrl+F ---
+// --- PDF Viewer, Binary Page Renderer & In-Document Search ---
 
 #[tauri::command]
 pub async fn get_pdf_document_info(
@@ -280,7 +280,7 @@ pub async fn search_in_pdf(
     .map_err(|e| format!("In-document search worker error: {e}"))?
 }
 
-// --- Milestone 3: Safe Save Suggestions + Merge, Organize Pages & Split ---
+// --- Safe Save Suggestions + Merge, Organize Pages & Split ---
 
 #[tauri::command]
 pub fn suggest_output_copy_path(source_path: String, suffix: String) -> String {
@@ -354,7 +354,7 @@ pub async fn split_pdf_cmd(
     Ok(res)
 }
 
-// --- Milestone 4: Compress PDF (3 Presets + < 2 MB Portal Mode + Side-by-Side Preview) ---
+// --- PDF Compression & Side-by-Side Preview ---
 
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -503,7 +503,7 @@ pub async fn save_compressed_batch_cmd(
     Ok(outcomes)
 }
 
-// --- Milestone 5: Edit PDF, Signatures, Annotations, AcroForms & Crash Recovery ---
+// --- Edit PDF, Signatures, Annotations, Forms & Crash Recovery ---
 
 #[tauri::command]
 pub async fn inspect_page_editable_text_cmd(

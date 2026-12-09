@@ -1259,7 +1259,7 @@ pub fn save_editor_recovery_draft(
     is_encrypted: bool,
     draft_json: &str,
 ) -> Result<(), String> {
-    // Privacy rule (SPEC.md 4.7.3): Never write crash-recovery disk journals for encrypted PDFs
+    // Skip disk recovery drafts for encrypted PDFs so decrypted edits never touch disk
     if is_encrypted || !source_path.is_file() {
         return Ok(());
     }

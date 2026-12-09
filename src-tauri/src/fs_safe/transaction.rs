@@ -41,7 +41,7 @@ impl SafeSaveError {
         Self {
             code: "TARGET_LOCKED".to_string(),
             message: format!(
-                "'{name}' is currently open in another app (such as Edge or Adobe Reader). Close it and click Retry, or use Save as Copy instead."
+                "'{name}' is currently open in another program. Close it and click Retry, or use Save as Copy instead."
             ),
         }
     }
@@ -334,7 +334,7 @@ mod tests {
         assert_eq!(bad_res.unwrap_err().code, "VERIFY_FAILED");
         assert_eq!(fs::read(&orig_path).unwrap(), orig_bytes);
 
-        // 2. Simulate contract.pdf open in Edge / Adobe Reader (active read handle on Windows)
+        // 2. Simulate contract.pdf held open by another process on Windows
         let new_bytes = make_valid_pdf_bytes(&engine, 2);
         {
             let _reader_handle = fs::File::open(&orig_path).expect("hold open read handle");

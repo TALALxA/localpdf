@@ -24,7 +24,7 @@ const TOOL_CARDS: ToolCardSpec[] = [
     id: 'merge',
     title: 'Merge PDF',
     description:
-      'Combine multiple PDFs in file order or mix individual pages visually.',
+      'Combine multiple PDFs into one file and arrange pages in any order.',
     accent:
       'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/20',
     icon: Combine,
@@ -33,7 +33,7 @@ const TOOL_CARDS: ToolCardSpec[] = [
     id: 'split',
     title: 'Split PDF',
     description:
-      'Extract custom page ranges, split at fixed intervals, or burst into single pages.',
+      'Extract specific pages or split a document into separate files.',
     accent:
       'bg-orange-500/10 text-orange-600 dark:text-orange-400 border-orange-500/20',
     icon: Scissors,
@@ -42,8 +42,8 @@ const TOOL_CARDS: ToolCardSpec[] = [
     id: 'compress',
     title: 'Compress PDF',
     description:
-      'Reduce file size with quality presets or target < 2 MB for upload portals.',
-    badge: '< 2 MB Mode',
+      'Reduce file size while keeping text clear, or fit under a size limit.',
+    badge: '< 2 MB',
     accent:
       'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20',
     icon: FileDown,
@@ -52,7 +52,7 @@ const TOOL_CARDS: ToolCardSpec[] = [
     id: 'organize',
     title: 'Organize Pages',
     description:
-      'Reorder, rotate, delete, or insert pages in a clean thumbnail grid.',
+      'Reorder, rotate, delete, or insert pages visually.',
     accent:
       'bg-sky-500/10 text-sky-600 dark:text-sky-400 border-sky-500/20',
     icon: LayoutPanelTop,
@@ -61,7 +61,7 @@ const TOOL_CARDS: ToolCardSpec[] = [
     id: 'edit',
     title: 'Edit PDF',
     description:
-      'Edit existing text in place, add text, images, e-signatures, markup, and fill forms.',
+      'Edit text, add signatures or images, highlight, draw, and fill forms.',
     accent:
       'bg-violet-500/10 text-violet-600 dark:text-violet-400 border-violet-500/20',
     icon: FilePenLine,
@@ -83,14 +83,14 @@ export function ToolHub() {
     <div className="max-w-5xl mx-auto px-6 py-8">
       <div className="mb-7">
         <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-zinc-100">
-          PDF Tools
+          Tools
         </h1>
         <p className="mt-1 text-sm text-slate-500 dark:text-zinc-400">
-          100% local and offline. Originals are untouched by default.
+          Select a tool below, or open a PDF to read and fill out forms.
         </p>
       </div>
 
-      {/* 5 Core iLovePDF-style Tool Cards */}
+      {/* Tool Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
         {TOOL_CARDS.map((card) => {
           const Icon = card.icon;
@@ -125,14 +125,14 @@ export function ToolHub() {
         })}
       </div>
 
-      {/* Quick dropzone / Viewer launch bar */}
+      {/* Quick Viewer Dropzone */}
       <div className="mt-8 p-5 rounded-xl border border-dashed border-slate-300 dark:border-zinc-800 bg-slate-100/60 dark:bg-zinc-900/40 flex flex-col sm:flex-row items-center justify-between gap-4">
         <div>
           <p className="text-sm font-medium text-slate-800 dark:text-zinc-200">
-            Drop any PDF anywhere on this window to view it instantly
+            Drop a PDF anywhere on this window to open it
           </p>
           <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-            Dropping multiple PDFs opens them directly in Merge PDF.
+            Dropping multiple files opens them in Merge PDF.
           </p>
         </div>
         <button
@@ -141,7 +141,7 @@ export function ToolHub() {
           className="shrink-0 inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 hover:border-slate-300 dark:hover:border-zinc-600 text-slate-800 dark:text-zinc-100 shadow-2xs transition-colors"
         >
           <FileUp className="w-4 h-4 text-rose-600 dark:text-rose-400" />
-          <span>Browse Local PDF...</span>
+          <span>Browse PDF...</span>
         </button>
       </div>
     </div>

@@ -137,10 +137,10 @@ const COLOR_PRESETS = [
 ];
 
 const FONT_FAMILIES = [
-  { value: 'sans', label: 'Sans (Arial / Arimo)' },
-  { value: 'calibri', label: 'Calibri / Carlito' },
-  { value: 'serif', label: 'Serif (Times / Tinos)' },
-  { value: 'mono', label: 'Mono (Consolas / Cousine)' },
+  { value: 'sans', label: 'Sans-serif' },
+  { value: 'calibri', label: 'Modern Sans' },
+  { value: 'serif', label: 'Serif' },
+  { value: 'mono', label: 'Monospace' },
 ];
 
 function makeId(prefix: string): string {
@@ -310,7 +310,7 @@ export function EditTool() {
   const [pageBitmapUrl, setPageBitmapUrl] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
 
-  // Editable existing-text & AcroForm inspection cache
+  // Editable existing-text & form field inspection cache
   const [textReports, setTextReports] = useState<
     Record<number, PageEditableTextReport>
   >({});
@@ -488,7 +488,7 @@ export function EditTool() {
             formValues: initMap,
           });
 
-          // Default to Select/Forms if interactive AcroForm fields exist, otherwise Edit Text
+          // Default to Select/Forms if interactive form fields exist, otherwise Edit Text
           if (fields.length > 0) {
             setMode('select');
           }
@@ -1370,7 +1370,7 @@ export function EditTool() {
           className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-100 mb-5"
         >
           <ArrowLeft className="w-3.5 h-3.5" />
-          <span>Back to Tool Hub</span>
+          <span>Back to Tools</span>
         </button>
 
         <div className="p-8 rounded-2xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-center shadow-2xs">
@@ -1381,9 +1381,8 @@ export function EditTool() {
             Edit PDF
           </h1>
           <p className="mt-1.5 text-xs text-slate-500 dark:text-zinc-400 max-w-md mx-auto">
-            Edit existing PDF text lines directly in place, mask scanned pages
-            with Cover & Text, sign with transparent visual e-signatures, add
-            markup, and fill AcroForms — 100% offline.
+            Edit existing text, cover and replace text on scanned pages, add
+            signatures or images, highlight, draw, and fill forms.
           </p>
           <button
             type="button"
@@ -1408,10 +1407,10 @@ export function EditTool() {
             type="button"
             onClick={() => navigate('hub')}
             className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800"
-            title="Back to Tool Hub"
+            title="Back to Tools"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Hub</span>
+            <span className="hidden sm:inline">Tools</span>
           </button>
 
           <button
@@ -1464,7 +1463,7 @@ export function EditTool() {
                   ? 'bg-white dark:bg-zinc-900 text-slate-900 dark:text-zinc-100 shadow-2xs'
                   : 'text-slate-600 dark:text-zinc-300 hover:text-slate-900'
               }`}
-              title="Select, move, resize items & fill AcroForm fields"
+              title="Select, move, resize items, and fill form fields"
             >
               <MousePointer className="w-3.5 h-3.5" />
               <span>
@@ -1527,7 +1526,7 @@ export function EditTool() {
               type="button"
               onClick={() => setSigModalOpen(true)}
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-medium text-slate-600 dark:text-zinc-300 hover:bg-white/60 dark:hover:bg-zinc-900/60"
-              title="Place visual e-signature (Draw, Type, or Cleaned Image)"
+              title="Add signature"
             >
               <PenTool className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
               <span>Sign</span>
@@ -1619,8 +1618,8 @@ export function EditTool() {
             {mode === 'editText' && (
               <span className="text-[11px] text-slate-600 dark:text-zinc-300">
                 {inspectingTextPage === activePage
-                  ? 'Inspecting page text objects...'
-                  : `Click any highlighted text span (${currentPageReport?.spans.length ?? 0} detected on page ${activePage + 1}) to edit in place or clear.`}
+                  ? 'Reading page text...'
+                  : 'Click any highlighted text on this page to edit or clear it.'}
               </span>
             )}
 
@@ -1628,8 +1627,8 @@ export function EditTool() {
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[11px] text-slate-500">
                   {mode === 'coverText'
-                    ? 'Drag a box over scanned/old text to auto-sample paper background:'
-                    : 'Click or drag on page to place text:'}
+                    ? 'Drag a box over old text to cover it and type replacement text:'
+                    : 'Click or drag on the page to add text:'}
                 </span>
                 <select
                   value={defaultFontFamily}
@@ -2011,7 +2010,7 @@ export function EditTool() {
             )}
           </div>
 
-          {/* Right side of Sub-Toolbar: AcroForm Flatten Toggle */}
+          {/* Right side of Sub-Toolbar: Form Flatten Toggle */}
           {formFields.length > 0 && (
             <label className="inline-flex items-center gap-1.5 cursor-pointer select-none text-[11px] font-medium text-slate-700 dark:text-zinc-200">
               <input
@@ -2117,16 +2116,16 @@ export function EditTool() {
               onDismiss={() => setSaveError(null)}
             />
 
-            {/* Scanned / Image-Only Page Helper Banner (SPEC.md 3.2) */}
+            {/* Scanned / Image-Only Page Helper Banner */}
             {mode === 'editText' && currentPageReport?.isScannedImagePage && (
               <div className="mb-4 p-3.5 rounded-xl bg-sky-500/10 border border-sky-500/30 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5">
                   <Sparkles className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
                   <p className="text-xs text-slate-800 dark:text-zinc-200">
-                    Page {activePage + 1} is a scanned image without editable PDF
-                    text objects. Use{' '}
-                    <span className="font-semibold">Cover & Text</span> to mask
-                    any region with its paper background color and type over it.
+                    Page {activePage + 1} is a scanned image, so its text cannot
+                    be edited directly. Use{' '}
+                    <span className="font-semibold">Cover & Text</span> to hide
+                    a section and type over it.
                   </p>
                 </div>
                 <button
@@ -2813,7 +2812,7 @@ export function EditTool() {
                   );
                 })}
 
-                {/* 6. Interactive AcroForm Widget Overlays (`select` mode) */}
+                {/* 6. Interactive Form Widget Overlays (`select` mode) */}
                 {mode === 'select' &&
                   currentPageForms.map((field) => {
                     const state = present.formValues[field.widgetId] ?? {

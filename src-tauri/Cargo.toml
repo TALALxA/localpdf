@@ -1,7 +1,7 @@
 [package]
 name = "localpdf-app"
 version = "0.1.0"
-description = "100% local, offline, minimal Windows PDF manager and editor"
+description = "Minimal desktop PDF viewer, organizer, and editor for Windows"
 authors = ["TALAL"]
 license = "MIT"
 edition = "2021"

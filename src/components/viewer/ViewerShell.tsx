@@ -221,7 +221,7 @@ function PdfPageSlot({
         ));
       })}
 
-      {/* Interactive AcroForm Widgets directly inside Viewer */}
+      {/* Interactive Form Widgets */}
       {pageFormFields.map((field) => {
         const state = formValues[field.widgetId] ?? {
           textValue: field.textValue,
@@ -487,7 +487,7 @@ export function ViewerShell() {
   const [activeMatchIdx, setActiveMatchIdx] = useState(0);
   const [findSearching, setFindSearching] = useState(false);
 
-  // Direct in-viewer AcroForm state
+  // In-viewer form field state
   const [formFields, setFormFields] = useState<PdfFormFieldInfo[]>([]);
   const [initialFormValues, setInitialFormValues] = useState<
     Record<string, { textValue: string; checked: boolean }>
@@ -537,7 +537,7 @@ export function ViewerShell() {
     return () => ro.disconnect();
   }, [drawerOpen, viewerDoc?.path]);
 
-  // Apply initial page & initial search when opening a document (e.g. from global FTS5 search hit)
+  // Apply initial page & initial search when opening a document
   useEffect(() => {
     if (!viewerDoc || viewerDoc.needsPassword || viewerDoc.pages.length === 0) {
       return;
@@ -572,7 +572,7 @@ export function ViewerShell() {
     scrollToPage,
   ]);
 
-  // Inspect AcroForm fields when opening a document in Viewer
+  // Inspect interactive form fields when opening a document
   useEffect(() => {
     setSavedFormNotice(null);
     if (!viewerDoc || viewerDoc.needsPassword || viewerDoc.errorMessage) {
@@ -794,7 +794,7 @@ export function ViewerShell() {
   if (viewerLoading && !viewerDoc) {
     return (
       <div className="h-full flex items-center justify-center text-xs text-slate-500">
-        Opening PDF locally...
+        Opening PDF...
       </div>
     );
   }
@@ -811,7 +811,7 @@ export function ViewerShell() {
           onClick={() => navigate('hub')}
           className="mt-4 px-4 py-2 rounded-lg text-sm font-medium bg-rose-600 text-white"
         >
-          Back to Tool Hub
+          Back to Tools
         </button>
       </div>
     );
@@ -890,7 +890,6 @@ export function ViewerShell() {
               {totalPages > 0
                 ? ` • ${totalPages} page${totalPages === 1 ? '' : 's'}`
                 : ''}
-              {viewerDoc.isEncrypted ? ' • Unlocked in memory' : ''}
             </p>
           </div>
         </div>
@@ -1087,7 +1086,7 @@ export function ViewerShell() {
         </div>
       )}
 
-      {/* Minimal Conditional AcroForm Save Bar (only shown when form fields are modified or just saved) */}
+      {/* Conditional Form Save Bar */}
       {(modifiedFormUpdates.length > 0 || savedFormNotice) && (
         <div className="px-4 py-2 bg-sky-500/10 border-b border-sky-500/25 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
           {modifiedFormUpdates.length > 0 ? (
@@ -1137,7 +1136,7 @@ export function ViewerShell() {
         </div>
       )}
 
-      {/* Main Body: Left Thumbnails/Bookmarks Drawer + Continuous High-DPI Canvas */}
+      {/* Main Body: Left Drawer + Page Canvas */}
       <div className="flex-1 flex overflow-hidden">
         {drawerOpen && !viewerDoc.needsPassword && totalPages > 0 && (
           <aside className="w-56 shrink-0 border-r border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900/90 flex flex-col overflow-hidden">
@@ -1225,8 +1224,7 @@ export function ViewerShell() {
                   Password-Protected PDF
                 </h3>
                 <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
-                  Enter the password to unlock in memory. Passwords and
-                  decrypted pages are never saved to disk.
+                  Enter the password to open this document.
                 </p>
                 {viewerDoc.errorMessage && (
                   <p className="mt-2 text-xs text-rose-600 dark:text-rose-400">

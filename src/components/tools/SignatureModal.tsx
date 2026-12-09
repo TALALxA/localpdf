@@ -211,7 +211,7 @@ export function SignatureModal({
   };
 
   const handleUploadImage = async () => {
-    const picked = await pickImageFile('Upload Signature Image (Paper Background Auto-Removed)');
+    const picked = await pickImageFile('Select Signature Image');
     if (!picked) return;
     setBusy(true);
     setErrMsg(null);
@@ -236,7 +236,7 @@ export function SignatureModal({
         {/* Header */}
         <div className="px-5 py-3.5 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between">
           <h3 className="text-sm font-bold text-slate-900 dark:text-zinc-100">
-            Visual E-Signature (100% Local)
+            Add Signature
           </h3>
           <button
             type="button"
@@ -445,8 +445,7 @@ export function SignatureModal({
               <ImagePlus className="w-8 h-8 text-rose-500 mx-auto" />
               <p className="text-xs text-slate-600 dark:text-zinc-300">
                 Upload a photo or scan of your handwritten signature on white
-                paper. LocalPDF automatically removes the paper background into
-                a crisp transparent signature.
+                paper. The background will be removed automatically.
               </p>
               <button
                 type="button"

@@ -110,7 +110,7 @@ export interface InDocSearchMatch {
   rects: NormalizedRect[];
 }
 
-// --- Milestone 3: Safe Save + Merge, Organize & Split ---
+// --- Safe Save + Merge, Organize & Split ---
 
 export interface SourcePdfInput {
   sourceId: string;
@@ -164,7 +164,7 @@ export interface SplitExecutionResult {
   files: SafeSaveOutcome[];
 }
 
-// --- Milestone 4: Compress PDF ---
+// --- PDF Compression ---
 
 export type CompressionMode =
   | { kind: 'highQuality' }
@@ -192,7 +192,7 @@ export interface CompressionAnalysisItem {
   isEncrypted: boolean;
 }
 
-// --- Milestone 5: Edit PDF, Signatures, Annotations, AcroForms & Recovery ---
+// --- Edit PDF, Signatures, Annotations, Forms & Recovery ---
 
 export interface EditableTextSpan {
   objectIndex: number;

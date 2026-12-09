@@ -45,7 +45,7 @@ import type {
 import { useAppStore } from '../../stores/appStore';
 import { formatFileSize, QuickPreviewPane } from './QuickPreviewPane';
 
-/** Safely renders FTS5 snippets containing `«` and `»` match markers without dangerouslySetInnerHTML */
+/** Renders search snippets containing `«` and `»` match markers safely */
 function HighlightedSnippet({ snippet }: { snippet: string }) {
   const parts = snippet.split(/(«[^»]*»)/g);
   return (
@@ -541,12 +541,12 @@ export function BrowserShell() {
         {/* Main Content Scroll Area */}
         <div className="flex-1 overflow-y-auto p-5">
           {activeView === 'search' ? (
-            /* FTS5 Full-Text & Filename Search Results */
+            /* Search Results */
             searchHits.length === 0 ? (
               <div className="p-12 text-center text-xs text-slate-500 dark:text-zinc-400">
                 {loading
-                  ? 'Searching indexed PDFs...'
-                  : 'No matching PDFs or document text found in your linked folders.'}
+                  ? 'Searching...'
+                  : 'No matching files or text found in your folders.'}
               </div>
             ) : (
               <div className="space-y-2">
@@ -626,7 +626,7 @@ export function BrowserShell() {
                   className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-rose-600 text-white"
                 >
                   <FolderPlus className="w-3.5 h-3.5" />
-                  <span>Link a PDF Folder</span>
+                  <span>Add Folder</span>
                 </button>
               )}
             </div>

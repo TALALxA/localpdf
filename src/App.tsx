@@ -99,13 +99,13 @@ export function App() {
         </main>
       </div>
 
-      {/* Global Windows PDF Drop Overlay */}
+      {/* File Drop Overlay */}
       {isDraggingFiles && (
         <div className="pointer-events-none absolute inset-3 z-50 rounded-2xl border-2 border-dashed border-rose-500 bg-rose-500/10 backdrop-blur-[2px] flex flex-col items-center justify-center">
           <div className="px-6 py-4 rounded-xl bg-white dark:bg-zinc-900 shadow-lg border border-rose-500/30 flex items-center gap-3">
             <FileUp className="w-5 h-5 text-rose-600 dark:text-rose-400" />
             <span className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-              Drop PDF file(s) to open locally
+              Drop PDF files here
             </span>
           </div>
         </div>

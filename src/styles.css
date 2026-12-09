@@ -2,7 +2,7 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* Bundled 100% offline SIL OFL-1.1 signature cursive fonts */
+/* Bundled SIL OFL-1.1 signature cursive fonts */
 @font-face {
   font-family: 'Dancing Script';
   src: url('./assets/fonts/DancingScript.ttf') format('truetype');

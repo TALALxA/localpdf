@@ -102,7 +102,7 @@ export function QuickPreviewPane({ file, onClose }: QuickPreviewPaneProps) {
                 Password-Protected PDF
               </p>
               <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-1">
-                Open in Viewer to unlock in memory.
+                Open to enter password.
               </p>
             </div>
           ) : !file.isValid ? (

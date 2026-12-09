@@ -112,7 +112,7 @@ export async function inspectPdfSummary(
   });
 }
 
-// --- Milestone 2: Folder Browser, Search & Filesystem Actions ---
+// --- Folder Browser, Search & Filesystem Actions ---
 
 export async function browseFolder(
   folderPath: string
@@ -180,7 +180,7 @@ export async function revealInExplorer(path: string): Promise<void> {
   await invoke('reveal_in_explorer_cmd', { path });
 }
 
-// --- Milestone 2: High-DPI Viewer, Binary Page Renderer & Ctrl+F ---
+// --- Document Viewer, Page Renderer & In-Document Search ---
 
 export async function getPdfDocumentInfo(
   path: string,
@@ -251,7 +251,7 @@ export async function searchInPdf(
   });
 }
 
-// --- Milestone 3: Safe Save, Merge, Organize & Split ---
+// --- Safe Save, Merge, Organize & Split ---
 
 export async function suggestOutputCopyPath(
   sourcePath: string,
@@ -305,7 +305,7 @@ export async function splitPdf(params: {
   });
 }
 
-// --- Milestone 4: Compress PDF & Side-by-Side Preview ---
+// --- PDF Compression & Side-by-Side Preview ---
 
 export async function analyzeCompressBatch(
   inputs: CompressInputItem[],
@@ -362,7 +362,7 @@ export async function saveCompressedBatch(params: {
   });
 }
 
-// --- Milestone 5: Edit PDF, Signatures, Annotations, AcroForms & Crash Recovery ---
+// --- Edit PDF, Signatures, Annotations, Forms & Crash Recovery ---
 
 export async function inspectPageEditableText(
   path: string,

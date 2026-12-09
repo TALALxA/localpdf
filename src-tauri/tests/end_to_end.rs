@@ -1,13 +1,13 @@
-//! Milestone 6 — End-to-End Automated Verification Suite
+//! End-to-End Integration Test Suite
 //!
-//! Covers cross-module edge cases specified in `SPEC.md` Section 6.3:
-//! 1. Password-encrypted PDFs across SQLite FTS5 privacy, Viewer/Thumbnail disk-cache exclusion,
+//! Covers cross-module workflows and edge cases:
+//! 1. Password-encrypted PDFs across full-text index privacy, thumbnail disk-cache exclusion,
 //!    Merge, Split, Compress, and In-Place Edit + crash-recovery suppression.
 //! 2. Subset font tag stripping, bundled OFL TrueType fallback (`resources/fonts/`), and Unicode
 //!    CID (`> U+00FF`) glyph embedding & searchability round-trip.
-//! 3. `< 2 MB` portal target ceiling (`<= 1,980,000` bytes) and unreachable-target graceful reporting.
+//! 3. `< 2 MB` target size ceiling (`<= 1,980,000` bytes) and unreachable-target graceful reporting.
 //! 4. Safe atomic file transactions: collision-free copy naming, corrupt-byte rollback, Windows
-//!    exclusive lock detection, and Windows Recycle Bin backup on `ReplaceOriginal`.
+//!    exclusive lock detection, and Recycle Bin backup on `ReplaceOriginal`.
 
 use image::{DynamicImage, Rgba, RgbaImage};
 use localpdf_app_lib::fs_safe::transaction::{
@@ -121,7 +121,7 @@ fn encrypt_object_recursive(file_key: &[u8], obj_id: ObjectId, obj: &mut Object)
 fn encrypt_pdf_rc4_128(plain_pdf_bytes: &[u8], user_password: &str, owner_password: &str) -> Vec<u8> {
     let mut doc = LoDocument::load_mem(plain_pdf_bytes).expect("load plain pdf into lopdf");
 
-    let file_id_bytes = b"LocalPDFMilestone6TestFileID0001".to_vec();
+    let file_id_bytes = b"LocalPDFIntegrationTestFileID001".to_vec();
     let permissions: i32 = -4; // Standard permit bits with reserved high bits set
     let key_len: usize = 16; // 128 bits
 
@@ -309,7 +309,7 @@ fn encrypted_pdf_end_to_end_privacy_viewer_merge_split_compress_and_edit() {
         })
         .expect("write cover pdf");
 
-    // 2. SQLite FTS5 Privacy Verification (SPEC.md 4.1):
+    // 2. Full-Text Index Privacy Verification:
     //    Encrypted PDF MUST be indexed by filename (`is_encrypted == true`), and its body text MUST NOT exist in FTS5.
     let db = LibraryDb::open(&tmp.path().join("index.db")).expect("open index.db");
     let indexed_count = scan_directory_recursive(&linked_dir, &db, &engine);
@@ -327,7 +327,7 @@ fn encrypted_pdf_end_to_end_privacy_viewer_merge_split_compress_and_edit() {
         "encrypted PDF body text must never be stored in SQLite FTS5"
     );
 
-    // 3. Viewer & Thumbnail Disk-Cache Privacy Verification (SPEC.md 4.6 & 5.2):
+    // 3. Viewer & Thumbnail Disk-Cache Privacy Verification:
     let locked_info = engine.get_document_info(&enc_path, None);
     assert!(locked_info.is_encrypted);
     assert!(locked_info.needs_password);
@@ -729,7 +729,7 @@ fn safe_transaction_staging_cleanup_collision_naming_and_recycle_bin_replace() {
     // 2. Atomic ReplaceOriginal moving previous original to Windows Recycle Bin
     let work_dir = tmp.path().join("atomic_swap");
     fs::create_dir_all(&work_dir).unwrap();
-    let target_pdf = work_dir.join("localpdf_m6_recycle_swap_test.pdf");
+    let target_pdf = work_dir.join("localpdf_recycle_swap_test.pdf");
 
     let make_n_page_pdf = |n: usize, tag: &str| -> Vec<u8> {
         engine

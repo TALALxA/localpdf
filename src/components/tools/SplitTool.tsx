@@ -302,15 +302,14 @@ export function SplitTool() {
             className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-100 mb-2"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
-            <span>Back to Tool Hub</span>
+            <span>Back to Tools</span>
           </button>
           <h1 className="text-xl font-bold text-slate-900 dark:text-zinc-100 flex items-center gap-2">
             <Scissors className="w-5 h-5 text-orange-600 dark:text-orange-400" />
             <span>Split PDF</span>
           </h1>
           <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-            Split by custom page ranges, fixed page intervals, or burst into
-            individual 1-page files.
+            Extract specific page ranges or split a document into separate files.
           </p>
         </div>
 
@@ -371,8 +370,8 @@ export function SplitTool() {
               {(
                 [
                   ['customRanges', 'Ranges'],
-                  ['fixedInterval', 'Intervals'],
-                  ['burstPages', 'Burst'],
+                  ['fixedInterval', 'Every N Pages'],
+                  ['burstPages', 'Separate Pages'],
                 ] as const
               ).map(([id, label]) => (
                 <button
