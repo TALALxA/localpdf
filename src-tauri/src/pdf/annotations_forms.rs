@@ -567,9 +567,21 @@ pub fn execute_commit_pdf_edits(
     let (mut edited_bytes, page_count) = pdf_engine
         .with_pdfium(|pdfium| {
             let pwd_ref = zero_pwd.as_ref().map(|z| z.as_str());
-            let mut doc = pdfium
+            let mut loaded_doc = pdfium
                 .load_pdf_from_file(src_path, pwd_ref)
                 .map_err(|e| format!("Failed opening PDF for editing: {e}"))?;
+            let mut doc = if pwd_ref.is_some() {
+                let mut clean_doc = pdfium
+                    .create_new_pdf()
+                    .map_err(|e| format!("Failed creating unlocked working PDF: {e}"))?;
+                clean_doc
+                    .pages_mut()
+                    .append(&mut loaded_doc)
+                    .map_err(|e| format!("Failed importing unlocked pages for editing: {e}"))?;
+                clean_doc
+            } else {
+                loaded_doc
+            };
 
             let total_pages = u32::from(doc.pages().len());
             let mut font_loader = FallbackFontLoader::new(bundled_fonts_dir);

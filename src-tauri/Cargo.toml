@@ -34,6 +34,7 @@ thiserror = "2"
 
 [dev-dependencies]
 tempfile = "3"
+md-5 = "0.10"
 
 # Optimize pixel resampling & compression crates even in `tauri dev` / `cargo test`
 [profile.dev.package.image]
@@ -44,4 +45,13 @@ opt-level = 2
 
 [profile.dev.package.miniz_oxide]
 opt-level = 2
+
+# Compact, fast, stripped Windows release binary (`npm run tauri:build`)
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = "thin"
+opt-level = 3
+strip = true
+
 

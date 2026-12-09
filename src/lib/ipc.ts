@@ -538,7 +538,7 @@ export async function pickFolder(title = 'Select Folder'): Promise<string | null
 export async function subscribeCliOpenPdf(
   onOpenPath: (pdfPath: string) => void
 ): Promise<UnlistenFn> {
-  if (!isTauriRuntime()) return () => {};
+  if (!isTauriRuntime()) return () => { };
   return listen<string>('cli-open-pdf', (event) => {
     if (event.payload) onOpenPath(event.payload);
   });
@@ -547,7 +547,7 @@ export async function subscribeCliOpenPdf(
 export async function subscribeLibraryUpdated(
   onUpdated: () => void
 ): Promise<UnlistenFn> {
-  if (!isTauriRuntime()) return () => {};
+  if (!isTauriRuntime()) return () => { };
   return listen('library-updated', () => {
     onUpdated();
   });
@@ -557,7 +557,7 @@ export async function subscribeNativeFileDrop(handlers: {
   onHoverChange: (hovering: boolean) => void;
   onDropPdfPaths: (paths: string[]) => void;
 }): Promise<UnlistenFn> {
-  if (!isTauriRuntime()) return () => {};
+  if (!isTauriRuntime()) return () => { };
   return getCurrentWebview().onDragDropEvent((event) => {
     const payload = event.payload;
     if (payload.type === 'enter' || payload.type === 'over') {

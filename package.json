@@ -12,7 +12,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "tauri:dev": "npm run setup:pdfium && tauri dev",
-    "tauri:build": "npm run setup:pdfium && tauri build"
+    "tauri:build": "npm run setup:pdfium && tauri build",
+    "package:portable": "powershell -ExecutionPolicy Bypass -File ./scripts/package-portable.ps1"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",

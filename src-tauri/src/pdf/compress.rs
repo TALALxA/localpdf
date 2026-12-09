@@ -199,7 +199,7 @@ pub fn compress_pdf_in_memory(
     let (page_count, normalized_pdfium_bytes, display_inches_map) = pdf_engine
         .with_pdfium(|pdfium| {
             let pwd_ref = zero_pwd.as_ref().map(|z| z.as_str());
-            let doc = match pdfium.load_pdf_from_byte_slice(&raw_disk_bytes, pwd_ref) {
+            let mut doc = match pdfium.load_pdf_from_byte_slice(&raw_disk_bytes, pwd_ref) {
                 Ok(d) => d,
                 Err(PdfiumError::PdfiumLibraryInternalError(
                     PdfiumInternalError::PasswordError,
@@ -211,9 +211,21 @@ pub fn compress_pdf_in_memory(
 
             let pages_len = u32::from(doc.pages().len());
             let inches_map = collect_max_image_display_inches(&doc);
-            let norm_bytes = doc
-                .save_to_bytes()
-                .map_err(|e| format!("Failed normalizing PDF structure: {e}"))?;
+            let norm_bytes = if was_encrypted {
+                let mut clean_doc = pdfium
+                    .create_new_pdf()
+                    .map_err(|e| format!("Failed creating unlocked working PDF: {e}"))?;
+                clean_doc
+                    .pages_mut()
+                    .append(&mut doc)
+                    .map_err(|e| format!("Failed importing unlocked pages: {e}"))?;
+                clean_doc
+                    .save_to_bytes()
+                    .map_err(|e| format!("Failed normalizing unlocked PDF structure: {e}"))?
+            } else {
+                doc.save_to_bytes()
+                    .map_err(|e| format!("Failed normalizing PDF structure: {e}"))?
+            };
 
             Ok((pages_len, norm_bytes, inches_map))
         })

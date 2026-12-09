@@ -330,7 +330,7 @@ struct FontCacheKey {
 /// `resources/fonts/` OFL files, with PDF built-in base-14 safety net).
 pub struct FallbackFontLoader {
     bundled_dir: Option<PathBuf>,
-    raw_ttf_cache: HashMap<(FontFamilyCategory, bool, bool), Vec<u8>>,
+    raw_ttf_cache: HashMap<FontCacheKey, Vec<u8>>,
     doc_tokens: HashMap<FontCacheKey, PdfFontToken>,
 }
 
@@ -362,7 +362,7 @@ impl FallbackFontLoader {
             return tok;
         }
 
-        if let Some(ttf_bytes) = self.get_or_read_ttf_bytes(category, bold, italic) {
+        if let Some(ttf_bytes) = self.get_or_read_ttf_bytes(category, bold, italic, cid_unicode) {
             if let Ok(tok) = doc
                 .fonts_mut()
                 .load_true_type_from_bytes(&ttf_bytes, cid_unicode)
@@ -397,8 +397,14 @@ impl FallbackFontLoader {
         category: FontFamilyCategory,
         bold: bool,
         italic: bool,
+        cid_unicode: bool,
     ) -> Option<Vec<u8>> {
-        let cache_key = (category, bold, italic);
+        let cache_key = FontCacheKey {
+            category,
+            bold,
+            italic,
+            cid_unicode,
+        };
         if let Some(bytes) = self.raw_ttf_cache.get(&cache_key) {
             return Some(bytes.clone());
         }
@@ -442,11 +448,19 @@ impl FallbackFontLoader {
             (FontFamilyCategory::Mono, false, _) => &["Cousine-Regular.ttf"],
         };
 
-        let mut paths_to_try: Vec<PathBuf> = win_candidates
-            .iter()
-            .map(|name| win_fonts.join(name))
-            .collect();
-
+        // Note: Windows `calibri*.ttf` aliases U+002D ('-') with U+00AD (Soft Hyphen) on the same
+        // TrueType glyph ID, causing PDFium's CID `/ToUnicode` reverse map to drop ASCII hyphens.
+        // Preferring bundled metric-identical `Carlito-*.ttf` when `cid_unicode == true` preserves
+        // exact Calibri metrics AND clean 1-to-1 `/ToUnicode` hyphen searchability.
+        let mut paths_to_try: Vec<PathBuf> = Vec::new();
+        if cid_unicode && category == FontFamilyCategory::CalibriLike {
+            if let Some(ref bdir) = self.bundled_dir {
+                for name in bundled_candidates {
+                    paths_to_try.push(bdir.join(name));
+                }
+            }
+        }
+        paths_to_try.extend(win_candidates.iter().map(|name| win_fonts.join(name)));
         if let Some(ref bdir) = self.bundled_dir {
             for name in bundled_candidates {
                 paths_to_try.push(bdir.join(name));

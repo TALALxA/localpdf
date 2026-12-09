@@ -180,11 +180,24 @@ pub fn build_assembled_pdf_bytes(
         let normalized_bytes = pdf_engine
             .with_pdfium(|pdfium| {
                 let pwd_ref = zero_pwd.as_ref().map(|z| z.as_str());
-                let doc = pdfium
+                let mut doc = pdfium
                     .load_pdf_from_file(src_path, pwd_ref)
                     .map_err(|e| format!("Failed loading '{}': {e}", info.file_name))?;
-                doc.save_to_bytes()
-                    .map_err(|e| format!("Failed normalizing '{}': {e}", info.file_name))
+                if pwd_ref.is_some() || info.is_encrypted {
+                    let mut clean_doc = pdfium
+                        .create_new_pdf()
+                        .map_err(|e| format!("Failed creating unlocked working PDF: {e}"))?;
+                    clean_doc
+                        .pages_mut()
+                        .append(&mut doc)
+                        .map_err(|e| format!("Failed importing unlocked pages: {e}"))?;
+                    clean_doc
+                        .save_to_bytes()
+                        .map_err(|e| format!("Failed serializing unlocked '{}': {e}", info.file_name))
+                } else {
+                    doc.save_to_bytes()
+                        .map_err(|e| format!("Failed normalizing '{}': {e}", info.file_name))
+                }
             })
             .map_err(SafeSaveError::io_error)?;
 
