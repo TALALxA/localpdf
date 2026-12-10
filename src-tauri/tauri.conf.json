@@ -2,7 +2,7 @@
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "LocalPDF",
   "version": "0.1.0",
-  "identifier": "com.localpdf.desktop",
+  "identifier": "com.dev1italalx.localpdf",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -29,6 +29,7 @@
   },
   "bundle": {
     "active": true,
+    "publisher": "Talal",
     "targets": ["nsis", "msi"],
     "icon": [
       "icons/32x32.png",

@@ -2,7 +2,7 @@
 name = "localpdf-app"
 version = "0.1.0"
 description = "Minimal desktop PDF viewer, organizer, and editor for Windows"
-authors = ["TALAL"]
+authors = ["Talal"]
 license = "MIT"
 edition = "2021"
 rust-version = "1.77.2"
