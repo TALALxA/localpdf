@@ -1,0 +1,108 @@
+name: Release Windows Build
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 (Setup, MSI, Portable)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Download and verify PDFium binary
+        shell: powershell
+        run: npm run setup:pdfium
+
+      - name: Audit production licenses
+        shell: powershell
+        run: npm run audit:licenses
+
+      - name: Run Rust unit and integration tests
+        shell: powershell
+        working-directory: src-tauri
+        run: cargo test
+
+      - name: Build Windows installers and portable archive
+        shell: powershell
+        run: npm run package:portable
+
+      - name: Collect release assets and generate SHA-256 checksums
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $OutDir = Join-Path $PWD 'release-assets'
+          New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+
+          $Patterns = @(
+            'src-tauri\target\release\bundle\nsis\*-setup.exe',
+            'src-tauri\target\release\bundle\msi\*.msi',
+            'src-tauri\target\release\bundle\portable\*-portable.zip'
+          )
+
+          $Files = foreach ($Pattern in $Patterns) {
+            Get-ChildItem -Path $Pattern -ErrorAction Stop
+          }
+
+          $ChecksumLines = @()
+          foreach ($File in $Files) {
+            Copy-Item -Path $File.FullName -Destination (Join-Path $OutDir $File.Name) -Force
+            $Hash = (Get-FileHash -Path $File.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $ChecksumLines += "$Hash  $($File.Name)"
+          }
+
+          $ChecksumPath = Join-Path $OutDir 'SHA256SUMS.txt'
+          Set-Content -Path $ChecksumPath -Value $ChecksumLines -Encoding UTF8
+          Get-Content -Path $ChecksumPath
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalPDF-windows-x64
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Create Draft GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          body: |
+            ### Downloads (Windows 10 / 11 x64)
+
+            - **Setup Installer (`*-setup.exe`)** — Recommended for most users (per-user install, Start Menu shortcut, `.pdf` "Open with" support, no admin prompt).
+            - **Portable Archive (`*-portable.zip`)** — Unzip and run `LocalPDF.exe` with no installation; keeps all app data in `.\data\`.
+            - **MSI Installer (`*.msi`)** — For managed or silent enterprise deployments.
+            - **`SHA256SUMS.txt`** — SHA-256 checksums for verifying downloads.
+
+            > **Windows SmartScreen Note:** Because this open-source release is not signed with a paid certificate yet, Windows may show *"Windows protected your PC"* on first run. Click **More info -> Run anyway** to proceed, or inspect the public build logs in the Actions tab.
+          files: |
+            release-assets/*

@@ -6,6 +6,18 @@ LocalPDF runs entirely on your computer with no accounts, no background network 
 
 ---
 
+## Download & Installation
+
+Download the latest Windows 10 / 11 (x64) release from the [Releases](https://github.com/TALALxA/localpdf/releases/latest) page:
+
+- **Setup Installer (`*-setup.exe`)** — Recommended for most users (per-user install, no admin prompt, adds Start Menu shortcut and `.pdf` `"Open with"` support).
+- **Portable Archive (`*-portable.zip`)** — Extract anywhere and run `LocalPDF.exe` with no installation.
+- **MSI Installer (`*.msi`)** — For managed or silent deployments.
+
+> **First-run note:** Because releases are not signed with a paid certificate yet, Windows SmartScreen may show *"Windows protected your PC"* on the first launch. Click **More info -> Run anyway** to proceed. All official releases are built directly from this repository via [GitHub Actions](.github/workflows/release.yml) and include a `SHA256SUMS.txt` file for verification.
+
+---
+
 ## Features
 
 - **Read & Search**
@@ -81,12 +93,15 @@ Release artifacts are written to `src-tauri/target/release/bundle/`:
 ## Project Structure
 
 ```text
-localpdf-app/
+localpdf/
+├── .github/workflows/
+│   └── release.yml             # Automated Windows build, tests, and draft releases
 ├── LICENSE                     # MIT License
 ├── THIRD_PARTY_NOTICES.md      # Open-source and embedded font attributions
 ├── SPEC.md                     # Product and technical specification
 ├── scripts/
 │   ├── setup-pdfium.ps1        # Fetches and SHA-256 verifies pdfium.dll
+│   ├── audit-licenses.mjs      # Audits production licenses and updates notices
 │   └── package-portable.ps1    # Builds installers and standalone portable .zip
 ├── src/                        # React + TypeScript UI
 │   ├── assets/fonts/           # Embedded script fonts for typed signatures
