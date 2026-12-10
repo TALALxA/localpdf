@@ -17,25 +17,6 @@ export interface AppSettings {
   defaultSaveDir: string | null;
 }
 
-export interface EngineHealth {
-  pdfiumLoaded: boolean;
-  pdfiumPath: string;
-  appVersion: string;
-  isPortable: boolean;
-  dataDir: string;
-}
-
-export interface PdfQuickSummary {
-  path: string;
-  fileName: string;
-  fileSizeBytes: number;
-  pageCount: number | null;
-  isEncrypted: boolean;
-  title: string | null;
-  author: string | null;
-  errorMessage: string | null;
-}
-
 export interface IndexedPdfRecord {
   id: number;
   path: string;

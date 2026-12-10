@@ -7,7 +7,6 @@ import type {
   CompressInputItem,
   CompressionAnalysisItem,
   CompressionMode,
-  EngineHealth,
   FolderContents,
   InDocSearchMatch,
   IndexedPdfRecord,
@@ -18,7 +17,6 @@ import type {
   PdfDocumentInfo,
   PdfEditCommitRequest,
   PdfFormFieldInfo,
-  PdfQuickSummary,
   RecoveryDraftEnvelope,
   SafeSaveError,
   SafeSaveOutcome,
@@ -29,7 +27,7 @@ import type {
   ThemePreference,
 } from './types';
 
-export function isTauriRuntime(): boolean {
+function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
@@ -67,49 +65,9 @@ export async function removeLinkedFolder(
   return invoke<AppSettings>('remove_linked_folder', { folderPath });
 }
 
-export async function rescanLinkedFolders(): Promise<void> {
-  if (!isTauriRuntime()) return;
-  await invoke('rescan_linked_folders');
-}
-
-export async function getEngineHealth(): Promise<EngineHealth> {
-  if (!isTauriRuntime()) {
-    return {
-      pdfiumLoaded: false,
-      pdfiumPath: 'Browser preview mode (run inside Tauri desktop shell)',
-      appVersion: '0.1.0',
-      isPortable: false,
-      dataDir: '%LOCALAPPDATA%\\LocalPDF',
-    };
-  }
-  return invoke<EngineHealth>('get_engine_health');
-}
-
 export async function consumeStartupOpenPdf(): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   return invoke<string | null>('consume_startup_open_pdf');
-}
-
-export async function inspectPdfSummary(
-  path: string,
-  password?: string
-): Promise<PdfQuickSummary> {
-  if (!isTauriRuntime()) {
-    return {
-      path,
-      fileName: path.split(/[\\/]/).pop() ?? path,
-      fileSizeBytes: 0,
-      pageCount: null,
-      isEncrypted: false,
-      title: null,
-      author: null,
-      errorMessage: 'Desktop engine unavailable in browser-only preview.',
-    };
-  }
-  return invoke<PdfQuickSummary>('inspect_pdf_summary', {
-    path,
-    password: password ?? null,
-  });
 }
 
 // --- Folder Browser, Search & Filesystem Actions ---

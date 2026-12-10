@@ -3,14 +3,12 @@ import {
   addLinkedFolder,
   consumeStartupOpenPdf,
   getAppSettings,
-  getEngineHealth,
   getPdfDocumentInfo,
   pickFolder,
   removeLinkedFolder,
   setThemePreference,
 } from '../lib/ipc';
 import type {
-  EngineHealth,
   NavView,
   PdfDocumentInfo,
   ThemePreference,
@@ -37,7 +35,6 @@ interface AppState {
   linkedFolders: string[];
   searchQuery: string;
   libraryRefreshTick: number;
-  engineHealth: EngineHealth | null;
 
   // Viewer state (session password stays strictly in memory and resets on document change)
   viewerDoc: PdfDocumentInfo | null;
@@ -77,7 +74,6 @@ export const useAppStore = create<AppState>((set, get) => ({
   linkedFolders: [],
   searchQuery: '',
   libraryRefreshTick: 0,
-  engineHealth: null,
 
   viewerDoc: null,
   viewerLoading: false,
@@ -90,9 +86,8 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   initialize: async () => {
     if (get().initialized) return;
-    const [settings, health, startupPdf] = await Promise.all([
+    const [settings, startupPdf] = await Promise.all([
       getAppSettings(),
-      getEngineHealth(),
       consumeStartupOpenPdf(),
     ]);
 
@@ -102,7 +97,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       initialized: true,
       theme: settings.theme,
       linkedFolders: settings.linkedFolders,
-      engineHealth: health,
     });
 
     if (startupPdf) {

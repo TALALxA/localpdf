@@ -70,7 +70,6 @@ pub fn resolve_data_dir_from_exe(exe_dir: Option<&Path>) -> ResolvedDataDir {
 
 pub struct SettingsStore {
     data_dir: PathBuf,
-    is_portable: bool,
     settings_path: PathBuf,
     inner: Mutex<AppSettings>,
 }
@@ -97,7 +96,6 @@ impl SettingsStore {
 
         let store = Self {
             data_dir: resolved.path,
-            is_portable: resolved.is_portable,
             settings_path,
             inner: Mutex::new(loaded),
         };
@@ -107,10 +105,6 @@ impl SettingsStore {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
-    }
-
-    pub fn is_portable(&self) -> bool {
-        self.is_portable
     }
 
     pub fn get(&self) -> AppSettings {
