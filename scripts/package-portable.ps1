@@ -68,8 +68,15 @@ Copy-Item -Path $PdfiumDll -Destination (Join-Path $StageDir 'pdfium.dll') -Forc
 # 2. Write portable.marker so LocalPDF stores all runtime data in .\data\ beside LocalPDF.exe
 Set-Content -Path (Join-Path $StageDir 'portable.marker') -Value "LocalPDF Portable Mode`r`n" -Encoding UTF8
 
-# 3. Create standalone Portable .zip archive
-Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath -CompressionLevel Optimal -Force
+# 3. Create standalone Portable .zip archive and clean up temporary staging folder
+try {
+    Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath -CompressionLevel Optimal -Force
+}
+finally {
+    if (Test-Path $StageDir) {
+        Remove-Item -Path $StageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 
 $ZipSizeMb = [math]::Round((Get-Item $ZipPath).Length / 1MB, 2)
 Write-Host "[package-portable] Portable bundle ready: $ZipPath ($ZipSizeMb MB)" -ForegroundColor Green
