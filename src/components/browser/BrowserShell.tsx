@@ -22,17 +22,20 @@ import {
   Search,
   Star,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   browseFolder,
+  clearRecents,
   createSubfolder,
   deleteToRecycleBin,
   listFavoritePdfs,
   listRecentPdfs,
   movePdfsToFolder,
   pickFolder,
+  removeFromRecents,
   renameEntry,
-   renderPdfPageBlobUrl,
+  renderPdfPageBlobUrl,
   revealInExplorer,
   searchLibrary,
   toggleFavoritePdf,
@@ -291,6 +294,31 @@ export function BrowserShell() {
     }
   };
 
+  const handleRemoveFromRecents = async (pathsToRemove: string[]) => {
+    if (pathsToRemove.length === 0) return;
+    try {
+      await removeFromRecents(pathsToRemove);
+      if (previewPath && pathsToRemove.includes(previewPath)) {
+        setPreviewPath(null);
+      }
+      setSelectedPaths(new Set());
+      bumpLibraryRefresh();
+    } catch (err) {
+      setActionError(String(err));
+    }
+  };
+
+  const handleClearRecents = async () => {
+    try {
+      await clearRecents();
+      setPreviewPath(null);
+      setSelectedPaths(new Set());
+      bumpLibraryRefresh();
+    } catch (err) {
+      setActionError(String(err));
+    }
+  };
+
   const heading =
     activeView === 'recents'
       ? 'Recent PDFs'
@@ -348,6 +376,18 @@ export function BrowserShell() {
 
           {/* Right Toolbar Controls */}
           <div className="flex items-center gap-2 shrink-0">
+            {activeView === 'recents' && files.length > 0 && (
+              <button
+                type="button"
+                onClick={handleClearRecents}
+                title="Clear recent files history (keeps all files on your PC)"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 hover:border-rose-500/60 text-slate-700 dark:text-zinc-200 transition-colors"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Clear Recents</span>
+              </button>
+            )}
+
             {activeView === 'folder' && selectedFolder && (
               <button
                 type="button"
@@ -519,14 +559,25 @@ export function BrowserShell() {
                 <FolderInput className="w-3.5 h-3.5" />
                 <span>Move</span>
               </button>
-              <button
-                type="button"
-                onClick={() => handleRecycleDelete(selectedArray)}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-rose-500/80 hover:bg-rose-600"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Recycle Bin</span>
-              </button>
+              {activeView === 'recents' ? (
+                <button
+                  type="button"
+                  onClick={() => handleRemoveFromRecents(selectedArray)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white/10 hover:bg-white/20"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>Remove from Recents</span>
+                </button>
+              ) : activeView === 'folder' ? (
+                <button
+                  type="button"
+                  onClick={() => handleRecycleDelete(selectedArray)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-rose-500/80 hover:bg-rose-600"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Recycle Bin</span>
+                </button>
+              ) : null}
               <button
                 type="button"
                 onClick={() => setSelectedPaths(new Set())}
@@ -690,20 +741,35 @@ export function BrowserShell() {
                           onClick={(e) => e.stopPropagation()}
                           className="rounded accent-rose-600"
                         />
-                        <button
-                          type="button"
-                          onClick={(e) => handleToggleStar(e, file)}
-                          className={`p-1 rounded ${
-                            file.isFavorite
-                              ? 'text-amber-500'
-                              : 'text-slate-300 dark:text-zinc-600 hover:text-amber-500'
-                          }`}
-                        >
-                          <Star
-                            className="w-3.5 h-3.5"
-                            fill={file.isFavorite ? 'currentColor' : 'none'}
-                          />
-                        </button>
+                        <div className="flex items-center gap-0.5">
+                          <button
+                            type="button"
+                            onClick={(e) => handleToggleStar(e, file)}
+                            className={`p-1 rounded ${
+                              file.isFavorite
+                                ? 'text-amber-500'
+                                : 'text-slate-300 dark:text-zinc-600 hover:text-amber-500'
+                            }`}
+                          >
+                            <Star
+                              className="w-3.5 h-3.5"
+                              fill={file.isFavorite ? 'currentColor' : 'none'}
+                            />
+                          </button>
+                          {activeView === 'recents' && (
+                            <button
+                              type="button"
+                              title="Remove from Recents"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleRemoveFromRecents([file.path]);
+                              }}
+                              className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       <div className="aspect-[1/1.32] rounded-lg bg-slate-100 dark:bg-zinc-950 border border-slate-200/70 dark:border-zinc-800 flex items-center justify-center overflow-hidden mb-2.5">
@@ -941,14 +1007,25 @@ export function BrowserShell() {
                         >
                           <ExternalLink className="w-3.5 h-3.5" />
                         </button>
-                        <button
-                          type="button"
-                          title="Move to Windows Recycle Bin"
-                          onClick={() => handleRecycleDelete([file.path])}
-                          className="p-1.5 rounded hover:bg-rose-500/15 text-slate-500 hover:text-rose-600"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {activeView === 'recents' ? (
+                          <button
+                            type="button"
+                            title="Remove from Recents"
+                            onClick={() => handleRemoveFromRecents([file.path])}
+                            className="p-1.5 rounded hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-500 hover:text-slate-800 dark:hover:text-zinc-100"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        ) : activeView === 'folder' ? (
+                          <button
+                            type="button"
+                            title="Move to Windows Recycle Bin"
+                            onClick={() => handleRecycleDelete([file.path])}
+                            className="p-1.5 rounded hover:bg-rose-500/15 text-slate-500 hover:text-rose-600"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        ) : null}
                       </div>
                     </div>
                   </div>

@@ -100,6 +100,19 @@ pub fn list_recent_pdfs(state: State<'_, AppState>) -> Result<Vec<IndexedPdfReco
 }
 
 #[tauri::command]
+pub fn remove_from_recents_cmd(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<(), String> {
+    state.db.remove_from_recents(&paths)
+}
+
+#[tauri::command]
+pub fn clear_recents_cmd(state: State<'_, AppState>) -> Result<(), String> {
+    state.db.clear_all_recents()
+}
+
+#[tauri::command]
 pub fn list_favorite_pdfs(state: State<'_, AppState>) -> Result<Vec<IndexedPdfRecord>, String> {
     state.db.list_favorites()
 }

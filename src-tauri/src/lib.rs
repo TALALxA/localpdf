@@ -102,6 +102,8 @@ pub fn run() {
             commands::consume_startup_open_pdf,
             commands::browse_folder,
             commands::list_recent_pdfs,
+            commands::remove_from_recents_cmd,
+            commands::clear_recents_cmd,
             commands::list_favorite_pdfs,
             commands::toggle_favorite_pdf,
             commands::search_library,

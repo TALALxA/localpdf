@@ -510,6 +510,41 @@ impl LibraryDb {
             .collect())
     }
 
+    /// Removes one or more files from the Recents history without touching files on disk
+    /// or changing their Favorite status.
+    pub fn remove_from_recents(&self, paths: &[String]) -> Result<(), String> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = guard
+            .transaction()
+            .map_err(|e| format!("Begin remove_from_recents tx failed: {e}"))?;
+        for raw in paths {
+            let norm = normalize_path_str(Path::new(raw));
+            tx.execute(
+                "UPDATE files SET last_opened_at = NULL WHERE path = ?1 OR path = ?2",
+                params![raw, norm],
+            )
+            .map_err(|e| format!("Clear last_opened_at failed: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("Commit remove_from_recents tx failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Clears all entries from the Recents history without deleting any files on disk.
+    pub fn clear_all_recents(&self) -> Result<(), String> {
+        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .execute(
+                "UPDATE files SET last_opened_at = NULL WHERE last_opened_at IS NOT NULL",
+                [],
+            )
+            .map_err(|e| format!("Clear all recents failed: {e}"))?;
+        Ok(())
+    }
+
     pub fn list_favorites(&self) -> Result<Vec<IndexedPdfRecord>, String> {
         let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = guard
@@ -823,5 +858,19 @@ mod tests {
         let favs = db.list_favorites().expect("favorites");
         assert_eq!(favs.len(), 1);
         assert_eq!(favs[0].file_name, "acme_invoice_renamed.pdf");
+
+        // Removing from Recents clears history without deleting the file or unstarring Favorites
+        db.record_opened(&moved_invoice).expect("record opened");
+        assert_eq!(db.list_recents(10).expect("recents before").len(), 1);
+        db.remove_from_recents(&[normalize_path_str(&moved_invoice)])
+            .expect("remove from recents");
+        assert!(db.list_recents(10).expect("recents after").is_empty());
+        assert!(moved_invoice.is_file());
+        assert_eq!(db.list_favorites().expect("favorites preserved").len(), 1);
+
+        db.record_opened(&moved_invoice).expect("record opened again");
+        db.clear_all_recents().expect("clear all recents");
+        assert!(db.list_recents(10).expect("recents cleared").is_empty());
+        assert!(moved_invoice.is_file());
     }
 }

@@ -91,6 +91,16 @@ export async function listRecentPdfs(): Promise<IndexedPdfRecord[]> {
   return invoke<IndexedPdfRecord[]>('list_recent_pdfs');
 }
 
+export async function removeFromRecents(paths: string[]): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('remove_from_recents_cmd', { paths });
+}
+
+export async function clearRecents(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('clear_recents_cmd');
+}
+
 export async function listFavoritePdfs(): Promise<IndexedPdfRecord[]> {
   if (!isTauriRuntime()) return [];
   return invoke<IndexedPdfRecord[]>('list_favorite_pdfs');
