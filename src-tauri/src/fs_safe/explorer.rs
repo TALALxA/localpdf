@@ -3,6 +3,8 @@ use crate::index::watcher::{index_single_pdf_if_needed, is_pdf_path, should_skip
 use crate::pdf::engine::PdfEngine;
 use serde::Serialize;
 use std::fs;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -272,20 +274,34 @@ pub fn delete_to_recycle_bin(paths: &[String], db: &LibraryDb) -> Result<(), Str
     Ok(())
 }
 
+fn format_explorer_select_raw_arg(path: &Path) -> String {
+    let win_path = normalize_path_str(path)
+        .replace('/', "\\")
+        .replace('"', "");
+    format!("/select,\"{win_path}\"")
+}
+
 /// Opens Windows File Explorer highlighting the selected file (or opening the folder).
 pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err("Path does not exist on disk.".to_string());
     }
-    let norm = normalize_path_str(path);
+    let win_path = normalize_path_str(path).replace('/', "\\");
     if path.is_file() {
-        Command::new("explorer.exe")
-            .arg(format!("/select,{norm}"))
-            .spawn()
+        let mut cmd = Command::new("explorer.exe");
+        #[cfg(windows)]
+        {
+            cmd.raw_arg(format_explorer_select_raw_arg(path));
+        }
+        #[cfg(not(windows))]
+        {
+            cmd.arg(format!("/select,{win_path}"));
+        }
+        cmd.spawn()
             .map_err(|e| format!("Failed to launch File Explorer: {e}"))?;
     } else {
         Command::new("explorer.exe")
-            .arg(&norm)
+            .arg(&win_path)
             .spawn()
             .map_err(|e| format!("Failed to launch File Explorer: {e}"))?;
     }
@@ -331,5 +347,14 @@ mod tests {
         let moved = move_pdfs_to_folder(&[renamed_a], Path::new(&sub_path), &db).expect("move");
         assert_eq!(moved.len(), 1);
         assert!(Path::new(&moved[0]).is_file());
+
+        // Verify explorer `/select,"..."` raw argument keeps `/select,` unquoted even with spaces
+        let spaced = root.join("My Folder").join("Invoice 2026.pdf");
+        fs::create_dir_all(spaced.parent().unwrap()).expect("mkdir spaced");
+        fs::write(&spaced, b"%PDF-1.4\n").expect("write spaced");
+        let raw_arg = format_explorer_select_raw_arg(&spaced);
+        assert!(raw_arg.starts_with("/select,\""));
+        assert!(raw_arg.ends_with("\\My Folder\\Invoice 2026.pdf\""));
+        assert!(!raw_arg.contains("\\\\?\\"));
     }
 }
