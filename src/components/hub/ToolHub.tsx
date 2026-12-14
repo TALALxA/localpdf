@@ -2,11 +2,9 @@ import {
   Combine,
   FileDown,
   FilePenLine,
-  FileUp,
   LayoutPanelTop,
   Scissors,
 } from 'lucide-react';
-import { pickPdfFiles } from '../../lib/ipc';
 import type { ToolId } from '../../lib/types';
 import { useAppStore } from '../../stores/appStore';
 
@@ -70,14 +68,6 @@ const TOOL_CARDS: ToolCardSpec[] = [
 
 export function ToolHub() {
   const openTool = useAppStore((s) => s.openTool);
-  const openPdfInViewer = useAppStore((s) => s.openPdfInViewer);
-
-  const handleQuickView = async () => {
-    const picked = await pickPdfFiles(false);
-    if (picked[0]) {
-      await openPdfInViewer(picked[0]);
-    }
-  };
 
   return (
     <div className="max-w-5xl mx-auto px-6 py-8">
@@ -85,9 +75,6 @@ export function ToolHub() {
         <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-zinc-100">
           Tools
         </h1>
-        <p className="mt-1 text-sm text-slate-500 dark:text-zinc-400">
-          Select a tool below, or open a PDF to read and fill out forms.
-        </p>
       </div>
 
       {/* Tool Cards */}
@@ -123,26 +110,6 @@ export function ToolHub() {
             </button>
           );
         })}
-      </div>
-
-      {/* Quick Viewer Dropzone */}
-      <div className="mt-8 p-5 rounded-xl border border-dashed border-slate-300 dark:border-zinc-800 bg-slate-100/60 dark:bg-zinc-900/40 flex flex-col sm:flex-row items-center justify-between gap-4">
-        <div>
-          <p className="text-sm font-medium text-slate-800 dark:text-zinc-200">
-            Drop a PDF anywhere on this window to open it
-          </p>
-          <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-            Dropping multiple files opens them in Merge PDF.
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={handleQuickView}
-          className="shrink-0 inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 hover:border-slate-300 dark:hover:border-zinc-600 text-slate-800 dark:text-zinc-100 shadow-2xs transition-colors"
-        >
-          <FileUp className="w-4 h-4 text-rose-600 dark:text-rose-400" />
-          <span>Browse PDF...</span>
-        </button>
       </div>
     </div>
   );
