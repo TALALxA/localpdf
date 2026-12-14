@@ -39,6 +39,12 @@ body,
   overflow: hidden;
 }
 
+@layer base {
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+}
+
 /* Subtle custom scrollbars for Windows WebView2 */
 ::-webkit-scrollbar {
   width: 8px;

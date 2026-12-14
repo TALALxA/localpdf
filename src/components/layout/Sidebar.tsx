@@ -58,7 +58,9 @@ export function Sidebar() {
           type="button"
           onClick={toggleSidebar}
           title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-          className="p-1.5 rounded-md text-slate-500 hover:text-slate-800 dark:text-zinc-400 dark:hover:text-zinc-100 hover:bg-slate-200/70 dark:hover:bg-zinc-800 mx-auto"
+          className={`p-1.5 rounded-md text-slate-500 hover:text-slate-800 dark:text-zinc-400 dark:hover:text-zinc-100 hover:bg-slate-200/70 dark:hover:bg-zinc-800 ${
+            sidebarCollapsed ? 'mx-auto' : ''
+          }`}
         >
           {sidebarCollapsed ? (
             <PanelLeftOpen className="w-4 h-4" />
@@ -108,14 +110,16 @@ export function Sidebar() {
         {!sidebarCollapsed && (
           <div className="flex items-center justify-between px-2 py-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-zinc-400">
             <span>Folders</span>
-            <button
-              type="button"
-              onClick={promptLinkFolder}
-              title="Add folder"
-              className="p-1 rounded hover:bg-slate-200 dark:hover:bg-zinc-800 text-slate-600 dark:text-zinc-300"
-            >
-              <FolderPlus className="w-3.5 h-3.5" />
-            </button>
+            {linkedFolders.length > 0 && (
+              <button
+                type="button"
+                onClick={promptLinkFolder}
+                title="Add folder"
+                className="p-1 rounded hover:bg-slate-200 dark:hover:bg-zinc-800 text-slate-600 dark:text-zinc-300"
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
         )}
 
