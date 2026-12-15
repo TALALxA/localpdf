@@ -116,10 +116,11 @@ By default, runtime state lives under `%LOCALAPPDATA%\LocalPDF\` (or `.\data\` b
 LocalPDF/
 ├── settings.json    # Theme preference, linked folder paths, default save directory
 ├── index.db         # SQLite metadata, favorites, recents, and FTS5 full-text index
-├── thumbnails/      # Cached unencrypted page thumbnails (auto-pruned >100 MB)
 ├── signatures/      # Locally saved transparent PNG signatures
 └── recovery/        # Ephemeral crash-recovery edit drafts (cleared on save/discard)
 ```
+
+Page thumbnails are cached strictly in memory (up to 32 MB per session) and are never written to disk.
 
 ### 4.2 Hardened Offline Security
 - Zero HTTP/network client crates linked into the runtime binary.

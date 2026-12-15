@@ -218,7 +218,7 @@ pub async fn render_pdf_page_png(
     password: Option<String>,
 ) -> Result<Response, String> {
     let engine = Arc::clone(&state.pdf_engine);
-    let thumbs_dir = state.thumbnails_dir.clone();
+    let thumb_cache = Arc::clone(&state.thumbnail_cache);
 
     let png_bytes = tauri::async_runtime::spawn_blocking(move || {
         engine.render_page_png(
@@ -226,7 +226,7 @@ pub async fn render_pdf_page_png(
             page_index,
             target_width_px,
             password,
-            Some(thumbs_dir.as_path()),
+            Some(thumb_cache.as_ref()),
         )
     })
     .await

@@ -79,7 +79,7 @@ impl SettingsStore {
         fs::create_dir_all(&resolved.path)
             .map_err(|e| format!("Failed to create app data dir {:?}: {e}", resolved.path))?;
 
-        for sub in ["thumbnails", "signatures", "recovery"] {
+        for sub in ["signatures", "recovery"] {
             fs::create_dir_all(resolved.path.join(sub))
                 .map_err(|e| format!("Failed to create subdir {sub}: {e}"))?;
         }
@@ -223,7 +223,7 @@ mod tests {
 
         assert_eq!(updated.theme, ThemePreference::Dark);
         assert_eq!(updated.linked_folders.len(), 1);
-        assert!(store.data_dir().join("thumbnails").is_dir());
+        assert!(!store.data_dir().join("thumbnails").exists());
         assert!(store.data_dir().join("signatures").is_dir());
         assert!(store.data_dir().join("recovery").is_dir());
     }

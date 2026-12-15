@@ -4,10 +4,86 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ColorType, ImageEncoder};
 use pdfium_render::prelude::*;
 use serde::Serialize;
-use std::collections::HashSet;
-use std::fs;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::Mutex;
 use zeroize::Zeroizing;
+
+/// Bounded in-memory PNG cache for small page thumbnails (`<= 380px`).
+/// Cleared automatically when the process exits; zero thumbnails are ever written to disk.
+pub struct ThumbnailMemoryCache {
+    max_entries: usize,
+    max_bytes: usize,
+    inner: Mutex<ThumbnailCacheInner>,
+}
+
+struct ThumbnailCacheInner {
+    entries: HashMap<String, Vec<u8>>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl ThumbnailMemoryCache {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1024 * 1024),
+            inner: Mutex::new(ThumbnailCacheInner {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+                total_bytes: 0,
+            }),
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<Vec<u8>> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = guard.entries.get(key)?.clone();
+        if let Some(pos) = guard.order.iter().position(|k| k == key) {
+            guard.order.remove(pos);
+            guard.order.push_back(key.to_string());
+        }
+        Some(bytes)
+    }
+
+    pub fn insert(&self, key: String, bytes: Vec<u8>) {
+        if bytes.is_empty() || bytes.len() > self.max_bytes {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.entries.remove(&key) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(prev.len());
+            if let Some(pos) = guard.order.iter().position(|k| k == &key) {
+                guard.order.remove(pos);
+            }
+        }
+        while guard.entries.len() >= self.max_entries
+            || guard.total_bytes.saturating_add(bytes.len()) > self.max_bytes
+        {
+            let Some(oldest) = guard.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = guard.entries.remove(&oldest) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(evicted.len());
+            }
+        }
+        guard.total_bytes = guard.total_bytes.saturating_add(bytes.len());
+        guard.order.push_back(key.clone());
+        guard.entries.insert(key, bytes);
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -187,15 +263,15 @@ impl PdfEngine {
 
     /// Renders a single PDF page to PNG bytes at `target_width_px`.
     /// For small thumbnail renders (`<= 380 px`) of unencrypted PDFs, caches the PNG
-    /// in `thumbnails_dir` (auto-pruned above 100 MB) for instant File Browser & Preview speed.
-    /// Never caches encrypted PDF thumbnails to disk.
+    /// strictly in memory (`thumbnail_cache`) for instant File Browser & Preview speed.
+    /// Never writes thumbnails to disk and never caches encrypted PDF thumbnails.
     pub fn render_page_png(
         &self,
         pdf_path: &Path,
         page_index: u32,
         target_width_px: u32,
         password: Option<String>,
-        thumbnails_dir: Option<&Path>,
+        thumbnail_cache: Option<&ThumbnailMemoryCache>,
     ) -> Result<Vec<u8>, String> {
         if !pdf_path.is_file() {
             return Err("PDF file does not exist.".to_string());
@@ -206,26 +282,20 @@ impl PdfEngine {
             password.filter(|s| !s.is_empty()).map(Zeroizing::new);
         let is_unencrypted_thumb = zeroizing_pwd.is_none() && clamped_width <= 380;
 
-        let cache_file = if is_unencrypted_thumb {
-            thumbnails_dir.and_then(|dir| {
+        let cache_key = if is_unencrypted_thumb {
+            thumbnail_cache.and_then(|_| {
                 let (_, mtime) = file_size_and_mtime(pdf_path);
                 let fp = compute_file_fingerprint(pdf_path).ok()?;
                 let short_fp = &fp[..fp.len().min(20)];
-                Some(dir.join(format!(
-                    "{short_fp}_{mtime}_p{page_index}_w{clamped_width}.png"
-                )))
+                Some(format!("{short_fp}_{mtime}_p{page_index}_w{clamped_width}"))
             })
         } else {
             None
         };
 
-        if let Some(ref cached) = cache_file {
-            if cached.is_file() {
-                if let Ok(bytes) = fs::read(cached) {
-                    if !bytes.is_empty() {
-                        return Ok(bytes);
-                    }
-                }
+        if let (Some(cache), Some(ref key)) = (thumbnail_cache, &cache_key) {
+            if let Some(bytes) = cache.get(key) {
+                return Ok(bytes);
             }
         }
 
@@ -271,11 +341,8 @@ impl PdfEngine {
             Ok(png_buf)
         })?;
 
-        if let Some(ref cached) = cache_file {
-            let _ = fs::write(cached, &png_bytes);
-            if let Some(dir) = thumbnails_dir {
-                prune_thumbnail_cache_if_needed(dir, 100 * 1024 * 1024);
-            }
+        if let (Some(cache), Some(key)) = (thumbnail_cache, cache_key) {
+            cache.insert(key, png_bytes.clone());
         }
 
         Ok(png_bytes)
@@ -416,41 +483,6 @@ fn resolve_bookmark_page_index(bm: &PdfBookmark<'_>) -> Option<u32> {
     None
 }
 
-fn prune_thumbnail_cache_if_needed(thumbnails_dir: &Path, max_bytes: u64) {
-    let Ok(entries) = fs::read_dir(thumbnails_dir) else {
-        return;
-    };
-    let mut files: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    let mut total_size = 0u64;
-
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_file() {
-                let sz = meta.len();
-                total_size += sz;
-                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                files.push((p, sz, mtime));
-            }
-        }
-    }
-
-    if total_size <= max_bytes {
-        return;
-    }
-
-    files.sort_by_key(|(_, _, mt)| *mt);
-    let target = (max_bytes * 3) / 4;
-    for (path, sz, _) in files {
-        if total_size <= target {
-            break;
-        }
-        if fs::remove_file(path).is_ok() {
-            total_size = total_size.saturating_sub(sz);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,8 +492,7 @@ mod tests {
         let engine = PdfEngine::discover(None, None);
         let tmp = tempfile::tempdir().expect("tempdir");
         let pdf_path = tmp.path().join("viewer_test.pdf");
-        let thumbs_dir = tmp.path().join("thumbs");
-        fs::create_dir_all(&thumbs_dir).expect("thumbs");
+        let thumb_cache = ThumbnailMemoryCache::new(64, 16 * 1024 * 1024);
 
         engine
             .with_pdfium(|pdfium| {
@@ -495,13 +526,16 @@ mod tests {
 
         // Render PNG and verify valid PNG magic header (\x89PNG\r\n\x1a\n)
         let png = engine
-            .render_page_png(&pdf_path, 0, 320, None, Some(&thumbs_dir))
+            .render_page_png(&pdf_path, 0, 320, None, Some(&thumb_cache))
             .expect("render png");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
-        // Verify thumbnail cache file was created on disk for unencrypted <=380px request
-        let cached_count = fs::read_dir(&thumbs_dir).unwrap().count();
-        assert_eq!(cached_count, 1);
+        // Verify thumbnail was cached strictly in memory (1 entry, zero files written to disk)
+        assert_eq!(thumb_cache.len(), 1);
+        let png_cached = engine
+            .render_page_png(&pdf_path, 0, 320, None, Some(&thumb_cache))
+            .expect("render cached png");
+        assert_eq!(png_cached, png);
 
         // Search in-document Ctrl+F
         let matches = engine

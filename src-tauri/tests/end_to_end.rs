@@ -215,10 +215,8 @@ fn encrypted_pdf_end_to_end_privacy_viewer_merge_split_compress_and_edit() {
     let engine = PdfEngine::discover(None, None);
     let tmp = tempfile::tempdir().expect("tempdir");
     let linked_dir = tmp.path().join("vault_docs");
-    let thumbs_dir = tmp.path().join("thumbs");
     let rec_dir = tmp.path().join("recovery");
     fs::create_dir_all(&linked_dir).expect("vault_docs");
-    fs::create_dir_all(&thumbs_dir).expect("thumbs");
 
     // 1. Build a 2-page PDF containing confidential text + a high-DPI raster image, then encrypt it!
     let plain_bytes = engine
@@ -327,7 +325,7 @@ fn encrypted_pdf_end_to_end_privacy_viewer_merge_split_compress_and_edit() {
         "encrypted PDF body text must never be stored in SQLite FTS5"
     );
 
-    // 3. Viewer & Thumbnail Disk-Cache Privacy Verification:
+    // 3. Viewer & In-Memory Thumbnail Privacy Verification:
     let locked_info = engine.get_document_info(&enc_path, None);
     assert!(locked_info.is_encrypted);
     assert!(locked_info.needs_password);
@@ -341,20 +339,20 @@ fn encrypted_pdf_end_to_end_privacy_viewer_merge_split_compress_and_edit() {
     assert!(!unlocked_info.needs_password);
     assert_eq!(unlocked_info.pages.len(), 2);
 
+    let thumb_cache = localpdf_app_lib::pdf::viewer::ThumbnailMemoryCache::new(64, 16 * 1024 * 1024);
     let rendered_thumb = engine
         .render_page_png(
             &enc_path,
             0,
             200,
             Some("Vault#2026!".to_string()),
-            Some(&thumbs_dir),
+            Some(&thumb_cache),
         )
         .expect("render unlocked encrypted thumbnail in memory");
     assert!(rendered_thumb.starts_with(b"\x89PNG"));
-    assert_eq!(
-        fs::read_dir(&thumbs_dir).unwrap().count(),
-        0,
-        "encrypted PDF thumbnails must never be cached to disk"
+    assert!(
+        thumb_cache.is_empty(),
+        "encrypted PDF thumbnails must never be cached"
     );
 
     // 4. Merge Unlocked Encrypted PDF + Plain Cover PDF

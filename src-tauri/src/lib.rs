@@ -10,6 +10,7 @@ use crate::index::db::LibraryDb;
 use crate::index::watcher::LibraryIndexer;
 use crate::pdf::compress::CompressionPreviewCache;
 use crate::pdf::engine::PdfEngine;
+use crate::pdf::viewer::ThumbnailMemoryCache;
 use crate::settings::{resolve_data_dir_from_exe, SettingsStore};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -21,7 +22,7 @@ pub struct AppState {
     pub db: Arc<LibraryDb>,
     pub indexer: Arc<LibraryIndexer>,
     pub compression_cache: Arc<CompressionPreviewCache>,
-    pub thumbnails_dir: PathBuf,
+    pub thumbnail_cache: Arc<ThumbnailMemoryCache>,
     pub signatures_dir: PathBuf,
     pub recovery_dir: PathBuf,
     pub startup_open_pdf: Mutex<Option<String>>,
@@ -57,7 +58,6 @@ pub fn run() {
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
             let data_dir = settings.data_dir().to_path_buf();
-            let thumbnails_dir = data_dir.join("thumbnails");
             let signatures_dir = data_dir.join("signatures");
             let recovery_dir = data_dir.join("recovery");
             let db_path = data_dir.join("index.db");
@@ -86,7 +86,7 @@ pub fn run() {
                 db,
                 indexer,
                 compression_cache: Arc::new(CompressionPreviewCache::new(32)),
-                thumbnails_dir,
+                thumbnail_cache: Arc::new(ThumbnailMemoryCache::new(256, 32 * 1024 * 1024)),
                 signatures_dir,
                 recovery_dir,
                 startup_open_pdf: Mutex::new(startup_pdf),
