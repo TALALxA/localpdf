@@ -768,7 +768,7 @@ fn run_single_compression_tier(
     // Track target dimensions chosen for base images that own an `/SMask`
     let mut smask_target_dims: HashMap<ObjectId, (u32, u32)> = HashMap::new();
 
-    // Pass 1: Process non-SMask base images
+    // Re-encode non-SMask base images
     for cand in decoded_images.iter().filter(|c| !c.is_smask) {
         let (target_w, target_h) = compute_downsampled_dims(cand, tier);
         if let Some(smask_id) = cand.linked_smask_id {
@@ -828,7 +828,7 @@ fn run_single_compression_tier(
         }
     }
 
-    // Pass 2: Process `/SMask` soft-mask alpha images strictly with lossless `FlateDecode`!
+    // Re-encode `/SMask` soft-mask alpha images losslessly with `FlateDecode`
     for cand in decoded_images.iter().filter(|c| c.is_smask) {
         let (target_w, target_h) = smask_target_dims
             .get(&cand.obj_id)
@@ -861,7 +861,7 @@ fn run_single_compression_tier(
         }
     }
 
-    // Pass 3: Strip optional bloat, deduplicate identical streams, compress uncompressed streams, & prune
+    // Strip optional metadata, deduplicate identical streams, and compress uncompressed streams
     optimize_pdf_structure(&mut doc, tier.strip_bloat_metadata);
 
     // Serialize using classic CrossReferenceTable for maximum reader compatibility

@@ -674,7 +674,7 @@ pub fn apply_in_place_text_edits<'a>(
                 }
             };
 
-            // Stage 2: Load matched Windows TrueType fallback font and replace object
+            // Fall back to a matching Windows TrueType font and replace the text object
             if let Some((category, is_bold, is_italic, desired_size, desired_fill, bx, by)) =
                 inspected
             {

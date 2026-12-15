@@ -211,7 +211,7 @@ pub fn commit_pdf_bytes_safely(
         .unwrap_or_else(|| "output".to_string());
     let tmp_path = parent_dir.join(format!(".{stem}.{}.tmp", Uuid::new_v4().simple()));
 
-    // Step 1: Write staging file on same volume & fsync
+    // Write and flush staging file on the same volume
     {
         let mut tmp_file = fs::File::create(&tmp_path).map_err(|e| {
             SafeSaveError::io_error(format!(
@@ -230,7 +230,7 @@ pub fn commit_pdf_bytes_safely(
         }
     }
 
-    // Step 2: Verify output PDF integrity via PDFium before touching any target file
+    // Verify output PDF integrity via PDFium before touching the target path
     let verify_res = pdf_engine.with_pdfium(|pdfium| {
         let doc = pdfium
             .load_pdf_from_file(&tmp_path, None)
@@ -256,7 +256,7 @@ pub fn commit_pdf_bytes_safely(
         return Err(SafeSaveError::verify_failed(verify_err));
     }
 
-    // Step 3 & 4: Check Windows file lock & move existing file to Recycle Bin if overwriting
+    // Check Windows file lock and move existing file to the Recycle Bin when replacing
     let mut moved_to_recycle_bin = false;
     if target_path.exists() {
         if let Err(lock_err) = check_file_not_locked(&target_path) {
@@ -273,7 +273,7 @@ pub fn commit_pdf_bytes_safely(
         moved_to_recycle_bin = true;
     }
 
-    // Step 5: Atomic finalize rename on same volume
+    // Atomically move verified staging file into the final target path
     if let Err(rename_err) = fs::rename(&tmp_path, &target_path) {
         return Err(SafeSaveError::io_error(format!(
             "Failed finalizing output file ({rename_err}). Your verified output is safely preserved at: {}",

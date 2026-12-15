@@ -23,7 +23,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 // ============================================================================
-// 1. Local Visual E-Signature Store & Paper-Background Transparency Cleaner
+// Local Visual E-Signature Store & Paper-Background Transparency Cleaner
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -254,7 +254,7 @@ fn crop_and_encode_rgba_png(rgba: &RgbaImage) -> Result<Vec<u8>, String> {
 }
 
 // ============================================================================
-// 2. Interactive AcroForm Inspection & Value Updates
+// Interactive AcroForm Inspection & Value Updates
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize)]
@@ -428,7 +428,7 @@ pub fn inspect_pdf_form_fields(
 }
 
 // ============================================================================
-// 3. Complete Edit PDF Operations & Atomic Commit Pipeline
+// Edit PDF Operations & Atomic Commit Pipeline
 // ============================================================================
 
 #[derive(Debug, Clone, Deserialize)]
@@ -560,8 +560,8 @@ pub fn execute_commit_pdf_edits(
         decoded_added_images.push((img_op, dyn_img));
     }
 
-    // Step 1: Apply PDFium mutations (in-place text edits, cover+text, new text, images/signatures,
-    //         standard annotations, vector ink/shapes, Text & Checkbox AcroForm fields)
+    // Apply PDFium mutations (in-place text edits, cover+text, new text, images/signatures,
+    // standard annotations, vector ink/shapes, Text & Checkbox AcroForm fields)
     let (mut edited_bytes, page_count) = pdf_engine
         .with_pdfium(|pdfium| {
             let pwd_ref = zero_pwd.as_ref().map(|z| z.as_str());
@@ -584,10 +584,10 @@ pub fn execute_commit_pdf_edits(
             let total_pages = u32::from(doc.pages().len());
             let mut font_loader = FallbackFontLoader::new();
 
-            // 1A. Direct content-stream existing-text edits
+            // Direct content-stream existing-text edits
             apply_in_place_text_edits(&mut doc, &req.in_place_text_edits, &mut font_loader)?;
 
-            // 1B. Added free-text & Cover-and-Text boxes
+            // Added free-text & Cover-and-Text boxes
             for tb in &req.added_texts {
                 if tb.text.trim().is_empty() && tb.cover_background_hex.is_none() {
                     continue;
@@ -595,17 +595,17 @@ pub fn execute_commit_pdf_edits(
                 apply_added_text_or_cover_box(&mut doc, tb, &mut font_loader)?;
             }
 
-            // 1C. Added images & visual e-signatures (preserving full RGBA alpha `/SMask`)
+            // Added images & visual e-signatures (preserving full RGBA alpha `/SMask`)
             for (img_op, dyn_img) in &decoded_added_images {
                 apply_added_image(&mut doc, img_op, dyn_img)?;
             }
 
-            // 1D. Markup annotations (Highlight, Underline, Strikeout, Sticky Note) & vector Ink/Shapes
+            // Markup annotations (Highlight, Underline, Strikeout, Sticky Note) & vector Ink/Shapes
             for annot_op in &req.annotations {
                 apply_annotation_or_vector_markup(&mut doc, annot_op)?;
             }
 
-            // 1E. AcroForm Text & Checkbox updates directly via PDFium
+            // AcroForm Text & Checkbox updates directly via PDFium
             for fu in &req.form_updates {
                 apply_pdfium_form_field_update(&mut doc, fu)?;
             }
@@ -617,14 +617,14 @@ pub fn execute_commit_pdf_edits(
         })
         .map_err(SafeSaveError::io_error)?;
 
-    // Step 2: Apply Choice (Combo/List) & Radio `/V` updates + `/NeedAppearances true` via `lopdf`
+    // Apply Choice (Combo/List) & Radio `/V` updates and `/NeedAppearances true` via `lopdf`
     if !req.form_updates.is_empty() {
         if let Ok(updated) = apply_lopdf_form_updates_and_need_appearances(&edited_bytes, &req.form_updates) {
             edited_bytes = updated;
         }
     }
 
-    // Step 3: Optional form flattening (`page.flatten()`) via PDFium so portal uploads are permanent
+    // Flatten form fields (`page.flatten()`) via PDFium when requested
     if req.flatten_forms {
         edited_bytes = pdf_engine
             .with_pdfium(|pdfium| {
@@ -643,14 +643,14 @@ pub fn execute_commit_pdf_edits(
             .map_err(SafeSaveError::io_error)?;
     }
 
-    // Step 4: Keep newly embedded text searchable by repairing shared-glyph `/ToUnicode` entries
+    // Repair shared-glyph `/ToUnicode` maps so newly embedded text stays searchable
     if !req.in_place_text_edits.is_empty() || !req.added_texts.is_empty() {
         if let Ok(Some(repaired)) = crate::pdf::tounicode::repair_tounicode_maps(&edited_bytes) {
             edited_bytes = repaired;
         }
     }
 
-    // Step 5: Commit atomically (`.tmp` write + fsync + PDFium verify + lock check + Recycle Bin swap)
+    // Commit atomically (`.tmp` write, fsync, PDFium verify, lock check, Recycle Bin swap)
     commit_pdf_bytes_safely(&edited_bytes, page_count, save_mode, pdf_engine)
 }
 
@@ -1237,7 +1237,7 @@ fn load_image_from_source(source: &str) -> Result<DynamicImage, String> {
 }
 
 // ============================================================================
-// 4. Crash-Recovery Draft Persistence (`%LOCALAPPDATA%\LocalPDF\recovery\`)
+// Crash-Recovery Draft Persistence (`%LOCALAPPDATA%\LocalPDF\recovery\`)
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1569,10 +1569,8 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let rec_dir = tmp.path().join("recovery");
 
-        // --------------------------------------------------------------------
-        // Part A: Scanned / Image-Only Page Detection + Perimeter Background
-        //         Color Sampling + Cover & Text + All Remaining Markup Types
-        // --------------------------------------------------------------------
+        // Scanned / Image-Only Page Detection, Perimeter Background Sampling,
+        // Cover & Text, and Markup Annotations
         let scanned_pdf = tmp.path().join("scanned_receipt.pdf");
         engine
             .with_pdfium(|pdfium| {
@@ -1735,10 +1733,8 @@ mod tests {
             1
         );
 
-        // --------------------------------------------------------------------
-        // Part B: Interactive AcroForm Inspection, Filling (Text, Checkbox,
-        //         Combo, Radio) & Form Flattening
-        // --------------------------------------------------------------------
+        // Interactive AcroForm Inspection, Filling (Text, Checkbox, Combo, Radio),
+        // and Form Flattening
         let form_pdf = tmp.path().join("application_form.pdf");
         {
             let mut doc = LoDocument::with_version("1.7");
