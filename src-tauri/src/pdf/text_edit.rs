@@ -674,7 +674,7 @@ pub fn apply_in_place_text_edits<'a>(
                 }
             };
 
-            // Stage 2: Load matched Windows / bundled OFL TrueType subset font and replace object
+            // Stage 2: Load matched Windows TrueType fallback font and replace object
             if let Some((category, is_bold, is_italic, desired_size, desired_fill, bx, by)) =
                 inspected
             {

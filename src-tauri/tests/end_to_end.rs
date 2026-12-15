@@ -1,9 +1,9 @@
 //! End-to-End Integration Test Suite
 //!
 //! Covers cross-module workflows and edge cases:
-//! 1. Password-encrypted PDFs across full-text index privacy, thumbnail disk-cache exclusion,
+//! 1. Password-encrypted PDFs across full-text index privacy, in-memory thumbnail cache exclusion,
 //!    Merge, Split, Compress, and In-Place Edit + crash-recovery suppression.
-//! 2. Subset font tag stripping, bundled OFL TrueType fallback (`resources/fonts/`), and Unicode
+//! 2. Subset font tag stripping, Windows system TrueType fallback, and Unicode
 //!    CID (`> U+00FF`) glyph embedding & searchability round-trip.
 //! 3. `< 2 MB` target size ceiling (`<= 1,980,000` bytes) and unreachable-target graceful reporting.
 //! 4. Safe atomic file transactions: collision-free copy naming, corrupt-byte rollback, Windows

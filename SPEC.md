@@ -21,8 +21,8 @@ LocalPDF is a minimal desktop PDF manager, viewer, and editor for Windows. It co
 - Multi-page word-processor paragraph reflow when editing existing PDF glyph runs.
 - Cryptographic X.509 / `.pfx` PKI certificate signing or validation (signatures are visual handwritten/typed/image stamps).
 
-### 1.3 Permissive Licensing Requirement
-All runtime libraries, native engines, UI packages, and bundled fonts use permissive open-source licenses (`MIT`, `Apache-2.0`, `BSD-2/3-Clause`, `ISC`, `Zlib`, `CC0`, `SIL OFL-1.1`), keeping the project free of copyleft (`GPL` / `AGPL`) restrictions.
+### 1.3 Open-Source Licensing Requirement
+All runtime libraries, native engines, UI packages, and embedded fonts use permissive open-source licenses (`MIT`, `Apache-2.0`, `BSD-3-Clause`, `0BSD`, `ISC`, `Zlib`, `Unicode-3.0`, `CC0-1.0`, `Public Domain`, `SIL OFL-1.1`) or unmodified weak file-level copyleft (`MPL-2.0` via transitive Tauri dependencies), keeping the project free of strong copyleft (`GPL` / `AGPL`) restrictions. Full notices are maintained in `THIRD_PARTY_NOTICES.md`.
 
 ---
 
@@ -30,7 +30,7 @@ All runtime libraries, native engines, UI packages, and bundled fonts use permis
 
 ### 2.1 Technology Stack
 - **Desktop Shell & Native Backend:** Tauri v2 (`Rust`, `MIT / Apache-2.0`) using Windows WebView2.
-- **Frontend UI:** React 19, TypeScript, Vite, Tailwind CSS, Zustand, `@dnd-kit`, and Lucide Icons (`MIT`).
+- **Frontend UI:** React 19, TypeScript, Vite, Tailwind CSS, Zustand, `@dnd-kit` (`MIT` / `Apache-2.0`), and Lucide Icons (`ISC`).
 - **PDF Rendering & Page-Object Engine:** PDFium (`pdfium.dll`, `BSD-3-Clause`, non-V8/non-XFA build) bound via `pdfium-render` (`MIT / Apache-2.0`) behind a global mutex executed on background worker threads.
 - **Structural PDF & Image Pipeline:** `lopdf`, `image`, and `flate2` (`MIT / Apache-2.0`) for DPI-aware image downsampling, JPEG/Flate recompression, `/SMask` alpha preservation, SHA-256 duplicate-stream deduplication, bookmark remapping, and form-field collision namespacing.
 - **Local Search & Folder Sync:** SQLite with **FTS5** via `rusqlite` (`bundled`, `MIT`) and `notify` (`CC0-1.0`, Windows `ReadDirectoryChangesW`).
@@ -75,6 +75,7 @@ flowchart TD
 ### 3.1 Local Indexing & Search
 - Linking a folder indexes `.pdf` metadata (`path`, `size`, `mtime`, header/footer fingerprint, `page_count`, `title`, `author`, `is_encrypted`, `is_favorite`, `last_opened_at`) and per-page plain text in an SQLite FTS5 virtual table (`unicode61 remove_diacritics 2`).
 - Live filesystem events (`notify`) re-index modified files, prune deleted entries, and match fingerprints on renames/moves so `Favorites` and `Recents` stay linked.
+- **Safe History & Folder Actions:** Removing or clearing entries from **Recents** only clears history without touching files on disk, and **Favorites** only toggles star state; Recycle Bin deletion is restricted to real **Folders**.
 - **Privacy Rule for Encrypted PDFs:** Password-protected PDFs are indexed by filename and file size only (`is_encrypted = true`). Decrypted body text, page thumbnails, and crash-recovery drafts are never written to disk.
 
 ### 3.2 Merge PDF & Organize Pages
@@ -92,7 +93,7 @@ flowchart TD
 - Preserves vector text and `/SMask` alpha channels, deduplicates identical streams by SHA-256 hash, never outputs a file larger than its input, and provides a side-by-side **Before / After** visual zoom preview.
 
 ### 3.5 Edit PDF, Signatures, Markup & Forms
-- **Editing Existing Text:** Inspects `FPDF_PAGEOBJ_TEXT` spans on the active page for inline editing or removal. Reuses the embedded font when all characters exist and size is unchanged; otherwise resolves a matching Windows system font (`C:\Windows\Fonts`) with CID Unicode support for codepoints above `U+00FF` (or built-in PDF Base-14 fallback).
+- **Editing Existing Text:** Inspects `FPDF_PAGEOBJ_TEXT` spans on the active page for inline editing or removal. Reuses the embedded font when all characters exist and size is unchanged; otherwise resolves a matching Windows system font (`C:\Windows\Fonts`) with CID Unicode support for codepoints above `U+00FF` (or built-in PDF Base-14 fallback) and repairs shared-glyph `/ToUnicode` tables after saving so spaces and hyphens stay searchable.
 - **Cover & Text:** Detects scanned image-only pages and allows dragging a region to perimeter-sample the median paper background color (`#RRGGBB`), placing an opaque mask with editable text on top.
 - **Signatures & Images:** Supports variable-width Bezier ink drawing, typed signatures with bundled script fonts, uploaded signature photos with automatic paper-background transparency removal, and local image placement with aspect-locked resizing and 90° rotation.
 - **Markup & Forms:** Supports `Highlight`, `Underline`, `Strikethrough`, `Freehand Pen`, `Rectangle`, `Ellipse`, `Line`, `Arrow`, and `Sticky Note` annotations, plus interactive form filling (`Text`, `Multiline`, `Checkbox`, `Radio`, `Combo`, `List`) with optional flattening on save, multi-step Undo/Redo, and local crash-recovery drafts.
