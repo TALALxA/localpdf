@@ -35,7 +35,7 @@ Download the latest Windows 10 / 11 (x64) release from the [Releases](https://gi
   - Compare **Before** and **After** visual quality side by side before saving, or compress multiple files in batch.
 
 - **Edit PDF, Sign & Fill Forms**
-  - **Add Text & Cover & Text:** Add new text boxes anywhere or drag **Cover & Text** over existing text (on both digital and scanned PDFs) to match the paper background color and type replacement text on top, with built-in Arabic/RTL shaping and bidirectional text support.
+  - **Add & Replace Text:** Add new text boxes anywhere, or drag **Cover & Text** over existing text (on both digital and scanned PDFs) to match the paper background color and type replacement text on top, with built-in Arabic/RTL shaping and bidirectional text support.
   - **Signatures & Images:** Draw a smooth handwritten signature, upload a photo of a signature on paper (with automatic background removal), or place images and stamps.
   - **Markup & Forms:** Highlight, underline, strikethrough, draw freehand ink or shapes (`Box`, `Circle`, `Line`, `Arrow`), and fill interactive PDF form fields (with an option to flatten fields on save).
   - **Re-Editable Layers:** Click any inserted text, cover box, signature, image, highlight, drawing, or shape to move, resize, edit, or delete it anytime — even after reopening a PDF saved by LocalPDF.
