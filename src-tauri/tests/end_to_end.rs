@@ -27,9 +27,7 @@ use localpdf_app_lib::pdf::engine::PdfEngine;
 use localpdf_app_lib::pdf::merge_split::{
     execute_assemble_and_save, execute_split_pdf, PageRecipeItem, SourcePdfInput, SplitModeSpec,
 };
-use localpdf_app_lib::pdf::text_edit::{
-    inspect_page_editable_text, strip_subset_font_prefix, InPlaceTextEditOp,
-};
+use localpdf_app_lib::pdf::rtl_shaping::prepare_line_for_pdfium;
 use lopdf::xref::XrefType;
 use lopdf::{dictionary, Document as LoDocument, Object, ObjectId, StringFormat};
 use md5::{Digest as _, Md5};
@@ -435,17 +433,13 @@ fn encrypted_pdf_end_to_end_privacy_viewer_merge_split_compress_and_edit() {
     assert_eq!(cmp_analysis.page_count, 2);
     assert!(compressed_bytes.starts_with(b"%PDF-"));
 
-    // 7. In-Place Edit Unlocked Encrypted PDF + Verify Crash-Recovery Disk Suppression
-    save_editor_recovery_draft(&rec_dir, &enc_path, true, r#"{"inPlaceEdits":{"0:0":{}}}"#)
+    // 7. Cover & Text Edit on Unlocked Encrypted PDF + Verify Crash-Recovery Disk Suppression
+    save_editor_recovery_draft(&rec_dir, &enc_path, true, r#"{"addedTexts":[{}]}"#)
         .expect("encrypted recovery draft call");
     assert!(
         load_editor_recovery_draft(&rec_dir, &enc_path).is_none(),
         "crash-recovery drafts must be suppressed for encrypted PDFs"
     );
-
-    let p1_spans = inspect_page_editable_text(&engine, &enc_path, 0, Some("Vault#2026!".to_string()))
-        .expect("inspect encrypted spans");
-    assert_eq!(p1_spans.spans.len(), 1);
 
     let edited_enc_out = tmp.path().join("payroll_sanitized.pdf");
     execute_commit_pdf_edits(
@@ -453,15 +447,20 @@ fn encrypted_pdf_end_to_end_privacy_viewer_merge_split_compress_and_edit() {
         &PdfEditCommitRequest {
             source_path: enc_path.to_string_lossy().into_owned(),
             password: Some("Vault#2026!".to_string()),
-            in_place_text_edits: vec![InPlaceTextEditOp {
+            added_texts: vec![AddedTextBoxOp {
                 page_index: 0,
-                object_index: p1_spans.spans[0].object_index,
-                original_text: p1_spans.spans[0].text.clone(),
-                new_text: "SALARY-BAND-PUBLIC-L4".to_string(),
-                color_hex: Some("#0F172A".to_string()),
-                font_size_pts: None,
+                left: 0.10,
+                top: 0.12,
+                width: 0.50,
+                height: 0.06,
+                text: "SALARY-BAND-PUBLIC-L4".to_string(),
+                font_family: "sans".to_string(),
+                font_size_pts: 13.0,
+                color_hex: "#0F172A".to_string(),
+                bold: false,
+                italic: false,
+                cover_background_hex: Some("#FFFFFF".to_string()),
             }],
-            added_texts: vec![],
             added_images: vec![],
             annotations: vec![],
             form_updates: vec![],
@@ -471,15 +470,8 @@ fn encrypted_pdf_end_to_end_privacy_viewer_merge_split_compress_and_edit() {
             destination_path: edited_enc_out.clone(),
         },
     )
-    .expect("commit in-place edit on encrypted pdf");
+    .expect("commit cover & text edit on encrypted pdf");
 
-    assert!(
-        engine
-            .search_in_document(&edited_enc_out, "CONFIDENTIAL-SALARY-88921", None)
-            .unwrap()
-            .is_empty(),
-        "replaced confidential span must be removed from output content stream"
-    );
     assert_eq!(
         engine
             .search_in_document(&edited_enc_out, "SALARY-BAND-PUBLIC-L4", None)
@@ -490,28 +482,18 @@ fn encrypted_pdf_end_to_end_privacy_viewer_merge_split_compress_and_edit() {
 }
 
 // ============================================================================
-// Test 2: Subset Font Tag Stripping & Unicode CID (`> U+00FF`) TrueType Fallback
+// Test 2: Unicode CID (`> U+00FF`) TrueType Fallback & Arabic RTL Shaping
 // ============================================================================
 
 #[test]
-fn subset_font_stripping_system_font_fallback_and_unicode_cid_roundtrip() {
-    assert_eq!(
-        strip_subset_font_prefix("BCDFEE+Calibri-Bold"),
-        "Calibri-Bold"
-    );
-    assert_eq!(
-        strip_subset_font_prefix("ZZZZZZ+TimesNewRomanPS-ItalicMT"),
-        "TimesNewRomanPS-ItalicMT"
-    );
-    assert_eq!(strip_subset_font_prefix("ArialMT"), "ArialMT");
-    assert_eq!(
-        strip_subset_font_prefix("abc123+NotASubsetPrefix"),
-        "abc123+NotASubsetPrefix"
-    );
+fn unicode_cid_system_font_fallback_and_arabic_rtl_roundtrip() {
+    let shaped_ar = prepare_line_for_pdfium("جامعة البحرين 2026");
+    assert!(shaped_ar.is_rtl);
+    assert!(shaped_ar.visual_text.starts_with("2026 "));
 
     let engine = PdfEngine::discover(None, None);
 
-    // Create a base-14 PDF (ASCII Helvetica) and replace text in-place with Unicode CID glyphs (`€`, `—`, `Ł`)
+    // Create a base-14 PDF and add Unicode CID (`€`, `—`, `Ł`) + Arabic RTL text boxes
     let tmp = tempfile::tempdir().expect("tempdir");
     let src_pdf = tmp.path().join("ascii_invoice.pdf");
     engine
@@ -531,7 +513,6 @@ fn subset_font_stripping_system_font_fallback_and_unicode_cid_roundtrip() {
         })
         .expect("create ascii pdf");
 
-    let report = inspect_page_editable_text(&engine, &src_pdf, 0, None).expect("inspect ascii");
     let unicode_out = tmp.path().join("unicode_invoice.pdf");
 
     execute_commit_pdf_edits(
@@ -539,29 +520,51 @@ fn subset_font_stripping_system_font_fallback_and_unicode_cid_roundtrip() {
         &PdfEditCommitRequest {
             source_path: src_pdf.to_string_lossy().into_owned(),
             password: None,
-            in_place_text_edits: vec![InPlaceTextEditOp {
-                page_index: 0,
-                object_index: report.spans[0].object_index,
-                original_text: report.spans[0].text.clone(),
-                // Contains Euro sign U+20AC (`> 0xFF`), triggering `cid_unicode = true` TrueType embedding
-                new_text: "Montant: €1,450 — Café".to_string(),
-                color_hex: Some("#1E293B".to_string()),
-                font_size_pts: Some(14.0),
-            }],
-            added_texts: vec![AddedTextBoxOp {
-                page_index: 0,
-                left: 0.12,
-                top: 0.30,
-                width: 0.5,
-                height: 0.08,
-                text: "Référence: Ł-2026 — Payé".to_string(),
-                font_family: "calibri".to_string(),
-                font_size_pts: 12.0,
-                color_hex: "#0F172A".to_string(),
-                bold: true,
-                italic: false,
-                cover_background_hex: None,
-            }],
+            added_texts: vec![
+                AddedTextBoxOp {
+                    page_index: 0,
+                    left: 0.12,
+                    top: 0.12,
+                    width: 0.5,
+                    height: 0.06,
+                    // Contains Euro sign U+20AC (`> 0xFF`), triggering `cid_unicode = true` TrueType embedding
+                    text: "Montant: €1,450 — Café".to_string(),
+                    font_family: "sans".to_string(),
+                    font_size_pts: 14.0,
+                    color_hex: "#1E293B".to_string(),
+                    bold: false,
+                    italic: false,
+                    cover_background_hex: Some("#FFFFFF".to_string()),
+                },
+                AddedTextBoxOp {
+                    page_index: 0,
+                    left: 0.12,
+                    top: 0.30,
+                    width: 0.5,
+                    height: 0.08,
+                    text: "Référence: Ł-2026 — Payé".to_string(),
+                    font_family: "calibri".to_string(),
+                    font_size_pts: 12.0,
+                    color_hex: "#0F172A".to_string(),
+                    bold: true,
+                    italic: false,
+                    cover_background_hex: None,
+                },
+                AddedTextBoxOp {
+                    page_index: 0,
+                    left: 0.42,
+                    top: 0.45,
+                    width: 0.45,
+                    height: 0.08,
+                    text: "التقويم الأكاديمي 2026/2027".to_string(),
+                    font_family: "mono".to_string(),
+                    font_size_pts: 13.0,
+                    color_hex: "#0F172A".to_string(),
+                    bold: false,
+                    italic: false,
+                    cover_background_hex: None,
+                },
+            ],
             added_images: vec![],
             annotations: vec![],
             form_updates: vec![],

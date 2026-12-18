@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Audits production licenses for both the Node.js frontend and Rust backend,
- * and optionally regenerates Section 3 of THIRD_PARTY_NOTICES.md directly from
+ * and optionally regenerates Section 2 of THIRD_PARTY_NOTICES.md directly from
  * the installed license files in `node_modules/` and Cargo's local registry.
  *
  * Usage:
@@ -305,7 +305,7 @@ function readLocalLicenseText(pkgList, preferredNames, filePattern, stripHeaderR
   return null;
 }
 
-function buildSection3(nodePkgs, rustCrates) {
+function buildSection2(nodePkgs, rustCrates) {
   const runtimeNode = nodePkgs.filter((p) => !p.isTypeOnly);
   const runtimeRust = rustCrates.filter((c) => c.runtime);
   const allRuntime = [...runtimeNode, ...runtimeRust];
@@ -319,14 +319,14 @@ function buildSection3(nodePkgs, rustCrates) {
   });
 
   const md = [];
-  md.push('## 3. Runtime Open-Source Dependencies (Frontend & Rust Backend)');
+  md.push('## 2. Runtime Open-Source Dependencies (Frontend & Rust Backend)');
   md.push('');
   md.push(
     'This section lists all direct and transitive runtime dependencies compiled into the Windows `LocalPDF` binary (`LocalPDF.exe`), together with their copyright notices and the full text of each applicable license. Build-time-only tools (such as Vite, TypeScript, Tailwind CSS, and Rust procedural macros) are not distributed in the application binary.'
   );
   md.push('');
 
-  md.push('### 3.1 Frontend Runtime Packages (Node.js)');
+  md.push('### 2.1 Frontend Runtime Packages (Node.js)');
   md.push('');
   md.push('| Package | Version | License | Copyright / Attribution |');
   md.push('| :--- | :--- | :--- | :--- |');
@@ -335,7 +335,7 @@ function buildSection3(nodePkgs, rustCrates) {
   }
   md.push('');
 
-  md.push('### 3.2 Rust Runtime Crates (Windows `x86_64`)');
+  md.push('### 2.2 Rust Runtime Crates (Windows `x86_64`)');
   md.push('');
   md.push(
     'Bundled **SQLite** (via `rusqlite` / `libsqlite3-sys`) is dedicated to the **Public Domain** (https://www.sqlite.org/copyright.html).'
@@ -449,7 +449,7 @@ function buildSection3(nodePkgs, rustCrates) {
     },
   ];
 
-  md.push('### 3.3 Full License Texts');
+  md.push('### 2.3 Full License Texts');
   md.push('');
   for (const spec of licenseSources) {
     if (!requiredLicenseIds.has(spec.id)) continue;
@@ -505,15 +505,15 @@ function main() {
 
   if (WRITE_NOTICES) {
     const existing = fs.readFileSync(NOTICES_PATH, 'utf8').replace(/\r\n/g, '\n');
-    const marker = '## 3.';
+    const marker = '## 2.';
     const idx = existing.indexOf(marker);
     if (idx === -1) {
       throw new Error(`Could not find "${marker}" heading in ${NOTICES_PATH}`);
     }
     const prefix = existing.slice(0, idx).trimEnd();
-    const section3 = buildSection3(nodePkgs, rustCrates);
-    fs.writeFileSync(NOTICES_PATH, `${prefix}\n\n${section3}`, 'utf8');
-    console.log(`[audit-licenses] Updated Section 3 of ${NOTICES_PATH}.`);
+    const section2 = buildSection2(nodePkgs, rustCrates);
+    fs.writeFileSync(NOTICES_PATH, `${prefix}\n\n${section2}`, 'utf8');
+    console.log(`[audit-licenses] Updated Section 2 of ${NOTICES_PATH}.`);
   }
 }
 

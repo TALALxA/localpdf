@@ -20,7 +20,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -110,6 +111,64 @@ pub struct CachedCompressionEntry {
     pub compressed_bytes: Vec<u8>,
 }
 
+/// Lightweight cooperative cancellation token checked across compression loops.
+#[derive(Clone)]
+pub struct CompressionCancelToken {
+    generation: Arc<AtomicU64>,
+    expected: u64,
+}
+
+impl CompressionCancelToken {
+    pub fn never() -> Self {
+        Self {
+            generation: Arc::new(AtomicU64::new(0)),
+            expected: 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.generation.load(Ordering::Acquire) != self.expected
+    }
+
+    #[inline]
+    pub fn check(&self) -> Result<(), SafeSaveError> {
+        if self.is_cancelled() {
+            Err(SafeSaveError::cancelled())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Coordinates active compression jobs so starting a new run or cancelling
+/// immediately aborts any previous in-flight compression worker.
+pub struct CompressionCancelController {
+    generation: Arc<AtomicU64>,
+}
+
+impl CompressionCancelController {
+    pub fn new() -> Self {
+        Self {
+            generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Cancels any previous job and returns a fresh token for the new job.
+    pub fn begin_job(&self) -> CompressionCancelToken {
+        let next = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        CompressionCancelToken {
+            generation: Arc::clone(&self.generation),
+            expected: next,
+        }
+    }
+
+    /// Cancels any currently running compression job.
+    pub fn cancel_active(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 /// Bounded in-memory cache of analyzed compressed PDF buffers so users can
 /// inspect side-by-side Before/After page renders and commit saves instantaneously
 /// without writing temporary unapproved files to disk.
@@ -174,6 +233,20 @@ pub fn compress_pdf_in_memory(
     password: Option<String>,
     mode: CompressionMode,
 ) -> Result<(Vec<u8>, CompressionAnalysisItem), SafeSaveError> {
+    let never = CompressionCancelToken::never();
+    compress_pdf_in_memory_cancellable(pdf_engine, pdf_path, password, mode, &never)
+}
+
+/// Same as `compress_pdf_in_memory`, checking `cancel` between pages, images, and tiers
+/// so superseded or aborted compression jobs release CPU and memory promptly.
+pub fn compress_pdf_in_memory_cancellable(
+    pdf_engine: &PdfEngine,
+    pdf_path: &Path,
+    password: Option<String>,
+    mode: CompressionMode,
+    cancel: &CompressionCancelToken,
+) -> Result<(Vec<u8>, CompressionAnalysisItem), SafeSaveError> {
+    cancel.check()?;
     if !pdf_path.is_file() {
         return Err(SafeSaveError::io_error(format!(
             "Source PDF does not exist: {:?}",
@@ -183,6 +256,7 @@ pub fn compress_pdf_in_memory(
 
     let raw_disk_bytes = fs::read(pdf_path)
         .map_err(|e| SafeSaveError::io_error(format!("Failed reading PDF {:?}: {e}", pdf_path)))?;
+    cancel.check()?;
     let original_bytes_len = raw_disk_bytes.len() as u64;
 
     let norm_path = normalize_path_str(pdf_path);
@@ -198,6 +272,9 @@ pub fn compress_pdf_in_memory(
     // Load in PDFium to verify/decrypt, count pages, and measure rendered image bounds in inches
     let (page_count, normalized_pdfium_bytes, display_inches_map) = pdf_engine
         .with_pdfium(|pdfium| {
+            if cancel.is_cancelled() {
+                return Err("CANCELLED".to_string());
+            }
             let pwd_ref = zero_pwd.as_ref().map(|z| z.as_str());
             let mut doc = match pdfium.load_pdf_from_byte_slice(&raw_disk_bytes, pwd_ref) {
                 Ok(d) => d,
@@ -210,7 +287,10 @@ pub fn compress_pdf_in_memory(
             };
 
             let pages_len = u32::from(doc.pages().len());
-            let inches_map = collect_max_image_display_inches(&doc);
+            let inches_map = collect_max_image_display_inches(&doc, cancel)?;
+            if cancel.is_cancelled() {
+                return Err("CANCELLED".to_string());
+            }
             let norm_bytes = if was_encrypted {
                 let mut clean_doc = pdfium
                     .create_new_pdf()
@@ -230,7 +310,9 @@ pub fn compress_pdf_in_memory(
             Ok((pages_len, norm_bytes, inches_map))
         })
         .map_err(|msg| {
-            if msg == "PASSWORD_REQUIRED" {
+            if msg == "CANCELLED" {
+                SafeSaveError::cancelled()
+            } else if msg == "PASSWORD_REQUIRED" {
                 SafeSaveError::io_error(format!(
                     "'{file_name}' is password-protected. Unlock it before compressing."
                 ))
@@ -239,6 +321,7 @@ pub fn compress_pdf_in_memory(
             }
         })?;
 
+    cancel.check()?;
     if page_count == 0 {
         return Err(SafeSaveError::verify_failed("PDF contains 0 pages."));
     }
@@ -251,12 +334,13 @@ pub fn compress_pdf_in_memory(
         &normalized_pdfium_bytes
     };
 
+    cancel.check()?;
     let base_lo_doc = LoDocument::load_mem(base_working_bytes).map_err(|e| {
         SafeSaveError::io_error(format!("Failed parsing PDF object structure: {e}"))
     })?;
 
     // Pre-decode all eligible raster Image XObjects ONCE so multi-tier `< 2 MB` search is fast.
-    let decoded_images = decode_eligible_pdf_images(&base_lo_doc, &display_inches_map);
+    let decoded_images = decode_eligible_pdf_images(&base_lo_doc, &display_inches_map, cancel)?;
 
     let target_ceiling = match mode {
         CompressionMode::TargetMaxMb { max_mb } => Some(portal_target_ceiling_bytes(max_mb)),
@@ -335,9 +419,15 @@ pub fn compress_pdf_in_memory(
         };
 
     for tier in effective_tiers {
-        if let Some(candidate) =
-            run_single_compression_tier(&base_lo_doc, &decoded_images, *tier, pdf_engine, page_count)
-        {
+        cancel.check()?;
+        if let Some(candidate) = run_single_compression_tier(
+            &base_lo_doc,
+            &decoded_images,
+            *tier,
+            pdf_engine,
+            page_count,
+            cancel,
+        )? {
             let cand_len = candidate.len() as u64;
             let is_smaller_than_best = best_valid_candidate
                 .as_ref()
@@ -356,6 +446,8 @@ pub fn compress_pdf_in_memory(
             }
         }
     }
+
+    cancel.check()?;
 
     let (final_bytes, already_optimal) = match best_valid_candidate {
         Some(cand) if (cand.len() as u64) < baseline_limit => (cand, false),
@@ -487,15 +579,21 @@ pub fn save_compressed_batch_to_dir(
 
 // --- Internal PDF Image Inspection, Re-encoding & Stream Optimization ---
 
-fn collect_max_image_display_inches(doc: &PdfDocument<'_>) -> HashMap<(u32, u32), (f32, f32)> {
+fn collect_max_image_display_inches(
+    doc: &PdfDocument<'_>,
+    cancel: &CompressionCancelToken,
+) -> Result<HashMap<(u32, u32), (f32, f32)>, String> {
     let mut map: HashMap<(u32, u32), (f32, f32)> = HashMap::new();
 
     for page in doc.pages().iter() {
+        if cancel.is_cancelled() {
+            return Err("CANCELLED".to_string());
+        }
         for obj in page.objects().iter() {
             visit_page_object_for_images(&obj, &mut map, 0);
         }
     }
-    map
+    Ok(map)
 }
 
 fn visit_page_object_for_images(
@@ -526,12 +624,14 @@ fn visit_page_object_for_images(
 fn decode_eligible_pdf_images(
     doc: &LoDocument,
     display_inches_map: &HashMap<(u32, u32), (f32, f32)>,
-) -> Vec<DecodedImageCandidate> {
+    cancel: &CompressionCancelToken,
+) -> Result<Vec<DecodedImageCandidate>, SafeSaveError> {
     // First pass: find all `/SMask` object references so alpha masks stay lossless Flate!
     let mut base_to_smask: HashMap<ObjectId, ObjectId> = HashMap::new();
     let mut all_smask_ids: HashSet<ObjectId> = HashSet::new();
 
     for (&id, obj) in &doc.objects {
+        cancel.check()?;
         let Ok(stream) = obj.as_stream() else {
             continue;
         };
@@ -547,6 +647,7 @@ fn decode_eligible_pdf_images(
     let mut out = Vec::new();
 
     for (&obj_id, obj) in &doc.objects {
+        cancel.check()?;
         let Ok(stream) = obj.as_stream() else {
             continue;
         };
@@ -639,7 +740,7 @@ fn decode_eligible_pdf_images(
         });
     }
 
-    out
+    Ok(out)
 }
 
 fn resolve_supported_color_channels(doc: &LoDocument, dict: &Dictionary) -> Option<usize> {
@@ -762,7 +863,9 @@ fn run_single_compression_tier(
     tier: CompressionTier,
     pdf_engine: &PdfEngine,
     expected_pages: u32,
-) -> Option<Vec<u8>> {
+    cancel: &CompressionCancelToken,
+) -> Result<Option<Vec<u8>>, SafeSaveError> {
+    cancel.check()?;
     let mut doc = base_doc.clone();
 
     // Track target dimensions chosen for base images that own an `/SMask`
@@ -770,6 +873,7 @@ fn run_single_compression_tier(
 
     // Re-encode non-SMask base images
     for cand in decoded_images.iter().filter(|c| !c.is_smask) {
+        cancel.check()?;
         let (target_w, target_h) = compute_downsampled_dims(cand, tier);
         if let Some(smask_id) = cand.linked_smask_id {
             smask_target_dims.insert(smask_id, (target_w, target_h));
@@ -830,6 +934,7 @@ fn run_single_compression_tier(
 
     // Re-encode `/SMask` soft-mask alpha images losslessly with `FlateDecode`
     for cand in decoded_images.iter().filter(|c| c.is_smask) {
+        cancel.check()?;
         let (target_w, target_h) = smask_target_dims
             .get(&cand.obj_id)
             .copied()
@@ -862,7 +967,8 @@ fn run_single_compression_tier(
     }
 
     // Strip optional metadata, deduplicate identical streams, and compress uncompressed streams
-    optimize_pdf_structure(&mut doc, tier.strip_bloat_metadata);
+    cancel.check()?;
+    optimize_pdf_structure(&mut doc, tier.strip_bloat_metadata, cancel)?;
 
     // Serialize using classic CrossReferenceTable for maximum reader compatibility
     doc.reference_table.cross_reference_type = XrefType::CrossReferenceTable;
@@ -878,23 +984,29 @@ fn run_single_compression_tier(
         doc.trailer.remove(stale_key);
     }
 
+    cancel.check()?;
     let mut out_bytes = Vec::new();
-    doc.save_to(&mut out_bytes).ok()?;
+    if doc.save_to(&mut out_bytes).is_err() {
+        return Ok(None);
+    }
 
+    cancel.check()?;
     // Verify with PDFium that the candidate parses cleanly and preserves exact page count!
     let valid = pdf_engine
         .with_pdfium(|pdfium| {
+            if cancel.is_cancelled() {
+                return Err("CANCELLED".to_string());
+            }
             let ver_doc = pdfium
                 .load_pdf_from_byte_slice(&out_bytes, None)
                 .map_err(|e| e.to_string())?;
             Ok(u32::from(ver_doc.pages().len()) == expected_pages)
-        })
-        .unwrap_or(false);
+        });
 
-    if valid {
-        Some(out_bytes)
-    } else {
-        None
+    match valid {
+        Ok(true) => Ok(Some(out_bytes)),
+        Err(ref msg) if msg == "CANCELLED" => Err(SafeSaveError::cancelled()),
+        _ => Ok(None),
     }
 }
 
@@ -964,7 +1076,12 @@ fn encode_flate_image_bytes(img: &DynamicImage, grayscale: bool) -> Option<Vec<u
     enc.finish().ok()
 }
 
-fn optimize_pdf_structure(doc: &mut LoDocument, strip_bloat_metadata: bool) {
+fn optimize_pdf_structure(
+    doc: &mut LoDocument,
+    strip_bloat_metadata: bool,
+    cancel: &CompressionCancelToken,
+) -> Result<(), SafeSaveError> {
+    cancel.check()?;
     if strip_bloat_metadata {
         // Strip bloated XMP edit-history `/Metadata` & private `/PieceInfo` on Catalog and Pages
         if let Ok(cat) = doc.catalog_mut() {
@@ -981,21 +1098,29 @@ fn optimize_pdf_structure(doc: &mut LoDocument, strip_bloat_metadata: bool) {
         }
     }
 
+    cancel.check()?;
     // Compress any uncompressed non-font streams using Zlib/Flate best compression
     doc.compress();
 
+    cancel.check()?;
     // Deduplicate byte-identical stream objects (e.g. repeated company logo across 25 pages)
-    deduplicate_identical_streams(doc);
+    deduplicate_identical_streams(doc, cancel)?;
 
+    cancel.check()?;
     // Prune all unreferenced objects (including stripped `/Thumb`, `/Metadata`, and deduplicated streams)
     doc.prune_objects();
+    Ok(())
 }
 
-fn deduplicate_identical_streams(doc: &mut LoDocument) {
+fn deduplicate_identical_streams(
+    doc: &mut LoDocument,
+    cancel: &CompressionCancelToken,
+) -> Result<(), SafeSaveError> {
     let mut canonical_by_hash: HashMap<[u8; 32], ObjectId> = HashMap::new();
     let mut remap: HashMap<ObjectId, ObjectId> = HashMap::new();
 
     for (&obj_id, obj) in &doc.objects {
+        cancel.check()?;
         let Ok(stream) = obj.as_stream() else {
             continue;
         };
@@ -1017,13 +1142,14 @@ fn deduplicate_identical_streams(doc: &mut LoDocument) {
     }
 
     if remap.is_empty() {
-        return;
+        return Ok(());
     }
 
     for obj in doc.objects.values_mut() {
         rewrite_object_refs(obj, &remap);
     }
     rewrite_dict_refs(&mut doc.trailer, &remap);
+    Ok(())
 }
 
 fn rewrite_object_refs(obj: &mut Object, remap: &HashMap<ObjectId, ObjectId>) {
@@ -1313,5 +1439,44 @@ mod tests {
             }
         }
         assert!(found_smask, "Expected /SMask reference to remain intact");
+    }
+
+    #[test]
+    fn cancels_compression_immediately_when_token_is_superseded() {
+        let engine = PdfEngine::discover(None, None);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pdf_path = tmp.path().join("cancel_me.pdf");
+
+        engine
+            .with_pdfium(|pdfium| {
+                let mut doc = pdfium.create_new_pdf().map_err(|e| e.to_string())?;
+                doc.pages_mut()
+                    .create_page_at_end(PdfPagePaperSize::a4())
+                    .map_err(|e| e.to_string())?;
+                doc.save_to_file(&pdf_path).map_err(|e| e.to_string())
+            })
+            .expect("create pdf");
+
+        let controller = CompressionCancelController::new();
+        let token_one = controller.begin_job();
+        assert!(!token_one.is_cancelled());
+
+        // Starting a second job or explicitly cancelling invalidates the first token
+        let token_two = controller.begin_job();
+        assert!(token_one.is_cancelled());
+        assert!(!token_two.is_cancelled());
+
+        let err = compress_pdf_in_memory_cancellable(
+            &engine,
+            &pdf_path,
+            None,
+            CompressionMode::Balanced,
+            &token_one,
+        )
+        .expect_err("expected cancelled error");
+        assert_eq!(err.code, "CANCELLED");
+
+        controller.cancel_active();
+        assert!(token_two.is_cancelled());
     }
 }

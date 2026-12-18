@@ -1,7 +1,9 @@
 pub mod annotations_forms;
 pub mod compress;
+pub mod editable_overlay;
 pub mod engine;
 pub mod merge_split;
+pub mod rtl_shaping;
 pub mod text_edit;
 pub mod tounicode;
 pub mod viewer;

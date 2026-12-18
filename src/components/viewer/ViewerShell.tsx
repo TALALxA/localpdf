@@ -681,7 +681,6 @@ export function ViewerShell() {
         request: {
           sourcePath: viewerDoc.path,
           password: viewerPasswordMemory ?? null,
-          inPlaceTextEdits: [],
           addedTexts: [],
           addedImages: [],
           annotations: [],

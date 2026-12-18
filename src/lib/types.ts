@@ -175,27 +175,6 @@ export interface CompressionAnalysisItem {
 
 // --- Edit PDF, Signatures, Annotations, Forms & Recovery ---
 
-export interface EditableTextSpan {
-  objectIndex: number;
-  text: string;
-  rect: NormalizedRect;
-  baselineXPts: number;
-  baselineYPts: number;
-  fontSizePts: number;
-  colorHex: string;
-  fontName: string;
-  isBold: boolean;
-  isItalic: boolean;
-  isSerif: boolean;
-  isMonospace: boolean;
-}
-
-export interface PageEditableTextReport {
-  pageIndex: number;
-  isScannedImagePage: boolean;
-  spans: EditableTextSpan[];
-}
-
 export interface SavedSignatureItem {
   id: string;
   label: string;
@@ -223,15 +202,6 @@ export interface PdfFormFieldInfo {
   readOnly: boolean;
 }
 
-export interface InPlaceTextEditOp {
-  pageIndex: number;
-  objectIndex: number;
-  originalText: string;
-  newText: string;
-  colorHex?: string | null;
-  fontSizePts?: number | null;
-}
-
 export interface AddedTextBoxOp {
   pageIndex: number;
   left: number;
@@ -255,6 +225,13 @@ export interface AddedImageOp {
   height: number;
   imageSource: string;
   rotationDegrees: number;
+  isSignature?: boolean;
+}
+
+export interface EditableOverlayState {
+  addedTexts: AddedTextBoxOp[];
+  addedImages: AddedImageOp[];
+  annotations: EditorAnnotationOp[];
 }
 
 export type EditorAnnotationOp =
@@ -266,14 +243,6 @@ export type EditorAnnotationOp =
       top: number;
       width: number;
       height: number;
-      colorHex: string;
-    }
-  | {
-      kind: 'stickyNote';
-      pageIndex: number;
-      left: number;
-      top: number;
-      contents: string;
       colorHex: string;
     }
   | {
@@ -308,7 +277,6 @@ export interface FormFieldUpdateOp {
 export interface PdfEditCommitRequest {
   sourcePath: string;
   password?: string | null;
-  inPlaceTextEdits: InPlaceTextEditOp[];
   addedTexts: AddedTextBoxOp[];
   addedImages: AddedImageOp[];
   annotations: EditorAnnotationOp[];

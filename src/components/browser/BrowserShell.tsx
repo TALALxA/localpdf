@@ -124,7 +124,6 @@ export function BrowserShell() {
   const navigate = useAppStore((s) => s.navigate);
   const openPdfInViewer = useAppStore((s) => s.openPdfInViewer);
   const openTool = useAppStore((s) => s.openTool);
-  const promptLinkFolder = useAppStore((s) => s.promptLinkFolder);
   const bumpLibraryRefresh = useAppStore((s) => s.bumpLibraryRefresh);
 
   const [subfolders, setSubfolders] = useState<SubfolderEntry[]>([]);
@@ -670,16 +669,6 @@ export function BrowserShell() {
                       ? 'Recently viewed PDFs will appear here.'
                       : 'No PDF files in this folder yet.'}
               </p>
-              {activeView !== 'folder' && (
-                <button
-                  type="button"
-                  onClick={promptLinkFolder}
-                  className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-rose-600 text-white"
-                >
-                  <FolderPlus className="w-3.5 h-3.5" />
-                  <span>Add Folder</span>
-                </button>
-              )}
             </div>
           ) : viewMode === 'grid' ? (
             /* Thumbnail Grid Mode */
@@ -939,7 +928,7 @@ export function BrowserShell() {
                           type="button"
                           title="Open in Viewer"
                           onClick={() => openPdfInViewer(file.path)}
-                          className="p-1.5 rounded hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-600 dark:text-zinc-300"
+                          className="p-1.5 rounded text-rose-600 dark:text-rose-400 hover:bg-rose-500/15 transition-colors"
                         >
                           <Eye className="w-3.5 h-3.5" />
                         </button>
@@ -947,7 +936,7 @@ export function BrowserShell() {
                           type="button"
                           title="Edit PDF"
                           onClick={() => openTool('edit', [file.path])}
-                          className="p-1.5 rounded hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-600 dark:text-zinc-300"
+                          className="p-1.5 rounded text-violet-600 dark:text-violet-400 hover:bg-violet-500/15 transition-colors"
                         >
                           <FilePenLine className="w-3.5 h-3.5" />
                         </button>
@@ -955,7 +944,7 @@ export function BrowserShell() {
                           type="button"
                           title="Organize Pages"
                           onClick={() => openTool('organize', [file.path])}
-                          className="p-1.5 rounded hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-600 dark:text-zinc-300"
+                          className="p-1.5 rounded text-sky-600 dark:text-sky-400 hover:bg-sky-500/15 transition-colors"
                         >
                           <LayoutPanelTop className="w-3.5 h-3.5" />
                         </button>
@@ -963,7 +952,7 @@ export function BrowserShell() {
                           type="button"
                           title="Split PDF"
                           onClick={() => openTool('split', [file.path])}
-                          className="p-1.5 rounded hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-600 dark:text-zinc-300"
+                          className="p-1.5 rounded text-orange-600 dark:text-orange-400 hover:bg-orange-500/15 transition-colors"
                         >
                           <Scissors className="w-3.5 h-3.5" />
                         </button>
@@ -971,10 +960,11 @@ export function BrowserShell() {
                           type="button"
                           title="Compress PDF"
                           onClick={() => openTool('compress', [file.path])}
-                          className="p-1.5 rounded hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-600 dark:text-zinc-300"
+                          className="p-1.5 rounded text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/15 transition-colors"
                         >
                           <FileDown className="w-3.5 h-3.5" />
                         </button>
+                        <div className="mx-1 h-3.5 w-px bg-slate-200 dark:bg-zinc-700" />
                         <button
                           type="button"
                           title="Rename PDF"

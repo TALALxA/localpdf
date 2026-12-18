@@ -14,17 +14,16 @@ use crate::pdf::annotations_forms::{
     SavedSignatureItem,
 };
 use crate::pdf::compress::{
-    compress_pdf_in_memory, render_in_memory_pdf_page_png, save_compressed_batch_to_dir,
-    save_compressed_output, CachedCompressionEntry, CompressInputItem, CompressionAnalysisItem,
-    CompressionMode,
+    compress_pdf_in_memory, compress_pdf_in_memory_cancellable, render_in_memory_pdf_page_png,
+    save_compressed_batch_to_dir, save_compressed_output, CachedCompressionEntry,
+    CompressInputItem, CompressionAnalysisItem, CompressionMode,
 };
+use crate::pdf::editable_overlay::{inspect_editable_overlay_from_path, EditableOverlayState};
 use crate::pdf::merge_split::{
     execute_assemble_and_save, execute_split_pdf, PageRecipeItem, SourcePdfInput,
     SplitExecutionResult, SplitModeSpec,
 };
-use crate::pdf::text_edit::{
-    inspect_page_editable_text, sample_region_background_hex, PageEditableTextReport,
-};
+use crate::pdf::text_edit::sample_region_background_hex;
 use crate::pdf::viewer::{InDocSearchMatch, NormalizedRect, PdfDocumentInfo};
 use crate::settings::{strip_win_verbatim_prefix, AppSettings, ThemePreference};
 use crate::AppState;
@@ -216,17 +215,20 @@ pub async fn render_pdf_page_png(
     page_index: u32,
     target_width_px: u32,
     password: Option<String>,
+    strip_overlay: Option<bool>,
 ) -> Result<Response, String> {
     let engine = Arc::clone(&state.pdf_engine);
     let thumb_cache = Arc::clone(&state.thumbnail_cache);
+    let should_strip = strip_overlay.unwrap_or(false);
 
     let png_bytes = tauri::async_runtime::spawn_blocking(move || {
-        engine.render_page_png(
+        engine.render_page_png_with_overlay_mode(
             Path::new(&path),
             page_index,
             target_width_px,
             password,
             Some(thumb_cache.as_ref()),
+            should_strip,
         )
     })
     .await
@@ -334,23 +336,32 @@ pub struct BatchSaveCompressItem {
 }
 
 #[tauri::command]
+pub fn cancel_compress_analysis_cmd(state: State<'_, AppState>) {
+    state.compression_cancel.cancel_active();
+}
+
+#[tauri::command]
 pub async fn analyze_compress_batch_cmd(
     state: State<'_, AppState>,
     inputs: Vec<CompressInputItem>,
     mode: CompressionMode,
 ) -> Result<Vec<CompressionAnalysisItem>, SafeSaveError> {
+    let cancel = state.compression_cancel.begin_job();
     let engine = Arc::clone(&state.pdf_engine);
     let cache = Arc::clone(&state.compression_cache);
 
     tauri::async_runtime::spawn_blocking(move || {
         let mut results = Vec::with_capacity(inputs.len());
         for item in inputs {
-            let (compressed_bytes, mut analysis) = compress_pdf_in_memory(
+            cancel.check()?;
+            let (compressed_bytes, mut analysis) = compress_pdf_in_memory_cancellable(
                 &engine,
                 Path::new(&item.path),
                 item.password,
                 mode,
+                &cancel,
             )?;
+            cancel.check()?;
             let preview_id = cache.insert(CachedCompressionEntry {
                 source_path: analysis.source_path.clone(),
                 page_count: analysis.page_count,
@@ -359,6 +370,7 @@ pub async fn analyze_compress_batch_cmd(
             analysis.preview_id = preview_id;
             results.push(analysis);
         }
+        cancel.check()?;
         Ok(results)
     })
     .await
@@ -476,18 +488,10 @@ pub async fn save_compressed_batch_cmd(
 // --- Edit PDF, Signatures, Annotations, Forms & Crash Recovery ---
 
 #[tauri::command]
-pub async fn inspect_page_editable_text_cmd(
-    state: State<'_, AppState>,
-    path: String,
-    page_index: u32,
-    password: Option<String>,
-) -> Result<PageEditableTextReport, String> {
-    let engine = Arc::clone(&state.pdf_engine);
-    tauri::async_runtime::spawn_blocking(move || {
-        inspect_page_editable_text(&engine, Path::new(&path), page_index, password)
-    })
-    .await
-    .map_err(|e| format!("Inspect editable text worker error: {e}"))?
+pub async fn inspect_editable_overlay_cmd(path: String) -> Result<EditableOverlayState, String> {
+    tauri::async_runtime::spawn_blocking(move || inspect_editable_overlay_from_path(Path::new(&path)))
+        .await
+        .map_err(|e| format!("Overlay inspection worker error: {e}"))?
 }
 
 #[tauri::command]

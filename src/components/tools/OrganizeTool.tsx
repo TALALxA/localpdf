@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   DndContext,
   PointerSensor,
@@ -16,15 +16,16 @@ import {
 import { CSS } from '@dnd-kit/utilities';
 import {
   ArrowLeft,
+  Check,
   FilePlus,
   FilePlus2,
   GripVertical,
   LayoutPanelTop,
-  RotateCcw,
   RotateCw,
   Save,
   Trash2,
   Undo2,
+  X,
 } from 'lucide-react';
 import {
   assemblePdf,
@@ -62,7 +63,6 @@ type OrganizeCard =
       kind: 'source';
       sourceId: string;
       docPath: string;
-      fileName: string;
       password?: string;
       pageIndex: number;
       widthPts: number;
@@ -77,11 +77,26 @@ type OrganizeCard =
       extraRotationDegrees: number;
     };
 
+interface UndoSnapshot {
+  sources: SourceEntry[];
+  cards: OrganizeCard[];
+  selectedIds: Set<string>;
+}
+
+interface FeedbackToast {
+  id: number;
+  message: string;
+  undoSnapshot: UndoSnapshot;
+}
+
 function SortableOrganizeTile({
   card,
   orderIndex,
   selected,
+  anySelected,
+  highlighted,
   canDelete,
+  onRegisterElement,
   onSelect,
   onRotate,
   onDelete,
@@ -89,13 +104,24 @@ function SortableOrganizeTile({
   card: OrganizeCard;
   orderIndex: number;
   selected: boolean;
+  anySelected: boolean;
+  highlighted: boolean;
   canDelete: boolean;
+  onRegisterElement: (id: string, el: HTMLDivElement | null) => void;
   onSelect: (e: React.MouseEvent) => void;
-  onRotate: (delta: number) => void;
+  onRotate: () => void;
   onDelete: () => void;
 }) {
   const { attributes, listeners, setNodeRef, transform, transition } =
     useSortable({ id: card.id });
+
+  const setCombinedRef = useCallback(
+    (el: HTMLDivElement | null) => {
+      setNodeRef(el);
+      onRegisterElement(card.id, el);
+    },
+    [setNodeRef, onRegisterElement, card.id]
+  );
 
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -106,14 +132,16 @@ function SortableOrganizeTile({
 
   return (
     <div
-      ref={setNodeRef}
+      ref={setCombinedRef}
       style={style}
       onClick={onSelect}
       className={`group p-2.5 rounded-xl border transition-all cursor-pointer select-none flex flex-col ${
         selected
           ? 'bg-sky-50/80 dark:bg-sky-950/30 border-sky-500 ring-1 ring-sky-500'
-          : 'bg-white dark:bg-zinc-900 border-slate-200 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700'
-      }`}
+          : highlighted
+            ? 'bg-sky-50/70 dark:bg-sky-950/35 border-sky-500'
+            : 'bg-white dark:bg-zinc-900 border-slate-200 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700'
+      } ${highlighted ? 'animate-card-insert' : ''}`}
     >
       <div className="flex items-center justify-between gap-1 mb-1.5">
         <span
@@ -133,16 +161,8 @@ function SortableOrganizeTile({
         >
           <button
             type="button"
-            onClick={() => onRotate(-90)}
-            title="Rotate 90° left"
-            className="p-1 rounded hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-500"
-          >
-            <RotateCcw className="w-3 h-3" />
-          </button>
-          <button
-            type="button"
-            onClick={() => onRotate(90)}
-            title="Rotate 90° right"
+            onClick={onRotate}
+            title="Rotate 90°"
             className="p-1 rounded hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-500"
           >
             <RotateCw className="w-3 h-3" />
@@ -162,6 +182,18 @@ function SortableOrganizeTile({
       </div>
 
       <div className="relative">
+        <span
+          aria-hidden="true"
+          className={`absolute top-1.5 left-1.5 z-10 w-5 h-5 rounded-full flex items-center justify-center border transition-all ${
+            selected
+              ? 'bg-sky-500 border-sky-500 text-white shadow-xs opacity-100'
+              : anySelected
+                ? 'bg-white/90 dark:bg-zinc-900/90 border-slate-300 dark:border-zinc-600 opacity-100'
+                : 'bg-white/90 dark:bg-zinc-900/90 border-slate-300 dark:border-zinc-600 opacity-0 group-hover:opacity-100'
+          }`}
+        >
+          {selected && <Check className="w-3 h-3 stroke-[3]" />}
+        </span>
         {card.kind === 'source' ? (
           <LazyPageThumbnail
             docPath={card.docPath}
@@ -198,6 +230,8 @@ export function OrganizeTool() {
   const [cards, setCards] = useState<OrganizeCard[]>([]);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [lastClickedIdx, setLastClickedIdx] = useState<number | null>(null);
+  const [highlightedIds, setHighlightedIds] = useState<Set<string>>(new Set());
+  const [toast, setToast] = useState<FeedbackToast | null>(null);
 
   const [confirmReplaceOpen, setConfirmReplaceOpen] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -205,9 +239,90 @@ export function OrganizeTool() {
   const [saveError, setSaveError] = useState<SafeSaveError | null>(null);
 
   const counterRef = useRef(1);
+  const cardElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const pendingScrollCardIdRef = useRef<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } })
   );
+
+  const registerCardElement = useCallback(
+    (id: string, el: HTMLDivElement | null) => {
+      if (el) {
+        cardElementsRef.current.set(id, el);
+      } else {
+        cardElementsRef.current.delete(id);
+      }
+    },
+    []
+  );
+
+  const clearFeedbackTimers = useCallback(() => {
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearFeedbackTimers, [clearFeedbackTimers]);
+
+  useEffect(() => {
+    const targetId = pendingScrollCardIdRef.current;
+    if (!targetId) return;
+    const targetEl = cardElementsRef.current.get(targetId);
+    if (!targetEl) return;
+
+    pendingScrollCardIdRef.current = null;
+    targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [cards]);
+
+  const showToast = (message: string, undoSnapshot: UndoSnapshot) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToast({ id: Date.now(), message, undoSnapshot });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 4000);
+  };
+
+  const dismissToast = () => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToast(null);
+  };
+
+  const handleUndoToast = () => {
+    if (!toast) return;
+    const { sources: prevSources, cards: prevCards, selectedIds: prevSelected } =
+      toast.undoSnapshot;
+    setSources(prevSources);
+    setCards(prevCards);
+    setSelectedIds(new Set(prevSelected));
+    setLastClickedIdx(null);
+    dismissToast();
+  };
+
+  const buildInitialCards = (entry: SourceEntry): OrganizeCard[] =>
+    entry.info.pages.map((p) => ({
+      id: `card_${counterRef.current++}`,
+      kind: 'source',
+      sourceId: entry.sourceId,
+      docPath: entry.path,
+      password: entry.password,
+      pageIndex: p.pageIndex,
+      widthPts: p.widthPts,
+      heightPts: p.heightPts,
+      extraRotationDegrees: 0,
+    }));
 
   const loadPrimaryPdf = async (path: string, password?: string) => {
     const info = await getPdfDocumentInfo(path, password, false);
@@ -218,26 +333,18 @@ export function OrganizeTool() {
       password: info.needsPassword ? undefined : password,
       info,
     };
+    clearFeedbackTimers();
+    pendingScrollCardIdRef.current = null;
     setSources([entry]);
     setSelectedIds(new Set());
+    setLastClickedIdx(null);
+    setHighlightedIds(new Set());
+    setToast(null);
     setSaveOutcome(null);
     setSaveError(null);
 
     if (!info.needsPassword) {
-      setCards(
-        info.pages.map((p) => ({
-          id: `card_${counterRef.current++}`,
-          kind: 'source',
-          sourceId: srcId,
-          docPath: path,
-          fileName: info.fileName,
-          password,
-          pageIndex: p.pageIndex,
-          widthPts: p.widthPts,
-          heightPts: p.heightPts,
-          extraRotationDegrees: 0,
-        }))
-      );
+      setCards(buildInitialCards(entry));
     } else {
       setCards([]);
     }
@@ -270,22 +377,13 @@ export function OrganizeTool() {
       });
       return;
     }
-    const srcId = `ins_${counterRef.current++}`;
-    setSources((prev) => [...prev, { sourceId: srcId, path: picked[0], info }]);
-
-    const newCards: OrganizeCard[] = info.pages.map((p) => ({
-      id: `card_${counterRef.current++}`,
-      kind: 'source',
-      sourceId: srcId,
-      docPath: picked[0],
-      fileName: info.fileName,
-      pageIndex: p.pageIndex,
-      widthPts: p.widthPts,
-      heightPts: p.heightPts,
-      extraRotationDegrees: 0,
-    }));
-
-    insertCardsAfterSelection(newCards);
+    const newEntry: SourceEntry = {
+      sourceId: `ins_${counterRef.current++}`,
+      path: picked[0],
+      info,
+    };
+    setSources((prev) => [...prev, newEntry]);
+    insertCardsAfterSelection(buildInitialCards(newEntry));
   };
 
   const handleInsertBlankPage = () => {
@@ -306,6 +404,10 @@ export function OrganizeTool() {
   };
 
   const insertCardsAfterSelection = (toInsert: OrganizeCard[]) => {
+    if (toInsert.length === 0) return;
+
+    dismissToast();
+    pendingScrollCardIdRef.current = toInsert[0].id;
     setCards((prev) => {
       if (selectedIds.size === 0) return [...prev, ...toInsert];
       let lastSelIdx = -1;
@@ -319,7 +421,27 @@ export function OrganizeTool() {
         ...prev.slice(lastSelIdx + 1),
       ];
     });
+
+    setHighlightedIds(new Set(toInsert.map((c) => c.id)));
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedIds(new Set());
+      highlightTimerRef.current = null;
+    }, 1700);
   };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && selectedIds.size > 0) {
+        setSelectedIds(new Set());
+        setLastClickedIdx(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedIds.size]);
 
   const handleTileClick = (e: React.MouseEvent, cardId: string, index: number) => {
     if (e.shiftKey && lastClickedIdx !== null) {
@@ -332,28 +454,26 @@ export function OrganizeTool() {
         }
         return next;
       });
+      setLastClickedIdx(index);
       return;
     }
 
-    if (e.ctrlKey || e.metaKey) {
-      setSelectedIds((prev) => {
-        const next = new Set(prev);
-        if (next.has(cardId)) next.delete(cardId);
-        else next.add(cardId);
-        return next;
-      });
-    } else {
-      setSelectedIds(new Set([cardId]));
-    }
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(cardId)) next.delete(cardId);
+      else next.add(cardId);
+      return next;
+    });
     setLastClickedIdx(index);
   };
 
-  const rotateSelected = (delta: number) => {
+  const rotateSelected = () => {
     if (selectedIds.size === 0) return;
+    dismissToast();
     setCards((prev) =>
       prev.map((c) =>
         selectedIds.has(c.id)
-          ? { ...c, extraRotationDegrees: c.extraRotationDegrees + delta }
+          ? { ...c, extraRotationDegrees: c.extraRotationDegrees + 90 }
           : c
       )
     );
@@ -361,13 +481,81 @@ export function OrganizeTool() {
 
   const deleteSelected = () => {
     if (selectedIds.size === 0 || selectedIds.size >= cards.length) return;
+    const snapshot = {
+      sources,
+      cards,
+      selectedIds: new Set(selectedIds),
+    };
+    const count = selectedIds.size;
+    const singleIndex =
+      count === 1 ? cards.findIndex((c) => selectedIds.has(c.id)) : -1;
+
     setCards((prev) => prev.filter((c) => !selectedIds.has(c.id)));
     setSelectedIds(new Set());
+    setLastClickedIdx(null);
+    showToast(
+      count === 1 && singleIndex >= 0
+        ? `Page ${singleIndex + 1} deleted`
+        : `${count} pages deleted`,
+      snapshot
+    );
+  };
+
+  const deleteSingleCard = (cardId: string, index: number) => {
+    if (cards.length <= 1) return;
+    const snapshot = {
+      sources,
+      cards,
+      selectedIds: new Set(selectedIds),
+    };
+    setCards((prev) => prev.filter((c) => c.id !== cardId));
+    setSelectedIds((prev) => {
+      const n = new Set(prev);
+      n.delete(cardId);
+      return n;
+    });
+    setLastClickedIdx(null);
+    showToast(`Page ${index + 1} deleted`, snapshot);
+  };
+
+  const hasChanges =
+    primarySource !== null &&
+    !primarySource.info.needsPassword &&
+    (cards.length !== primarySource.info.pages.length ||
+      cards.some(
+        (card, idx) =>
+          card.kind !== 'source' ||
+          card.sourceId !== primarySource.sourceId ||
+          card.pageIndex !== idx ||
+          ((card.extraRotationDegrees % 360) + 360) % 360 !== 0
+      ));
+
+  const handleReset = () => {
+    if (!primarySource || !hasChanges) return;
+    const snapshot = {
+      sources,
+      cards,
+      selectedIds: new Set(selectedIds),
+    };
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    pendingScrollCardIdRef.current = null;
+    setSources([primarySource]);
+    setCards(buildInitialCards(primarySource));
+    setSelectedIds(new Set());
+    setLastClickedIdx(null);
+    setHighlightedIds(new Set());
+    setSaveOutcome(null);
+    setSaveError(null);
+    showToast('Reset to original pages', snapshot);
   };
 
   const handleDragEnd = (event: DragEndEvent) => {
     const { active, over } = event;
     if (!over || active.id === over.id) return;
+    dismissToast();
     setCards((prev) => {
       const oldIdx = prev.findIndex((c) => c.id === active.id);
       const newIdx = prev.findIndex((c) => c.id === over.id);
@@ -394,6 +582,7 @@ export function OrganizeTool() {
 
   const handleSaveAsCopy = async () => {
     if (!primarySource || cards.length === 0) return;
+    dismissToast();
     setSaveError(null);
     setSaveOutcome(null);
 
@@ -428,6 +617,7 @@ export function OrganizeTool() {
 
   const executeReplaceOriginal = async () => {
     if (!primarySource || cards.length === 0) return;
+    dismissToast();
     setConfirmReplaceOpen(false);
     setSaveError(null);
     setSaveOutcome(null);
@@ -443,8 +633,6 @@ export function OrganizeTool() {
         items: buildRecipeItems(),
         replaceOriginalPath: primarySource.path,
       });
-      setSaveOutcome(outcome);
-      // Reload clean replaced document state
       await loadPrimaryPdf(primarySource.path);
       setSaveOutcome(outcome);
     } catch (err) {
@@ -515,26 +703,18 @@ export function OrganizeTool() {
         />
       ) : (
         <>
-          {/* Action Toolbar */}
-          <div className="mb-4 p-3 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+          {/* Action Toolbar (pinned while scrolling long documents) */}
+          <div className="sticky top-3 z-20 mb-4 p-3 rounded-xl bg-white/95 dark:bg-zinc-900/95 backdrop-blur-sm border border-slate-200 dark:border-zinc-800 shadow-sm flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 disabled={selectedIds.size === 0}
-                onClick={() => rotateSelected(-90)}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 disabled:opacity-40"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Rotate Left</span>
-              </button>
-              <button
-                type="button"
-                disabled={selectedIds.size === 0}
-                onClick={() => rotateSelected(90)}
+                onClick={rotateSelected}
+                title="Rotate selected pages 90°"
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 disabled:opacity-40"
               >
                 <RotateCw className="w-3.5 h-3.5" />
-                <span>Rotate Right</span>
+                <span>Rotate</span>
               </button>
               <button
                 type="button"
@@ -574,25 +754,44 @@ export function OrganizeTool() {
             </div>
 
             <div className="flex items-center gap-2">
+              <span className="text-slate-500 dark:text-zinc-400 font-medium tabular-nums">
+                {cards.length} {cards.length === 1 ? 'page' : 'pages'}
+                {selectedIds.size > 0 ? ` · ${selectedIds.size} selected` : ''}
+              </span>
+
+              <div className="h-4 w-px bg-slate-200 dark:bg-zinc-700" />
+
+              {selectedIds.size < cards.length && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds(new Set(cards.map((c) => c.id)))}
+                  className="px-2 py-1 text-slate-500 hover:text-slate-900 dark:hover:text-zinc-200"
+                >
+                  Select All
+                </button>
+              )}
+              {selectedIds.size > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedIds(new Set());
+                    setLastClickedIdx(null);
+                  }}
+                  className="px-2 py-1 text-slate-500 hover:text-slate-900 dark:hover:text-zinc-200"
+                >
+                  Clear
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() =>
-                  setSelectedIds(
-                    selectedIds.size === cards.length
-                      ? new Set()
-                      : new Set(cards.map((c) => c.id))
-                  )
+                disabled={!hasChanges}
+                onClick={handleReset}
+                title={
+                  hasChanges
+                    ? 'Reset all page changes'
+                    : 'No changes to reset'
                 }
-                className="px-2 py-1 text-slate-500 hover:text-slate-900 dark:hover:text-zinc-200"
-              >
-                {selectedIds.size === cards.length ? 'Clear' : 'Select All'}
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  loadPrimaryPdf(primarySource.path, primarySource.password)
-                }
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-zinc-800"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-40"
               >
                 <Undo2 className="w-3.5 h-3.5" />
                 <span>Reset</span>
@@ -617,38 +816,34 @@ export function OrganizeTool() {
                     card={card}
                     orderIndex={idx}
                     selected={selectedIds.has(card.id)}
+                    anySelected={selectedIds.size > 0}
+                    highlighted={highlightedIds.has(card.id)}
                     canDelete={cards.length > 1}
+                    onRegisterElement={registerCardElement}
                     onSelect={(e) => handleTileClick(e, card.id, idx)}
-                    onRotate={(delta) =>
+                    onRotate={() => {
+                      dismissToast();
                       setCards((prev) =>
                         prev.map((c) =>
                           c.id === card.id
                             ? {
                                 ...c,
                                 extraRotationDegrees:
-                                  c.extraRotationDegrees + delta,
+                                  c.extraRotationDegrees + 90,
                               }
                             : c
                         )
-                      )
-                    }
-                    onDelete={() => {
-                      if (cards.length <= 1) return;
-                      setCards((prev) => prev.filter((c) => c.id !== card.id));
-                      setSelectedIds((prev) => {
-                        const n = new Set(prev);
-                        n.delete(card.id);
-                        return n;
-                      });
+                      );
                     }}
+                    onDelete={() => deleteSingleCard(card.id, idx)}
                   />
                 ))}
               </div>
             </SortableContext>
           </DndContext>
 
-          {/* Safe Save Footer */}
-          <div className="mt-6 p-4 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-4">
+          {/* Safe Save Footer (pinned at bottom of viewport while scrolling) */}
+          <div className="sticky bottom-4 z-20 mt-6 p-4 rounded-xl bg-white/95 dark:bg-zinc-900/95 backdrop-blur-sm border border-slate-200 dark:border-zinc-800 shadow-lg flex flex-wrap items-center justify-between gap-4">
             <div className="text-xs text-slate-600 dark:text-zinc-300">
               <span className="font-semibold text-slate-900 dark:text-zinc-100">
                 {primarySource.info.fileName}
@@ -687,6 +882,32 @@ export function OrganizeTool() {
           onCancel={() => setConfirmReplaceOpen(false)}
           onConfirm={executeReplaceOriginal}
         />
+      )}
+
+      {toast && (
+        <div
+          key={toast.id}
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-24 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 px-4 py-2.5 rounded-xl bg-slate-900 dark:bg-zinc-800 text-white text-xs font-medium shadow-lg border border-slate-700/60 dark:border-zinc-700"
+        >
+          <span>{toast.message}</span>
+          <button
+            type="button"
+            onClick={handleUndoToast}
+            className="px-2 py-0.5 rounded-md bg-sky-500/20 hover:bg-sky-500/35 text-sky-300 font-semibold transition-colors"
+          >
+            Undo
+          </button>
+          <button
+            type="button"
+            onClick={dismissToast}
+            aria-label="Dismiss notification"
+            className="p-0.5 rounded text-slate-400 hover:text-white transition-colors"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
       )}
     </div>
   );

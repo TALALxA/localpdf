@@ -8,7 +8,7 @@ pub mod settings;
 use crate::cli_open::extract_pdf_arg;
 use crate::index::db::LibraryDb;
 use crate::index::watcher::LibraryIndexer;
-use crate::pdf::compress::CompressionPreviewCache;
+use crate::pdf::compress::{CompressionCancelController, CompressionPreviewCache};
 use crate::pdf::engine::PdfEngine;
 use crate::pdf::viewer::ThumbnailMemoryCache;
 use crate::settings::{resolve_data_dir_from_exe, SettingsStore};
@@ -22,6 +22,7 @@ pub struct AppState {
     pub db: Arc<LibraryDb>,
     pub indexer: Arc<LibraryIndexer>,
     pub compression_cache: Arc<CompressionPreviewCache>,
+    pub compression_cancel: CompressionCancelController,
     pub thumbnail_cache: Arc<ThumbnailMemoryCache>,
     pub signatures_dir: PathBuf,
     pub recovery_dir: PathBuf,
@@ -86,6 +87,7 @@ pub fn run() {
                 db,
                 indexer,
                 compression_cache: Arc::new(CompressionPreviewCache::new(32)),
+                compression_cancel: CompressionCancelController::new(),
                 thumbnail_cache: Arc::new(ThumbnailMemoryCache::new(256, 32 * 1024 * 1024)),
                 signatures_dir,
                 recovery_dir,
@@ -119,10 +121,11 @@ pub fn run() {
             commands::assemble_pdf_cmd,
             commands::split_pdf_cmd,
             commands::analyze_compress_batch_cmd,
+            commands::cancel_compress_analysis_cmd,
             commands::render_compressed_preview_page_png,
             commands::save_compressed_single_cmd,
             commands::save_compressed_batch_cmd,
-            commands::inspect_page_editable_text_cmd,
+            commands::inspect_editable_overlay_cmd,
             commands::sample_region_background_cmd,
             commands::inspect_pdf_form_fields_cmd,
             commands::list_saved_signatures_cmd,

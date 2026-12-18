@@ -5,6 +5,7 @@ import {
   ArrowUpRight,
   Bold,
   CheckSquare,
+  ChevronDown,
   Circle,
   Eraser,
   FilePenLine,
@@ -14,7 +15,6 @@ import {
   ImagePlus,
   Italic,
   LayoutPanelLeft,
-  MessageSquarePlus,
   Minus,
   MousePointer,
   PenLine,
@@ -23,20 +23,18 @@ import {
   Redo2,
   RotateCw,
   Save,
-  Sparkles,
   Square,
   Strikethrough,
   Trash2,
   Type,
   Underline,
   Undo2,
-  X,
 } from 'lucide-react';
 import {
   clearRecoveryDraft,
   commitPdfEdits,
   getPdfDocumentInfo,
-  inspectPageEditableText,
+  inspectEditableOverlay,
   inspectPdfFormFields,
   loadRecoveryDraft,
   normalizeSaveError,
@@ -51,11 +49,8 @@ import {
 import type {
   AddedImageOp,
   AddedTextBoxOp,
-  EditableTextSpan,
   EditorAnnotationOp,
   FormFieldUpdateOp,
-  InPlaceTextEditOp,
-  PageEditableTextReport,
   PdfDocumentInfo,
   PdfFormFieldInfo,
   RecoveryDraftEnvelope,
@@ -75,12 +70,7 @@ import {
 // Editor State & Undo/Redo Snapshot Types
 // ============================================================================
 
-type EditorPrimaryMode =
-  | 'select'
-  | 'editText'
-  | 'addText'
-  | 'coverText'
-  | 'markup';
+type EditorPrimaryMode = 'select' | 'addText' | 'coverText' | 'markup';
 
 type MarkupSubTool =
   | 'highlight'
@@ -90,8 +80,7 @@ type MarkupSubTool =
   | 'rectangle'
   | 'ellipse'
   | 'line'
-  | 'arrow'
-  | 'stickyNote';
+  | 'arrow';
 
 interface AddedTextItem extends AddedTextBoxOp {
   id: string;
@@ -107,8 +96,6 @@ type AnnotationItem = EditorAnnotationOp & {
 };
 
 interface EditorSnapshot {
-  /** Keyed by `${pageIndex}:${objectIndex}` */
-  inPlaceEdits: Record<string, InPlaceTextEditOp>;
   addedTexts: AddedTextItem[];
   addedImages: AddedImageItem[];
   annotations: AnnotationItem[];
@@ -117,7 +104,6 @@ interface EditorSnapshot {
 }
 
 const EMPTY_SNAPSHOT: EditorSnapshot = {
-  inPlaceEdits: {},
   addedTexts: [],
   addedImages: [],
   annotations: [],
@@ -142,6 +128,147 @@ const FONT_FAMILIES = [
   { value: 'serif', label: 'Serif' },
   { value: 'mono', label: 'Monospace' },
 ];
+
+interface MarkupToolOption {
+  id: MarkupSubTool;
+  label: string;
+  icon: typeof Highlighter;
+}
+
+const MARKUP_GROUPS: { label: string; items: MarkupToolOption[] }[] = [
+  {
+    label: 'Text Markup',
+    items: [
+      { id: 'highlight', label: 'Highlight', icon: Highlighter },
+      { id: 'underline', label: 'Underline', icon: Underline },
+      { id: 'strikeout', label: 'Strikethrough', icon: Strikethrough },
+    ],
+  },
+  {
+    label: 'Draw & Shapes',
+    items: [
+      { id: 'pen', label: 'Pen', icon: PenLine },
+      { id: 'rectangle', label: 'Box', icon: Square },
+      { id: 'ellipse', label: 'Circle', icon: Circle },
+      { id: 'line', label: 'Line', icon: Minus },
+      { id: 'arrow', label: 'Arrow', icon: ArrowUpRight },
+    ],
+  },
+];
+
+const ALL_MARKUP_TOOLS: MarkupToolOption[] = MARKUP_GROUPS.flatMap(
+  (g) => g.items
+);
+
+function getInkBounds(points: [number, number][]): {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+} {
+  let minX = 1;
+  let minY = 1;
+  let maxX = 0;
+  let maxY = 0;
+  for (const [x, y] of points) {
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  }
+  return { minX, minY, maxX, maxY };
+}
+
+type ResizeCorner = 'nw' | 'ne' | 'sw' | 'se';
+
+function computeCornerResize(
+  corner: ResizeCorner,
+  origLeft: number,
+  origTop: number,
+  origWidth: number,
+  origHeight: number,
+  dx: number,
+  dy: number,
+  minW: number,
+  minH: number,
+  lockAspect: boolean
+): { left: number; top: number; width: number; height: number } {
+  const origRight = origLeft + origWidth;
+  const origBottom = origTop + origHeight;
+  const moveLeft = corner === 'nw' || corner === 'sw';
+  const moveTop = corner === 'nw' || corner === 'ne';
+
+  let left = moveLeft
+    ? Math.max(0, Math.min(origRight - minW, origLeft + dx))
+    : origLeft;
+  const right = moveLeft
+    ? origRight
+    : Math.max(origLeft + minW, Math.min(1, origRight + dx));
+  let top = moveTop
+    ? Math.max(0, Math.min(origBottom - minH, origTop + dy))
+    : origTop;
+  const bottom = moveTop
+    ? origBottom
+    : Math.max(origTop + minH, Math.min(1, origBottom + dy));
+
+  let width = right - left;
+  let height = bottom - top;
+
+  if (lockAspect && origWidth > 0.0001 && origHeight > 0.0001) {
+    const ratio = origHeight / origWidth;
+    const maxAvailHeight = moveTop ? origBottom : 1 - origTop;
+    const maxAvailWidth = moveLeft ? origRight : 1 - origLeft;
+
+    let targetH = width * ratio;
+    if (targetH > maxAvailHeight) {
+      targetH = maxAvailHeight;
+      width = Math.max(minW, Math.min(maxAvailWidth, targetH / ratio));
+    }
+    if (targetH < minH) {
+      targetH = minH;
+      width = Math.max(minW, Math.min(maxAvailWidth, targetH / ratio));
+    }
+    height = targetH;
+
+    if (moveLeft) {
+      left = origRight - width;
+    }
+    if (moveTop) {
+      top = origBottom - height;
+    }
+  }
+
+  return { left, top, width, height };
+}
+
+const RESIZE_CORNERS: { id: ResizeCorner; pos: string; cursor: string }[] = [
+  { id: 'nw', pos: '-top-1.5 -left-1.5', cursor: 'cursor-nwse-resize' },
+  { id: 'ne', pos: '-top-1.5 -right-1.5', cursor: 'cursor-nesw-resize' },
+  { id: 'sw', pos: '-bottom-1.5 -left-1.5', cursor: 'cursor-nesw-resize' },
+  { id: 'se', pos: '-bottom-1.5 -right-1.5', cursor: 'cursor-nwse-resize' },
+];
+
+function CornerResizeHandles({
+  onStartResize,
+  small = false,
+}: {
+  onStartResize: (e: React.PointerEvent, corner: ResizeCorner) => void;
+  small?: boolean;
+}) {
+  const sizeClass = small ? 'w-3 h-3' : 'w-3.5 h-3.5';
+  return (
+    <>
+      {RESIZE_CORNERS.map((c) => (
+        <div
+          key={c.id}
+          onPointerDown={(e) => onStartResize(e, c.id)}
+          title="Drag to resize"
+          className={`pointer-events-auto absolute ${c.pos} ${sizeClass} rounded-full bg-rose-600 border-2 border-white shadow ${c.cursor}`}
+        />
+      ))}
+    </>
+  );
+}
 
 function makeId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
@@ -185,22 +312,11 @@ function rotateDataUrl90Cw(dataUrl: string): Promise<string> {
   });
 }
 
-function isSnapshotNonEmpty(
+function isSnapshotChanged(
   snap: EditorSnapshot,
-  initialForms: Record<string, { textValue: string; checked: boolean }>
+  baseline: EditorSnapshot
 ): boolean {
-  if (Object.keys(snap.inPlaceEdits).length > 0) return true;
-  if (snap.addedTexts.length > 0) return true;
-  if (snap.addedImages.length > 0) return true;
-  if (snap.annotations.length > 0) return true;
-  for (const [wid, cur] of Object.entries(snap.formValues)) {
-    const base = initialForms[wid];
-    if (!base) continue;
-    if (base.textValue !== cur.textValue || base.checked !== cur.checked) {
-      return true;
-    }
-  }
-  return false;
+  return JSON.stringify(snap) !== JSON.stringify(baseline);
 }
 
 // ============================================================================
@@ -310,13 +426,7 @@ export function EditTool() {
   const [pageBitmapUrl, setPageBitmapUrl] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
 
-  // Editable existing-text & form field inspection cache
-  const [textReports, setTextReports] = useState<
-    Record<number, PageEditableTextReport>
-  >({});
-  const [inspectingTextPage, setInspectingTextPage] = useState<number | null>(
-    null
-  );
+  // Form field inspection cache
   const [formFields, setFormFields] = useState<PdfFormFieldInfo[]>([]);
   const [initialFormMap, setInitialFormMap] = useState<
     Record<string, { textValue: string; checked: boolean }>
@@ -324,8 +434,10 @@ export function EditTool() {
   const [flattenForms, setFlattenForms] = useState(false);
 
   // Primary tool mode & styling defaults
-  const [mode, setMode] = useState<EditorPrimaryMode>('editText');
+  const [mode, setMode] = useState<EditorPrimaryMode>('select');
   const [markupTool, setMarkupTool] = useState<MarkupSubTool>('highlight');
+  const [markupMenuOpen, setMarkupMenuOpen] = useState(false);
+  const markupMenuRef = useRef<HTMLDivElement | null>(null);
   const [activeColor, setActiveColor] = useState('#0F172A');
   const [markupColor, setMarkupColor] = useState('#FACC15');
   const [strokeWidthPts, setStrokeWidthPts] = useState(2.2);
@@ -334,11 +446,12 @@ export function EditTool() {
 
   // Selection & modals
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
-  const [editingSpanKey, setEditingSpanKey] = useState<string | null>(null);
   const [sigModalOpen, setSigModalOpen] = useState(false);
   const [confirmReplaceOpen, setConfirmReplaceOpen] = useState(false);
 
-  // Undo / Redo snapshot stack
+  // Undo / Redo snapshot stack & loaded document baseline
+  const [initialSnapshot, setInitialSnapshot] =
+    useState<EditorSnapshot>(EMPTY_SNAPSHOT);
   const [past, setPast] = useState<EditorSnapshot[]>([]);
   const [present, setPresent] = useState<EditorSnapshot>(EMPTY_SNAPSHOT);
   const [future, setFuture] = useState<EditorSnapshot[]>([]);
@@ -364,8 +477,14 @@ export function EditTool() {
     null
   );
   const itemGestureRef = useRef<{
-    kind: 'move' | 'resize';
-    targetType: 'text' | 'image' | 'annotMarkup';
+    kind: 'move' | 'resize' | 'shapeStart' | 'shapeEnd';
+    corner?: ResizeCorner;
+    targetType:
+      | 'text'
+      | 'image'
+      | 'textMarkup'
+      | 'shape'
+      | 'freehandInk';
     itemId: string;
     startClientX: number;
     startClientY: number;
@@ -373,9 +492,38 @@ export function EditTool() {
     origTop: number;
     origWidth: number;
     origHeight: number;
+    origStartX?: number;
+    origStartY?: number;
+    origEndX?: number;
+    origEndY?: number;
+    origPoints?: [number, number][];
     pushedUndo: boolean;
     preGestureSnapshot: EditorSnapshot;
   } | null>(null);
+
+  // Close Markup dropdown on outside click or Escape
+  useEffect(() => {
+    if (!markupMenuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (
+        markupMenuRef.current &&
+        !markupMenuRef.current.contains(e.target as Node)
+      ) {
+        setMarkupMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMarkupMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [markupMenuOpen]);
 
   // Commit a discrete state transition onto the Undo stack
   const lastCoalesceRef = useRef<{ key: string; at: number } | null>(null);
@@ -444,7 +592,7 @@ export function EditTool() {
     if (!sourcePath) {
       setDocInfo(null);
       setFormFields([]);
-      setTextReports({});
+      setInitialSnapshot(EMPTY_SNAPSHOT);
       setPast([]);
       setPresent(EMPTY_SNAPSHOT);
       setFuture([]);
@@ -464,10 +612,18 @@ export function EditTool() {
         setActivePage((prev) =>
           info.pages.length > 0 ? Math.min(prev, info.pages.length - 1) : 0
         );
-        setTextReports({});
 
         if (!info.needsPassword && !info.errorMessage) {
-          const fields = await inspectPdfFormFields(sourcePath, passwordMemory);
+          const [fields, overlay] = await Promise.all([
+            inspectPdfFormFields(sourcePath, passwordMemory),
+            !info.isEncrypted
+              ? inspectEditableOverlay(sourcePath)
+              : Promise.resolve({
+                  addedTexts: [],
+                  addedImages: [],
+                  annotations: [],
+                }),
+          ]);
           if (cancelled) return;
           setFormFields(fields);
 
@@ -481,17 +637,29 @@ export function EditTool() {
           }
           setInitialFormMap(initMap);
 
+          const hydratedSnapshot: EditorSnapshot = {
+            addedTexts: overlay.addedTexts.map((t) => ({
+              ...t,
+              id: makeId('txt'),
+            })),
+            addedImages: overlay.addedImages.map((img) => ({
+              ...img,
+              id: makeId(img.isSignature ? 'sig' : 'img'),
+              isSignature: Boolean(img.isSignature),
+            })),
+            annotations: overlay.annotations.map((ann) => ({
+              ...ann,
+              id: makeId('ann'),
+            })),
+            formValues: initMap,
+          };
+
+          setSelectedItemId(null);
+          setInitialSnapshot(hydratedSnapshot);
           setPast([]);
           setFuture([]);
-          setPresent({
-            ...EMPTY_SNAPSHOT,
-            formValues: initMap,
-          });
-
-          // Default to Select/Forms if interactive form fields exist, otherwise Edit Text
-          if (fields.length > 0) {
-            setMode('select');
-          }
+          setPresent(hydratedSnapshot);
+          setMode('select');
 
           // Check crash-recovery draft (never stored for encrypted PDFs)
           if (!info.isEncrypted) {
@@ -550,7 +718,8 @@ export function EditTool() {
         sourcePath,
         activePage,
         targetPhysWidth,
-        passwordMemory
+        passwordMemory,
+        true
       )
         .then((u) => {
           if (cancelled) {
@@ -588,57 +757,9 @@ export function EditTool() {
     };
   }, []);
 
-  // Inspect existing editable PDF text objects on activePage when in `editText` mode
-  // OR when `present.inPlaceEdits` contains edits on `activePage` (e.g. restored crash-recovery draft)
-  const activePageHasInPlaceEdits = useMemo(
-    () =>
-      Object.values(present.inPlaceEdits).some(
-        (op) => op.pageIndex === activePage
-      ),
-    [present.inPlaceEdits, activePage]
-  );
-
-  useEffect(() => {
-    if (
-      (mode !== 'editText' && !activePageHasInPlaceEdits) ||
-      !sourcePath ||
-      !docInfo ||
-      docInfo.needsPassword ||
-      docInfo.errorMessage
-    ) {
-      return;
-    }
-    if (textReports[activePage]) return;
-
-    let cancelled = false;
-    setInspectingTextPage(activePage);
-    inspectPageEditableText(sourcePath, activePage, passwordMemory)
-      .then((rep) => {
-        if (!cancelled) {
-          setTextReports((prev) => ({ ...prev, [activePage]: rep }));
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setInspectingTextPage(null);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    mode,
-    activePageHasInPlaceEdits,
-    sourcePath,
-    docInfo,
-    activePage,
-    passwordMemory,
-    textReports,
-  ]);
-
   const hasUnsavedChanges = useMemo(
-    () => isSnapshotNonEmpty(present, initialFormMap),
-    [present, initialFormMap]
+    () => isSnapshotChanged(present, initialSnapshot),
+    [present, initialSnapshot]
   );
 
   // Debounced crash-recovery auto-save (skipped automatically for encrypted PDFs)
@@ -719,7 +840,6 @@ export function EditTool() {
     const bump = (p: number) => {
       counts[p] = (counts[p] ?? 0) + 1;
     };
-    for (const op of Object.values(present.inPlaceEdits)) bump(op.pageIndex);
     for (const t of present.addedTexts) bump(t.pageIndex);
     for (const img of present.addedImages) bump(img.pageIndex);
     for (const ann of present.annotations) bump(ann.pageIndex);
@@ -743,7 +863,6 @@ export function EditTool() {
     try {
       const parsed = JSON.parse(pendingRecovery.draftJson) as EditorSnapshot;
       commitSnapshot(() => ({
-        inPlaceEdits: parsed.inPlaceEdits ?? {},
         addedTexts: parsed.addedTexts ?? [],
         addedImages: parsed.addedImages ?? [],
         annotations: parsed.annotations ?? [],
@@ -780,40 +899,18 @@ export function EditTool() {
     };
   };
 
-  // Surface pointer handlers for creating new text boxes, cover-and-text masks, shapes, highlights, ink, sticky notes
+  // Surface pointer handlers for creating new text boxes, cover-and-text masks, shapes, highlights, and ink
   const handleSurfacePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     // Only act on direct clicks on the page surface background (not child controls)
     if (e.target !== e.currentTarget) return;
 
     setSelectedItemId(null);
-    setEditingSpanKey(null);
 
     const pt = getNormalizedPoint(e.clientX, e.clientY);
     if (!pt) return;
 
-    if (mode === 'select' || mode === 'editText') {
-      return;
-    }
-
-    if (mode === 'markup' && markupTool === 'stickyNote') {
-      const id = makeId('note');
-      commitSnapshot((prev) => ({
-        ...prev,
-        annotations: [
-          ...prev.annotations,
-          {
-            id,
-            kind: 'stickyNote',
-            pageIndex: activePage,
-            left: Math.min(0.92, pt.x),
-            top: Math.min(0.92, pt.y),
-            contents: 'Note',
-            colorHex: '#F59E0B',
-          },
-        ],
-      }));
-      setSelectedItemId(id);
+    if (mode === 'select') {
       return;
     }
 
@@ -856,34 +953,118 @@ export function EditTool() {
       }
 
       setPresent((prev) => {
-        const nextLeft =
-          g.kind === 'move'
-            ? Math.max(0, Math.min(1 - g.origWidth, g.origLeft + dx))
-            : g.origLeft;
-        const nextTop =
-          g.kind === 'move'
-            ? Math.max(0, Math.min(1 - g.origHeight, g.origTop + dy))
-            : g.origTop;
-        const nextWidth =
+        if (g.targetType === 'shape') {
+          const sx = g.origStartX ?? 0;
+          const sy = g.origStartY ?? 0;
+          const ex = g.origEndX ?? 0;
+          const ey = g.origEndY ?? 0;
+          return {
+            ...prev,
+            annotations: prev.annotations.map((ann) => {
+              if (ann.id !== g.itemId || ann.kind !== 'shape') return ann;
+              if (g.kind === 'move') {
+                const minX = Math.min(sx, ex);
+                const maxX = Math.max(sx, ex);
+                const minY = Math.min(sy, ey);
+                const maxY = Math.max(sy, ey);
+                const cdx = Math.max(-minX, Math.min(1 - maxX, dx));
+                const cdy = Math.max(-minY, Math.min(1 - maxY, dy));
+                return {
+                  ...ann,
+                  startX: sx + cdx,
+                  startY: sy + cdy,
+                  endX: ex + cdx,
+                  endY: ey + cdy,
+                };
+              }
+              if (g.kind === 'shapeStart') {
+                return {
+                  ...ann,
+                  startX: Math.max(0, Math.min(1, sx + dx)),
+                  startY: Math.max(0, Math.min(1, sy + dy)),
+                };
+              }
+              if (g.kind === 'shapeEnd') {
+                return {
+                  ...ann,
+                  endX: Math.max(0, Math.min(1, ex + dx)),
+                  endY: Math.max(0, Math.min(1, ey + dy)),
+                };
+              }
+              if (g.kind === 'resize') {
+                const resized = computeCornerResize(
+                  g.corner ?? 'se',
+                  g.origLeft,
+                  g.origTop,
+                  g.origWidth,
+                  g.origHeight,
+                  dx,
+                  dy,
+                  0.015,
+                  0.015,
+                  false
+                );
+                return {
+                  ...ann,
+                  startX: resized.left,
+                  startY: resized.top,
+                  endX: resized.left + resized.width,
+                  endY: resized.top + resized.height,
+                };
+              }
+              return ann;
+            }),
+          };
+        }
+
+        if (g.targetType === 'freehandInk' && g.origPoints) {
+          const { minX, minY, maxX, maxY } = getInkBounds(g.origPoints);
+          const cdx = Math.max(-minX, Math.min(1 - maxX, dx));
+          const cdy = Math.max(-minY, Math.min(1 - maxY, dy));
+          return {
+            ...prev,
+            annotations: prev.annotations.map((ann) =>
+              ann.id === g.itemId && ann.kind === 'freehandInk'
+                ? {
+                    ...ann,
+                    points: g.origPoints!.map(([px, py]) => [
+                      px + cdx,
+                      py + cdy,
+                    ]),
+                  }
+                : ann
+            ),
+          };
+        }
+
+        const minW = g.targetType === 'textMarkup' ? 0.015 : 0.03;
+        const minH = g.targetType === 'textMarkup' ? 0.01 : 0.02;
+        const box =
           g.kind === 'resize'
-            ? Math.max(0.03, Math.min(1 - g.origLeft, g.origWidth + dx))
-            : g.origWidth;
-        const aspectLockedImageHeight =
-          g.kind === 'resize' && g.targetType === 'image' && !e.shiftKey
-            ? Math.max(
-                0.015,
-                Math.min(
-                  1 - g.origTop,
-                  nextWidth * (g.origHeight / Math.max(0.005, g.origWidth))
-                )
+            ? computeCornerResize(
+                g.corner ?? 'se',
+                g.origLeft,
+                g.origTop,
+                g.origWidth,
+                g.origHeight,
+                dx,
+                dy,
+                minW,
+                minH,
+                g.targetType === 'image' && !e.shiftKey
               )
-            : null;
-        const nextHeight =
-          aspectLockedImageHeight !== null
-            ? aspectLockedImageHeight
-            : g.kind === 'resize'
-              ? Math.max(0.02, Math.min(1 - g.origTop, g.origHeight + dy))
-              : g.origHeight;
+            : {
+                left: Math.max(0, Math.min(1 - g.origWidth, g.origLeft + dx)),
+                top: Math.max(0, Math.min(1 - g.origHeight, g.origTop + dy)),
+                width: g.origWidth,
+                height: g.origHeight,
+              };
+        const {
+          left: nextLeft,
+          top: nextTop,
+          width: nextWidth,
+          height: nextHeight,
+        } = box;
 
         if (g.targetType === 'text') {
           return {
@@ -928,13 +1109,6 @@ export function EditTool() {
                 top: nextTop,
                 width: nextWidth,
                 height: nextHeight,
-              };
-            }
-            if (ann.kind === 'stickyNote') {
-              return {
-                ...ann,
-                left: Math.max(0, Math.min(0.95, g.origLeft + dx)),
-                top: Math.max(0, Math.min(0.95, g.origTop + dy)),
               };
             }
             return ann;
@@ -1131,22 +1305,24 @@ export function EditTool() {
     }
   };
 
-  // Start move or corner-resize gesture on an overlay item
+  // Start move or corner-resize gesture on a box overlay item
   const beginItemGesture = (
     e: React.PointerEvent,
     kind: 'move' | 'resize',
-    targetType: 'text' | 'image' | 'annotMarkup',
+    targetType: 'text' | 'image' | 'textMarkup',
     itemId: string,
     origLeft: number,
     origTop: number,
     origWidth: number,
-    origHeight: number
+    origHeight: number,
+    corner?: ResizeCorner
   ) => {
     e.stopPropagation();
     setSelectedItemId(itemId);
     pageSurfaceRef.current?.setPointerCapture(e.pointerId);
     itemGestureRef.current = {
       kind,
+      corner,
       targetType,
       itemId,
       startClientX: e.clientX,
@@ -1155,6 +1331,67 @@ export function EditTool() {
       origTop,
       origWidth,
       origHeight,
+      pushedUndo: false,
+      preGestureSnapshot: present,
+    };
+  };
+
+  // Start move or endpoint/corner resize gesture on a vector shape
+  const beginShapeGesture = (
+    e: React.PointerEvent,
+    kind: 'move' | 'resize' | 'shapeStart' | 'shapeEnd',
+    itemId: string,
+    origStartX: number,
+    origStartY: number,
+    origEndX: number,
+    origEndY: number,
+    corner?: ResizeCorner
+  ) => {
+    e.stopPropagation();
+    setSelectedItemId(itemId);
+    pageSurfaceRef.current?.setPointerCapture(e.pointerId);
+    const minX = Math.min(origStartX, origEndX);
+    const minY = Math.min(origStartY, origEndY);
+    itemGestureRef.current = {
+      kind,
+      corner,
+      targetType: 'shape',
+      itemId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      origLeft: minX,
+      origTop: minY,
+      origWidth: Math.abs(origEndX - origStartX),
+      origHeight: Math.abs(origEndY - origStartY),
+      origStartX,
+      origStartY,
+      origEndX,
+      origEndY,
+      pushedUndo: false,
+      preGestureSnapshot: present,
+    };
+  };
+
+  // Start move gesture on a freehand ink stroke
+  const beginInkGesture = (
+    e: React.PointerEvent,
+    itemId: string,
+    origPoints: [number, number][]
+  ) => {
+    e.stopPropagation();
+    setSelectedItemId(itemId);
+    pageSurfaceRef.current?.setPointerCapture(e.pointerId);
+    itemGestureRef.current = {
+      kind: 'move',
+      targetType: 'freehandInk',
+      itemId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      origLeft: 0,
+      origTop: 0,
+      origWidth: 0,
+      origHeight: 0,
+      origPoints: origPoints.map(([x, y]) => [x, y]),
       pushedUndo: false,
       preGestureSnapshot: present,
     };
@@ -1262,11 +1499,8 @@ export function EditTool() {
     return {
       sourcePath,
       password: passwordMemory ?? null,
-      inPlaceTextEdits: Object.values(present.inPlaceEdits),
       addedTexts: present.addedTexts.map(({ id: _id, ...rest }) => rest),
-      addedImages: present.addedImages.map(
-        ({ id: _id, isSignature: _sig, ...rest }) => rest
-      ),
+      addedImages: present.addedImages.map(({ id: _id, ...rest }) => rest),
       annotations: present.annotations.map(({ id: _id, ...rest }) => rest),
       formUpdates,
       flattenForms,
@@ -1338,7 +1572,6 @@ export function EditTool() {
   };
 
   // Active page items & selected item lookups
-  const currentPageReport = textReports[activePage];
   const currentPageTexts = present.addedTexts.filter(
     (t) => t.pageIndex === activePage
   );
@@ -1381,8 +1614,8 @@ export function EditTool() {
             Edit PDF
           </h1>
           <p className="mt-1.5 text-xs text-slate-500 dark:text-zinc-400 max-w-md mx-auto">
-            Edit existing text, cover and replace text on scanned pages, add
-            signatures or images, highlight, draw, and fill forms.
+            Add text, cover and replace existing text, sign, insert images,
+            highlight, draw, and fill forms.
           </p>
           <button
             type="button"
@@ -1474,23 +1707,6 @@ export function EditTool() {
             <button
               type="button"
               onClick={() => {
-                setMode('editText');
-                setSelectedItemId(null);
-              }}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-medium transition-colors ${
-                mode === 'editText'
-                  ? 'bg-white dark:bg-zinc-900 text-rose-600 dark:text-rose-400 shadow-2xs'
-                  : 'text-slate-600 dark:text-zinc-300 hover:text-slate-900'
-              }`}
-              title="Click existing PDF text lines to edit directly in place"
-            >
-              <PenLine className="w-3.5 h-3.5" />
-              <span>Edit Text</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
                 setMode('addText');
                 setSelectedItemId(null);
               }}
@@ -1516,7 +1732,7 @@ export function EditTool() {
                   ? 'bg-white dark:bg-zinc-900 text-rose-600 dark:text-rose-400 shadow-2xs'
                   : 'text-slate-600 dark:text-zinc-300 hover:text-slate-900'
               }`}
-              title="Drag over scanned or uneditable text to auto-sample paper background and type over it"
+              title="Drag over any area to match the page background and type replacement text over it"
             >
               <Eraser className="w-3.5 h-3.5" />
               <span>Cover & Text</span>
@@ -1542,22 +1758,81 @@ export function EditTool() {
               <span className="hidden lg:inline">Image</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setMode('markup');
-                setSelectedItemId(null);
-              }}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-medium transition-colors ${
-                mode === 'markup'
-                  ? 'bg-white dark:bg-zinc-900 text-rose-600 dark:text-rose-400 shadow-2xs'
-                  : 'text-slate-600 dark:text-zinc-300 hover:text-slate-900'
-              }`}
-              title="Highlight, Underline, Strikethrough, Pen, Shapes & Sticky Notes"
-            >
-              <Highlighter className="w-3.5 h-3.5" />
-              <span>Markup</span>
-            </button>
+            <div ref={markupMenuRef} className="relative">
+              {(() => {
+                const activeMarkupMeta =
+                  ALL_MARKUP_TOOLS.find((t) => t.id === markupTool) ??
+                  ALL_MARKUP_TOOLS[0];
+                const ActiveMarkupIcon =
+                  mode === 'markup' ? activeMarkupMeta.icon : Highlighter;
+                return (
+                  <button
+                    type="button"
+                    onClick={() => setMarkupMenuOpen((open) => !open)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-medium transition-colors ${
+                      mode === 'markup' || markupMenuOpen
+                        ? 'bg-white dark:bg-zinc-900 text-rose-600 dark:text-rose-400 shadow-2xs'
+                        : 'text-slate-600 dark:text-zinc-300 hover:text-slate-900'
+                    }`}
+                    title="Highlight, Underline, Strikethrough, Pen & Shapes"
+                  >
+                    <ActiveMarkupIcon className="w-3.5 h-3.5" />
+                    <span>
+                      {mode === 'markup' ? activeMarkupMeta.label : 'Markup'}
+                    </span>
+                    <ChevronDown
+                      className={`w-3 h-3 transition-transform ${
+                        markupMenuOpen ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
+                );
+              })()}
+
+              {markupMenuOpen && (
+                <div className="absolute right-0 top-full mt-1.5 w-48 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 shadow-xl py-1.5 z-50">
+                  {MARKUP_GROUPS.map((group, groupIdx) => (
+                    <div
+                      key={group.label}
+                      className={
+                        groupIdx > 0
+                          ? 'mt-1 pt-1 border-t border-slate-100 dark:border-zinc-800'
+                          : ''
+                      }
+                    >
+                      <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-zinc-500">
+                        {group.label}
+                      </div>
+                      {group.items.map((item) => {
+                        const Icon = item.icon;
+                        const isActive =
+                          mode === 'markup' && markupTool === item.id;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => {
+                              setMode('markup');
+                              setMarkupTool(item.id);
+                              setSelectedItemId(null);
+                              setMarkupMenuOpen(false);
+                            }}
+                            className={`w-full px-3 py-1.5 text-left text-xs flex items-center gap-2 transition-colors ${
+                              isActive
+                                ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400 font-semibold'
+                                : 'text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800'
+                            }`}
+                          >
+                            <Icon className="w-3.5 h-3.5 shrink-0" />
+                            <span>{item.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         )}
 
@@ -1611,142 +1886,13 @@ export function EditTool() {
         </div>
       </div>
 
-      {/* Contextual Secondary Sub-Toolbar (Markup Options / Selected Object Properties / Form Flattening) */}
+      {/* Fixed-Height Single-Row Contextual Sub-Toolbar (prevents layout shift / PDF jumping) */}
       {docInfo && !docInfo.needsPassword && !docInfo.errorMessage && (
-        <div className="px-4 py-1.5 bg-slate-50 dark:bg-zinc-900/75 border-b border-slate-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
-          <div className="flex flex-wrap items-center gap-2">
-            {mode === 'editText' && (
-              <span className="text-[11px] text-slate-600 dark:text-zinc-300">
-                {inspectingTextPage === activePage
-                  ? 'Reading page text...'
-                  : 'Click any highlighted text on this page to edit or clear it.'}
-              </span>
-            )}
-
-            {(mode === 'addText' || mode === 'coverText') && (
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-[11px] text-slate-500">
-                  {mode === 'coverText'
-                    ? 'Drag a box over old text to cover it and type replacement text:'
-                    : 'Click or drag on the page to add text:'}
-                </span>
-                <select
-                  value={defaultFontFamily}
-                  onChange={(e) => setDefaultFontFamily(e.target.value)}
-                  className="px-2 py-1 rounded-md bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-xs"
-                >
-                  {FONT_FAMILIES.map((f) => (
-                    <option key={f.value} value={f.value}>
-                      {f.label}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  type="number"
-                  min={6}
-                  max={96}
-                  value={defaultFontSize}
-                  onChange={(e) =>
-                    setDefaultFontSize(
-                      Math.max(6, Math.min(96, Number(e.target.value) || 12))
-                    )
-                  }
-                  className="w-14 px-2 py-1 rounded-md bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-xs"
-                  title="Font size (pt)"
-                />
-                <div className="flex items-center gap-1">
-                  {COLOR_PRESETS.slice(0, 5).map((hex) => (
-                    <button
-                      key={hex}
-                      type="button"
-                      onClick={() => setActiveColor(hex)}
-                      style={{ backgroundColor: hex }}
-                      className={`w-4 h-4 rounded-full ${
-                        activeColor === hex
-                          ? 'ring-2 ring-offset-1 ring-rose-500 dark:ring-offset-zinc-900'
-                          : ''
-                      }`}
-                    />
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {mode === 'markup' && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                {(
-                  [
-                    { id: 'highlight', label: 'Highlight', icon: Highlighter },
-                    { id: 'underline', label: 'Underline', icon: Underline },
-                    { id: 'strikeout', label: 'Strike', icon: Strikethrough },
-                    { id: 'pen', label: 'Pen', icon: PenLine },
-                    { id: 'rectangle', label: 'Box', icon: Square },
-                    { id: 'ellipse', label: 'Circle', icon: Circle },
-                    { id: 'line', label: 'Line', icon: Minus },
-                    { id: 'arrow', label: 'Arrow', icon: ArrowUpRight },
-                    { id: 'stickyNote', label: 'Note', icon: MessageSquarePlus },
-                  ] as const
-                ).map((item) => {
-                  const Icon = item.icon;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => setMarkupTool(item.id)}
-                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-md font-medium ${
-                        markupTool === item.id
-                          ? 'bg-rose-600 text-white'
-                          : 'bg-white dark:bg-zinc-800 text-slate-600 dark:text-zinc-300 border border-slate-200 dark:border-zinc-700'
-                      }`}
-                    >
-                      <Icon className="w-3 h-3" />
-                      <span>{item.label}</span>
-                    </button>
-                  );
-                })}
-
-                <div className="h-4 w-px bg-slate-200 dark:bg-zinc-700 mx-1" />
-
-                <div className="flex items-center gap-1">
-                  {COLOR_PRESETS.map((hex) => (
-                    <button
-                      key={hex}
-                      type="button"
-                      onClick={() => setMarkupColor(hex)}
-                      style={{ backgroundColor: hex }}
-                      className={`w-4 h-4 rounded-full ${
-                        markupColor === hex
-                          ? 'ring-2 ring-offset-1 ring-rose-500 dark:ring-offset-zinc-900'
-                          : ''
-                      }`}
-                    />
-                  ))}
-                </div>
-
-                {(markupTool === 'pen' ||
-                  markupTool === 'rectangle' ||
-                  markupTool === 'ellipse' ||
-                  markupTool === 'line' ||
-                  markupTool === 'arrow') && (
-                  <label className="inline-flex items-center gap-1 ml-1 text-[11px] text-slate-500">
-                    <span>Width:</span>
-                    <select
-                      value={strokeWidthPts}
-                      onChange={(e) => setStrokeWidthPts(Number(e.target.value))}
-                      className="px-1.5 py-0.5 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700"
-                    >
-                      <option value={1.2}>Thin</option>
-                      <option value={2.2}>Medium</option>
-                      <option value={4.0}>Thick</option>
-                    </select>
-                  </label>
-                )}
-              </div>
-            )}
-
-            {/* Selected Text Box Inspector */}
-            {selectedTextItem && (
-              <div className="flex flex-wrap items-center gap-1.5 pl-1">
+        <div className="h-10 px-4 bg-slate-50 dark:bg-zinc-900/75 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between gap-3 text-xs shrink-0 overflow-x-auto">
+          <div className="flex items-center gap-2 whitespace-nowrap min-w-0">
+            {selectedTextItem ? (
+              /* Selected Text Box Inspector */
+              <div className="flex items-center gap-1.5">
                 <select
                   value={selectedTextItem.fontFamily}
                   onChange={(e) => {
@@ -1892,15 +2038,11 @@ export function EditTool() {
                   <span>Delete</span>
                 </button>
               </div>
-            )}
-
-            {/* Selected Image / Signature Inspector */}
-            {selectedImageItem && (
+            ) : selectedImageItem ? (
+              /* Selected Image / Signature Inspector */
               <div className="flex items-center gap-2">
                 <span className="text-[11px] font-medium text-slate-600 dark:text-zinc-300">
-                  {selectedImageItem.isSignature
-                    ? 'Signature selected'
-                    : 'Image selected'}
+                  {selectedImageItem.isSignature ? 'Signature' : 'Image'}
                 </span>
                 <button
                   type="button"
@@ -1963,34 +2105,71 @@ export function EditTool() {
                   <span>Delete</span>
                 </button>
               </div>
-            )}
-
-            {/* Selected Annotation Inspector */}
-            {selectedAnnotationItem && (
+            ) : selectedAnnotationItem ? (
+              /* Selected Annotation / Shape / Ink Inspector */
               <div className="flex items-center gap-2">
-                {selectedAnnotationItem.kind === 'stickyNote' && (
-                  <input
-                    type="text"
-                    value={selectedAnnotationItem.contents}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      commitCoalescedSnapshot(
-                        `note_${selectedAnnotationItem.id}`,
-                        (prev) => ({
+                <div className="flex items-center gap-1">
+                  {COLOR_PRESETS.map((hex) => {
+                    const currentHex =
+                      selectedAnnotationItem.kind === 'shape'
+                        ? selectedAnnotationItem.strokeColorHex
+                        : selectedAnnotationItem.colorHex;
+                    return (
+                      <button
+                        key={hex}
+                        type="button"
+                        onClick={() => {
+                          const id = selectedAnnotationItem.id;
+                          commitSnapshot((prev) => ({
+                            ...prev,
+                            annotations: prev.annotations.map((a) => {
+                              if (a.id !== id) return a;
+                              if (a.kind === 'shape') {
+                                return { ...a, strokeColorHex: hex };
+                              }
+                              return { ...a, colorHex: hex };
+                            }),
+                          }));
+                        }}
+                        style={{ backgroundColor: hex }}
+                        className={`w-4 h-4 rounded-full ${
+                          currentHex.toLowerCase() === hex.toLowerCase()
+                            ? 'ring-2 ring-offset-1 ring-rose-500 dark:ring-offset-zinc-900'
+                            : ''
+                        }`}
+                      />
+                    );
+                  })}
+                </div>
+
+                {(selectedAnnotationItem.kind === 'freehandInk' ||
+                  selectedAnnotationItem.kind === 'shape') && (
+                  <label className="inline-flex items-center gap-1 text-[11px] text-slate-500">
+                    <span>Width:</span>
+                    <select
+                      value={selectedAnnotationItem.strokeWidthPts}
+                      onChange={(e) => {
+                        const width = Number(e.target.value);
+                        const id = selectedAnnotationItem.id;
+                        commitSnapshot((prev) => ({
                           ...prev,
                           annotations: prev.annotations.map((a) =>
-                            a.id === selectedAnnotationItem.id &&
-                            a.kind === 'stickyNote'
-                              ? { ...a, contents: val }
+                            a.id === id &&
+                            (a.kind === 'freehandInk' || a.kind === 'shape')
+                              ? { ...a, strokeWidthPts: width }
                               : a
                           ),
-                        })
-                      );
-                    }}
-                    placeholder="Sticky note comment..."
-                    className="w-60 px-2 py-1 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700"
-                  />
+                        }));
+                      }}
+                      className="px-1.5 py-0.5 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700"
+                    >
+                      <option value={1.2}>Thin</option>
+                      <option value={2.2}>Medium</option>
+                      <option value={4.0}>Thick</option>
+                    </select>
+                  </label>
                 )}
+
                 <button
                   type="button"
                   onClick={() => {
@@ -2004,15 +2183,108 @@ export function EditTool() {
                   className="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-500/10 text-rose-600 hover:bg-rose-500/20"
                 >
                   <Trash2 className="w-3 h-3" />
-                  <span>Delete Markup</span>
+                  <span>Delete</span>
                 </button>
+              </div>
+            ) : mode === 'select' ? (
+              <span className="text-[11px] text-slate-600 dark:text-zinc-300">
+                {formFields.length > 0
+                  ? 'Click any inserted item to move or edit it, or click a form field to fill it.'
+                  : 'Click any inserted item to move, resize, or edit it.'}
+              </span>
+            ) : mode === 'addText' || mode === 'coverText' ? (
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] text-slate-500 hidden sm:inline">
+                  {mode === 'coverText'
+                    ? 'Drag over text to cover and replace:'
+                    : 'Click or drag on page to add text:'}
+                </span>
+                <select
+                  value={defaultFontFamily}
+                  onChange={(e) => setDefaultFontFamily(e.target.value)}
+                  className="px-2 py-0.5 rounded-md bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-xs"
+                >
+                  {FONT_FAMILIES.map((f) => (
+                    <option key={f.value} value={f.value}>
+                      {f.label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="number"
+                  min={6}
+                  max={96}
+                  value={defaultFontSize}
+                  onChange={(e) =>
+                    setDefaultFontSize(
+                      Math.max(6, Math.min(96, Number(e.target.value) || 12))
+                    )
+                  }
+                  className="w-14 px-2 py-0.5 rounded-md bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-xs"
+                  title="Font size (pt)"
+                />
+                <div className="flex items-center gap-1">
+                  {COLOR_PRESETS.slice(0, 5).map((hex) => (
+                    <button
+                      key={hex}
+                      type="button"
+                      onClick={() => setActiveColor(hex)}
+                      style={{ backgroundColor: hex }}
+                      className={`w-4 h-4 rounded-full ${
+                        activeColor === hex
+                          ? 'ring-2 ring-offset-1 ring-rose-500 dark:ring-offset-zinc-900'
+                          : ''
+                      }`}
+                    />
+                  ))}
+                </div>
+              </div>
+            ) : (
+              /* Active Markup Tool Options */
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] text-slate-500">Color:</span>
+
+                <div className="flex items-center gap-1">
+                  {COLOR_PRESETS.map((hex) => (
+                    <button
+                      key={hex}
+                      type="button"
+                      onClick={() => setMarkupColor(hex)}
+                      style={{ backgroundColor: hex }}
+                      className={`w-4 h-4 rounded-full ${
+                        markupColor === hex
+                          ? 'ring-2 ring-offset-1 ring-rose-500 dark:ring-offset-zinc-900'
+                          : ''
+                      }`}
+                    />
+                  ))}
+                </div>
+
+                {(markupTool === 'pen' ||
+                  markupTool === 'rectangle' ||
+                  markupTool === 'ellipse' ||
+                  markupTool === 'line' ||
+                  markupTool === 'arrow') && (
+                  <label className="inline-flex items-center gap-1 text-[11px] text-slate-500">
+                    <span>Width:</span>
+                    <select
+                      value={strokeWidthPts}
+                      onChange={(e) => setStrokeWidthPts(Number(e.target.value))}
+                      className="px-1.5 py-0.5 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700"
+                    >
+                      <option value={1.2}>Thin</option>
+                      <option value={2.2}>Medium</option>
+                      <option value={4.0}>Thick</option>
+                    </select>
+                  </label>
+                )}
               </div>
             )}
           </div>
 
           {/* Right side of Sub-Toolbar: Form Flatten Toggle */}
           {formFields.length > 0 && (
-            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none text-[11px] font-medium text-slate-700 dark:text-zinc-200">
+            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none whitespace-nowrap shrink-0 text-[11px] font-medium text-slate-700 dark:text-zinc-200">
               <input
                 type="checkbox"
                 checked={flattenForms}
@@ -2020,7 +2292,7 @@ export function EditTool() {
                 className="rounded accent-rose-600"
               />
               <CheckSquare className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
-              <span>Flatten form fields on save</span>
+              <span>Flatten forms</span>
             </label>
           )}
         </div>
@@ -2044,7 +2316,6 @@ export function EditTool() {
                   onClick={() => {
                     setActivePage(p.pageIndex);
                     setSelectedItemId(null);
-                    setEditingSpanKey(null);
                   }}
                 />
               ))}
@@ -2116,28 +2387,6 @@ export function EditTool() {
               onDismiss={() => setSaveError(null)}
             />
 
-            {/* Scanned / Image-Only Page Helper Banner */}
-            {mode === 'editText' && currentPageReport?.isScannedImagePage && (
-              <div className="mb-4 p-3.5 rounded-xl bg-sky-500/10 border border-sky-500/30 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <Sparkles className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
-                  <p className="text-xs text-slate-800 dark:text-zinc-200">
-                    Page {activePage + 1} is a scanned image, so its text cannot
-                    be edited directly. Use{' '}
-                    <span className="font-semibold">Cover & Text</span> to hide
-                    a section and type over it.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setMode('coverText')}
-                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-sky-600 hover:bg-sky-700 text-white"
-                >
-                  Switch to Cover & Text
-                </button>
-              </div>
-            )}
-
             {/* Encrypted PDF Unlock Card */}
             {docInfo?.needsPassword ? (
               <InlinePasswordCard
@@ -2157,6 +2406,7 @@ export function EditTool() {
               /* Interactive Page Surface */
               <div
                 ref={pageSurfaceRef}
+                onDragStart={(e) => e.preventDefault()}
                 onPointerDown={handleSurfacePointerDown}
                 onPointerMove={handleSurfacePointerMove}
                 onPointerUp={handleSurfacePointerUp}
@@ -2190,21 +2440,9 @@ export function EditTool() {
                 <svg
                   viewBox="0 0 1000 1000"
                   preserveAspectRatio="none"
-                  className="absolute inset-0 w-full h-full pointer-events-none"
+                  style={{ pointerEvents: 'none' }}
+                  className="absolute inset-0 z-10 w-full h-full"
                 >
-                  <defs>
-                    <marker
-                      id="localpdf-arrowhead"
-                      markerWidth="8"
-                      markerHeight="8"
-                      refX="7"
-                      refY="4"
-                      orient="auto"
-                    >
-                      <path d="M0,0 L8,4 L0,8 z" fill="currentColor" />
-                    </marker>
-                  </defs>
-
                   {currentPageAnnotations.map((ann) => {
                     const isSel = ann.id === selectedItemId;
                     if (ann.kind === 'freehandInk') {
@@ -2214,23 +2452,35 @@ export function EditTool() {
                             `${idx === 0 ? 'M' : 'L'} ${x * 1000} ${y * 1000}`
                         )
                         .join(' ');
+                      const sw = ann.strokeWidthPts * 1.6;
                       return (
-                        <path
+                        <g
                           key={ann.id}
-                          d={d}
-                          fill="none"
-                          stroke={ann.colorHex}
-                          strokeWidth={ann.strokeWidthPts * 1.6}
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setSelectedItemId(ann.id);
-                          }}
-                          className={`pointer-events-stroke cursor-pointer ${
-                            isSel ? 'opacity-80' : ''
-                          }`}
-                        />
+                          onPointerDown={(e) =>
+                            beginInkGesture(e, ann.id, ann.points)
+                          }
+                          className="cursor-move"
+                        >
+                          <path
+                            d={d}
+                            fill="none"
+                            stroke="transparent"
+                            strokeWidth={Math.max(18, sw + 14)}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            style={{ pointerEvents: 'stroke' }}
+                          />
+                          <path
+                            d={d}
+                            fill="none"
+                            stroke={ann.colorHex}
+                            strokeWidth={sw}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            style={{ pointerEvents: 'none' }}
+                            className={isSel ? 'opacity-85' : ''}
+                          />
+                        </g>
                       );
                     }
                     if (ann.kind === 'shape') {
@@ -2239,54 +2489,122 @@ export function EditTool() {
                       const x2 = ann.endX * 1000;
                       const y2 = ann.endY * 1000;
                       const sw = ann.strokeWidthPts * 1.6;
+                      const hitW = Math.max(18, sw + 14);
 
                       if (ann.shapeType === 'rectangle') {
+                        const rx = Math.min(x1, x2);
+                        const ry = Math.min(y1, y2);
+                        const rw = Math.abs(x2 - x1);
+                        const rh = Math.abs(y2 - y1);
                         return (
-                          <rect
+                          <g
                             key={ann.id}
-                            x={Math.min(x1, x2)}
-                            y={Math.min(y1, y2)}
-                            width={Math.abs(x2 - x1)}
-                            height={Math.abs(y2 - y1)}
-                            fill={ann.fillColorHex ?? 'none'}
-                            stroke={ann.strokeColorHex}
-                            strokeWidth={sw}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setSelectedItemId(ann.id);
-                            }}
-                            className="pointer-events-all cursor-pointer"
-                          />
+                            onPointerDown={(e) =>
+                              beginShapeGesture(
+                                e,
+                                'move',
+                                ann.id,
+                                ann.startX,
+                                ann.startY,
+                                ann.endX,
+                                ann.endY
+                              )
+                            }
+                            className="cursor-move"
+                          >
+                            <rect
+                              x={rx}
+                              y={ry}
+                              width={rw}
+                              height={rh}
+                              fill="none"
+                              stroke="transparent"
+                              strokeWidth={hitW}
+                              style={{ pointerEvents: 'stroke' }}
+                            />
+                            <rect
+                              x={rx}
+                              y={ry}
+                              width={rw}
+                              height={rh}
+                              fill={ann.fillColorHex ?? 'none'}
+                              stroke={ann.strokeColorHex}
+                              strokeWidth={sw}
+                              style={{ pointerEvents: 'none' }}
+                            />
+                          </g>
                         );
                       }
                       if (ann.shapeType === 'ellipse') {
+                        const cx = (x1 + x2) / 2;
+                        const cy = (y1 + y2) / 2;
+                        const erx = Math.abs(x2 - x1) / 2;
+                        const ery = Math.abs(y2 - y1) / 2;
                         return (
-                          <ellipse
+                          <g
                             key={ann.id}
-                            cx={(x1 + x2) / 2}
-                            cy={(y1 + y2) / 2}
-                            rx={Math.abs(x2 - x1) / 2}
-                            ry={Math.abs(y2 - y1) / 2}
-                            fill={ann.fillColorHex ?? 'none'}
-                            stroke={ann.strokeColorHex}
-                            strokeWidth={sw}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setSelectedItemId(ann.id);
-                            }}
-                            className="pointer-events-all cursor-pointer"
-                          />
+                            onPointerDown={(e) =>
+                              beginShapeGesture(
+                                e,
+                                'move',
+                                ann.id,
+                                ann.startX,
+                                ann.startY,
+                                ann.endX,
+                                ann.endY
+                              )
+                            }
+                            className="cursor-move"
+                          >
+                            <ellipse
+                              cx={cx}
+                              cy={cy}
+                              rx={erx}
+                              ry={ery}
+                              fill="none"
+                              stroke="transparent"
+                              strokeWidth={hitW}
+                              style={{ pointerEvents: 'stroke' }}
+                            />
+                            <ellipse
+                              cx={cx}
+                              cy={cy}
+                              rx={erx}
+                              ry={ery}
+                              fill={ann.fillColorHex ?? 'none'}
+                              stroke={ann.strokeColorHex}
+                              strokeWidth={sw}
+                              style={{ pointerEvents: 'none' }}
+                            />
+                          </g>
                         );
                       }
                       return (
                         <g
                           key={ann.id}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setSelectedItemId(ann.id);
-                          }}
-                          className="pointer-events-stroke cursor-pointer"
+                          onPointerDown={(e) =>
+                            beginShapeGesture(
+                              e,
+                              'move',
+                              ann.id,
+                              ann.startX,
+                              ann.startY,
+                              ann.endX,
+                              ann.endY
+                            )
+                          }
+                          className="cursor-move"
                         >
+                          <line
+                            x1={x1}
+                            y1={y1}
+                            x2={x2}
+                            y2={y2}
+                            stroke="transparent"
+                            strokeWidth={hitW}
+                            strokeLinecap="round"
+                            style={{ pointerEvents: 'stroke' }}
+                          />
                           <line
                             x1={x1}
                             y1={y1}
@@ -2295,6 +2613,7 @@ export function EditTool() {
                             stroke={ann.strokeColorHex}
                             strokeWidth={sw}
                             strokeLinecap="round"
+                            style={{ pointerEvents: 'none' }}
                           />
                           {ann.shapeType === 'arrow' &&
                             (() => {
@@ -2312,15 +2631,28 @@ export function EditTool() {
                               const wy2 =
                                 y2 +
                                 hLen * Math.sin(angle + Math.PI + 0.48);
+                              const pts = `${wx1},${wy1} ${x2},${y2} ${wx2},${wy2}`;
                               return (
-                                <polyline
-                                  points={`${wx1},${wy1} ${x2},${y2} ${wx2},${wy2}`}
-                                  fill="none"
-                                  stroke={ann.strokeColorHex}
-                                  strokeWidth={sw}
-                                  strokeLinecap="round"
-                                  strokeLinejoin="round"
-                                />
+                                <>
+                                  <polyline
+                                    points={pts}
+                                    fill="none"
+                                    stroke="transparent"
+                                    strokeWidth={hitW}
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                    style={{ pointerEvents: 'stroke' }}
+                                  />
+                                  <polyline
+                                    points={pts}
+                                    fill="none"
+                                    stroke={ann.strokeColorHex}
+                                    strokeWidth={sw}
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                    style={{ pointerEvents: 'none' }}
+                                  />
+                                </>
                               );
                             })()}
                         </g>
@@ -2347,228 +2679,132 @@ export function EditTool() {
                   )}
                 </svg>
 
-                {/* 2. Existing PDF Text Spans (`Edit Text` mode + committed in-place live preview) */}
-                {(currentPageReport?.spans ?? []).map((span: EditableTextSpan) => {
-                  const key = `${activePage}:${span.objectIndex}`;
-                  const editedOp = present.inPlaceEdits[key];
-                  const isEditingThis = editingSpanKey === key;
-
-                  if (mode !== 'editText' && !editedOp) {
-                    return null;
-                  }
-
-                  const fontPx = Math.max(
-                    9,
-                    (editedOp?.fontSizePts ?? span.fontSizePts) * zoom
-                  );
-
-                  return (
-                    <div
-                      key={key}
-                      style={{
-                        left: `${span.rect.left * 100}%`,
-                        top: `${span.rect.top * 100}%`,
-                        minWidth: `${span.rect.width * 100}%`,
-                        minHeight: `${span.rect.height * 100}%`,
-                      }}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (mode === 'editText' || editedOp) {
-                          setEditingSpanKey(key);
-                          setSelectedItemId(null);
+                {/* Selection & Resize/Endpoint Handles for Selected Vector Shapes & Freehand Ink */}
+                {selectedAnnotationItem &&
+                  selectedAnnotationItem.pageIndex === activePage &&
+                  selectedAnnotationItem.kind === 'freehandInk' &&
+                  (() => {
+                    const { minX, minY, maxX, maxY } = getInkBounds(
+                      selectedAnnotationItem.points
+                    );
+                    const pad = 0.008;
+                    const left = Math.max(0, minX - pad);
+                    const top = Math.max(0, minY - pad);
+                    const width = Math.min(1 - left, maxX - minX + pad * 2);
+                    const height = Math.min(1 - top, maxY - minY + pad * 2);
+                    return (
+                      <div
+                        style={{
+                          left: `${left * 100}%`,
+                          top: `${top * 100}%`,
+                          width: `${Math.max(0.02, width) * 100}%`,
+                          height: `${Math.max(0.02, height) * 100}%`,
+                        }}
+                        onPointerDown={(e) =>
+                          beginInkGesture(
+                            e,
+                            selectedAnnotationItem.id,
+                            selectedAnnotationItem.points
+                          )
                         }
-                      }}
-                      className={`absolute rounded-[2px] transition-colors ${
-                        isEditingThis
-                          ? 'z-30 ring-2 ring-rose-600 bg-white shadow-md'
-                          : editedOp
-                            ? 'z-10 bg-white ring-1 ring-emerald-500/70 cursor-pointer'
-                            : 'hover:bg-rose-500/10 hover:ring-1 hover:ring-rose-500/70 border border-dashed border-sky-500/40 cursor-text'
-                      }`}
-                    >
-                      {isEditingThis ? (
-                        <div
-                          onClick={(e) => e.stopPropagation()}
-                          className="flex items-center gap-1 p-0.5 bg-white"
-                        >
-                          <input
-                            type="text"
-                            autoFocus
-                            value={editedOp ? editedOp.newText : span.text}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              commitCoalescedSnapshot(`span_${key}`, (prev) => ({
-                                ...prev,
-                                inPlaceEdits: {
-                                  ...prev.inPlaceEdits,
-                                  [key]: {
-                                    pageIndex: activePage,
-                                    objectIndex: span.objectIndex,
-                                    originalText: span.text,
-                                    newText: val,
-                                    colorHex:
-                                      prev.inPlaceEdits[key]?.colorHex ??
-                                      span.colorHex,
-                                    fontSizePts:
-                                      prev.inPlaceEdits[key]?.fontSizePts ??
-                                      span.fontSizePts,
-                                  },
-                                },
-                              }));
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === 'Escape') {
-                                setEditingSpanKey(null);
-                              }
-                            }}
-                            style={{
-                              fontSize: `${fontPx}px`,
-                              color: editedOp?.colorHex ?? span.colorHex,
-                            }}
-                            className="min-w-[140px] px-1 py-0.5 bg-white focus:outline-none"
-                          />
-                          <input
-                            type="number"
-                            min={5}
-                            max={96}
-                            value={Math.round(
-                              editedOp?.fontSizePts ?? span.fontSizePts
-                            )}
-                            onChange={(e) => {
-                              const sz = Math.max(
-                                5,
-                                Math.min(96, Number(e.target.value) || 12)
-                              );
-                              commitCoalescedSnapshot(
-                                `spansz_${key}`,
-                                (prev) => ({
-                                  ...prev,
-                                  inPlaceEdits: {
-                                    ...prev.inPlaceEdits,
-                                    [key]: {
-                                      pageIndex: activePage,
-                                      objectIndex: span.objectIndex,
-                                      originalText: span.text,
-                                      newText:
-                                        prev.inPlaceEdits[key]?.newText ??
-                                        span.text,
-                                      colorHex:
-                                        prev.inPlaceEdits[key]?.colorHex ??
-                                        span.colorHex,
-                                      fontSizePts: sz,
-                                    },
-                                  },
-                                })
-                              );
-                            }}
-                            title="Font size (pt)"
-                            className="w-12 px-1 py-0.5 text-[11px] rounded border border-slate-200 text-slate-800 bg-slate-50"
-                          />
-                          <input
-                            type="color"
-                            value={editedOp?.colorHex ?? span.colorHex}
-                            onChange={(e) => {
-                              const hex = e.target.value;
-                              commitSnapshot((prev) => ({
-                                ...prev,
-                                inPlaceEdits: {
-                                  ...prev.inPlaceEdits,
-                                  [key]: {
-                                    pageIndex: activePage,
-                                    objectIndex: span.objectIndex,
-                                    originalText: span.text,
-                                    newText:
-                                      prev.inPlaceEdits[key]?.newText ??
-                                      span.text,
-                                    colorHex: hex,
-                                    fontSizePts:
-                                      prev.inPlaceEdits[key]?.fontSizePts ??
-                                      span.fontSizePts,
-                                  },
-                                },
-                              }));
-                            }}
-                            title="Text color"
-                            className="w-5 h-5 cursor-pointer border-0 bg-transparent shrink-0"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => {
-                              commitSnapshot((prev) => ({
-                                ...prev,
-                                inPlaceEdits: {
-                                  ...prev.inPlaceEdits,
-                                  [key]: {
-                                    pageIndex: activePage,
-                                    objectIndex: span.objectIndex,
-                                    originalText: span.text,
-                                    newText: '',
-                                    colorHex: span.colorHex,
-                                    fontSizePts: span.fontSizePts,
-                                  },
-                                },
-                              }));
-                              setEditingSpanKey(null);
-                            }}
-                            title="Delete this text line from PDF stream"
-                            className="p-1 rounded text-rose-600 hover:bg-rose-50"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                          {editedOp && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                commitSnapshot((prev) => {
-                                  const copy = { ...prev.inPlaceEdits };
-                                  delete copy[key];
-                                  return { ...prev, inPlaceEdits: copy };
-                                });
-                                setEditingSpanKey(null);
-                              }}
-                              title="Revert to original PDF text"
-                              className="px-1.5 py-0.5 rounded text-[10px] bg-slate-100 text-slate-600 hover:bg-slate-200"
-                            >
-                              Revert
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => setEditingSpanKey(null)}
-                            className="p-0.5 text-slate-400 hover:text-slate-700"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      ) : editedOp ? (
-                        editedOp.newText.trim() === '' ? (
-                          <div className="w-full h-full min-h-[12px] flex items-center">
-                            {mode === 'editText' && (
-                              <span className="text-[9px] text-rose-500/80 px-1 italic">
-                                [Cleared — click to revert]
-                              </span>
-                            )}
-                          </div>
-                        ) : (
-                          <div
-                            style={{
-                              fontSize: `${fontPx}px`,
-                              lineHeight: 1.05,
-                              color: editedOp.colorHex ?? span.colorHex,
-                              fontWeight: span.isBold ? 700 : 400,
-                              fontStyle: span.isItalic ? 'italic' : 'normal',
-                            }}
-                            className="whitespace-pre px-0.5"
-                          >
-                            {editedOp.newText}
-                          </div>
-                        )
-                      ) : null}
-                    </div>
-                  );
-                })}
+                        className="absolute z-20 border border-dashed border-rose-500 rounded cursor-move"
+                      />
+                    );
+                  })()}
 
-                {/* 3. Text Markup Annotations (Highlight, Underline, Strikethrough) & Sticky Notes */}
+                {selectedAnnotationItem &&
+                  selectedAnnotationItem.pageIndex === activePage &&
+                  selectedAnnotationItem.kind === 'shape' &&
+                  (selectedAnnotationItem.shapeType === 'line' ||
+                  selectedAnnotationItem.shapeType === 'arrow' ? (
+                    <>
+                      <div
+                        style={{
+                          left: `${selectedAnnotationItem.startX * 100}%`,
+                          top: `${selectedAnnotationItem.startY * 100}%`,
+                        }}
+                        onPointerDown={(e) =>
+                          beginShapeGesture(
+                            e,
+                            'shapeStart',
+                            selectedAnnotationItem.id,
+                            selectedAnnotationItem.startX,
+                            selectedAnnotationItem.startY,
+                            selectedAnnotationItem.endX,
+                            selectedAnnotationItem.endY
+                          )
+                        }
+                        title="Drag start point"
+                        className="absolute z-30 -translate-x-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full bg-rose-600 border-2 border-white shadow cursor-grab active:cursor-grabbing"
+                      />
+                      <div
+                        style={{
+                          left: `${selectedAnnotationItem.endX * 100}%`,
+                          top: `${selectedAnnotationItem.endY * 100}%`,
+                        }}
+                        onPointerDown={(e) =>
+                          beginShapeGesture(
+                            e,
+                            'shapeEnd',
+                            selectedAnnotationItem.id,
+                            selectedAnnotationItem.startX,
+                            selectedAnnotationItem.startY,
+                            selectedAnnotationItem.endX,
+                            selectedAnnotationItem.endY
+                          )
+                        }
+                        title="Drag end point"
+                        className="absolute z-30 -translate-x-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full bg-rose-600 border-2 border-white shadow cursor-grab active:cursor-grabbing"
+                      />
+                    </>
+                  ) : (
+                    (() => {
+                      const minX = Math.min(
+                        selectedAnnotationItem.startX,
+                        selectedAnnotationItem.endX
+                      );
+                      const minY = Math.min(
+                        selectedAnnotationItem.startY,
+                        selectedAnnotationItem.endY
+                      );
+                      const w = Math.abs(
+                        selectedAnnotationItem.endX -
+                          selectedAnnotationItem.startX
+                      );
+                      const h = Math.abs(
+                        selectedAnnotationItem.endY -
+                          selectedAnnotationItem.startY
+                      );
+                      return (
+                        <div
+                          style={{
+                            left: `${minX * 100}%`,
+                            top: `${minY * 100}%`,
+                            width: `${w * 100}%`,
+                            height: `${h * 100}%`,
+                          }}
+                          className="absolute z-20 border border-dashed border-rose-500 pointer-events-none"
+                        >
+                          <CornerResizeHandles
+                            onStartResize={(e, corner) =>
+                              beginShapeGesture(
+                                e,
+                                'resize',
+                                selectedAnnotationItem.id,
+                                selectedAnnotationItem.startX,
+                                selectedAnnotationItem.startY,
+                                selectedAnnotationItem.endX,
+                                selectedAnnotationItem.endY,
+                                corner
+                              )
+                            }
+                          />
+                        </div>
+                      );
+                    })()
+                  ))}
+
+                {/* 2. Text Markup Annotations (Highlight, Underline, Strikethrough) */}
                 {currentPageAnnotations.map((ann) => {
                   const isSel = ann.id === selectedItemId;
                   if (ann.kind === 'textMarkup') {
@@ -2593,7 +2829,7 @@ export function EditTool() {
                           beginItemGesture(
                             e,
                             'move',
-                            'annotMarkup',
+                            'textMarkup',
                             ann.id,
                             ann.left,
                             ann.top,
@@ -2601,45 +2837,34 @@ export function EditTool() {
                             ann.height
                           )
                         }
-                        className={`absolute cursor-move ${
-                          isSel ? 'ring-2 ring-rose-500' : ''
+                        className={`absolute z-15 cursor-move ${
+                          isSel ? 'ring-2 ring-rose-500' : 'hover:ring-1 hover:ring-rose-400/70'
                         }`}
                       >
                         {ann.markupType === 'strikeout' && (
                           <div
                             style={{ backgroundColor: ann.colorHex }}
-                            className="w-full h-[2.5px] absolute top-1/2 -translate-y-1/2"
+                            className="w-full h-[2.5px] absolute top-1/2 -translate-y-1/2 pointer-events-none"
                           />
                         )}
-                      </div>
-                    );
-                  }
-                  if (ann.kind === 'stickyNote') {
-                    return (
-                      <div
-                        key={ann.id}
-                        style={{
-                          left: `${ann.left * 100}%`,
-                          top: `${ann.top * 100}%`,
-                        }}
-                        onPointerDown={(e) =>
-                          beginItemGesture(
-                            e,
-                            'move',
-                            'annotMarkup',
-                            ann.id,
-                            ann.left,
-                            ann.top,
-                            0.04,
-                            0.04
-                          )
-                        }
-                        title={ann.contents}
-                        className={`absolute z-20 w-6 h-6 rounded-md bg-amber-400 text-slate-900 shadow-md flex items-center justify-center cursor-move ${
-                          isSel ? 'ring-2 ring-rose-600' : ''
-                        }`}
-                      >
-                        <MessageSquarePlus className="w-3.5 h-3.5" />
+                        {isSel && (
+                          <CornerResizeHandles
+                            small
+                            onStartResize={(e, corner) =>
+                              beginItemGesture(
+                                e,
+                                'resize',
+                                'textMarkup',
+                                ann.id,
+                                ann.left,
+                                ann.top,
+                                ann.width,
+                                ann.height,
+                                corner
+                              )
+                            }
+                          />
+                        )}
                       </div>
                     );
                   }
@@ -2685,9 +2910,14 @@ export function EditTool() {
                       }`}
                     >
                       <textarea
+                        dir="auto"
                         value={tb.text}
                         placeholder={
-                          tb.coverBackgroundHex ? 'Type over covered area...' : 'Type text...'
+                          isSel
+                            ? tb.coverBackgroundHex
+                              ? 'Type over covered area...'
+                              : 'Type text...'
+                            : ''
                         }
                         onPointerDown={(e) => {
                           setSelectedItemId(tb.id);
@@ -2714,7 +2944,7 @@ export function EditTool() {
                         }}
                         className="w-full h-full p-0.5 bg-transparent resize-none focus:outline-none overflow-hidden"
                       />
-                      {/* Drag handle bar at top-left when selected + resize handle at bottom-right */}
+                      {/* Move handle pill along top center + 4 corner resize handles when selected */}
                       {isSel && (
                         <>
                           <div
@@ -2730,12 +2960,12 @@ export function EditTool() {
                                 tb.height
                               )
                             }
-                            className="absolute -top-3 left-0 px-1.5 py-0.2 rounded-t bg-rose-600 text-white text-[9px] cursor-move"
+                            className="absolute -top-3.5 left-1/2 -translate-x-1/2 px-1.5 py-0.2 rounded-t bg-rose-600 text-white text-[9px] cursor-move whitespace-nowrap"
                           >
                             Move
                           </div>
-                          <div
-                            onPointerDown={(e) =>
+                          <CornerResizeHandles
+                            onStartResize={(e, corner) =>
                               beginItemGesture(
                                 e,
                                 'resize',
@@ -2744,10 +2974,10 @@ export function EditTool() {
                                 tb.left,
                                 tb.top,
                                 tb.width,
-                                tb.height
+                                tb.height,
+                                corner
                               )
                             }
-                            className="absolute -bottom-1.5 -right-1.5 w-3.5 h-3.5 rounded-full bg-rose-600 border-2 border-white cursor-nwse-resize"
                           />
                         </>
                       )}
@@ -2792,8 +3022,8 @@ export function EditTool() {
                         className="w-full h-full object-fill pointer-events-none"
                       />
                       {isSel && (
-                        <div
-                          onPointerDown={(e) =>
+                        <CornerResizeHandles
+                          onStartResize={(e, corner) =>
                             beginItemGesture(
                               e,
                               'resize',
@@ -2802,10 +3032,10 @@ export function EditTool() {
                               img.left,
                               img.top,
                               img.width,
-                              img.height
+                              img.height,
+                              corner
                             )
                           }
-                          className="absolute -bottom-1.5 -right-1.5 w-3.5 h-3.5 rounded-full bg-rose-600 border-2 border-white cursor-nwse-resize"
                         />
                       )}
                     </div>

@@ -1,4 +1,5 @@
 use crate::index::db::{compute_file_fingerprint, file_size_and_mtime, normalize_path_str};
+use crate::pdf::editable_overlay::strip_editable_overlay_from_path;
 use crate::pdf::engine::PdfEngine;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ColorType, ImageEncoder};
@@ -273,6 +274,25 @@ impl PdfEngine {
         password: Option<String>,
         thumbnail_cache: Option<&ThumbnailMemoryCache>,
     ) -> Result<Vec<u8>, String> {
+        self.render_page_png_with_overlay_mode(
+            pdf_path,
+            page_index,
+            target_width_px,
+            password,
+            thumbnail_cache,
+            false,
+        )
+    }
+
+    pub fn render_page_png_with_overlay_mode(
+        &self,
+        pdf_path: &Path,
+        page_index: u32,
+        target_width_px: u32,
+        password: Option<String>,
+        thumbnail_cache: Option<&ThumbnailMemoryCache>,
+        strip_overlay: bool,
+    ) -> Result<Vec<u8>, String> {
         if !pdf_path.is_file() {
             return Err("PDF file does not exist.".to_string());
         }
@@ -280,7 +300,8 @@ impl PdfEngine {
         let clamped_width = target_width_px.clamp(64, 3840);
         let zeroizing_pwd: Option<Zeroizing<String>> =
             password.filter(|s| !s.is_empty()).map(Zeroizing::new);
-        let is_unencrypted_thumb = zeroizing_pwd.is_none() && clamped_width <= 380;
+        let is_unencrypted_thumb =
+            !strip_overlay && zeroizing_pwd.is_none() && clamped_width <= 380;
 
         let cache_key = if is_unencrypted_thumb {
             thumbnail_cache.and_then(|_| {
@@ -299,11 +320,23 @@ impl PdfEngine {
             }
         }
 
+        let stripped_bytes = if strip_overlay && zeroizing_pwd.is_none() {
+            strip_editable_overlay_from_path(pdf_path)
+        } else {
+            None
+        };
+
         let png_bytes = self.with_pdfium(|pdfium| {
             let pwd_ref = zeroizing_pwd.as_ref().map(|z| z.as_str());
-            let doc = pdfium
-                .load_pdf_from_file(pdf_path, pwd_ref)
-                .map_err(|e| format!("Failed to load PDF for rendering: {e}"))?;
+            let doc = if let Some(ref clean_bytes) = stripped_bytes {
+                pdfium
+                    .load_pdf_from_byte_slice(clean_bytes, None)
+                    .map_err(|e| format!("Failed to load stripped PDF for rendering: {e}"))?
+            } else {
+                pdfium
+                    .load_pdf_from_file(pdf_path, pwd_ref)
+                    .map_err(|e| format!("Failed to load PDF for rendering: {e}"))?
+            };
 
             let idx_u16 = u16::try_from(page_index)
                 .map_err(|_| format!("Page index {page_index} out of bounds."))?;

@@ -7,12 +7,12 @@ import type {
   CompressInputItem,
   CompressionAnalysisItem,
   CompressionMode,
+  EditableOverlayState,
   FolderContents,
   InDocSearchMatch,
   IndexedPdfRecord,
   LibrarySearchHit,
   NormalizedRect,
-  PageEditableTextReport,
   PageRecipeItem,
   PdfDocumentInfo,
   PdfEditCommitRequest,
@@ -194,13 +194,15 @@ export async function renderPdfPageBlobUrl(
   path: string,
   pageIndex: number,
   targetWidthPx: number,
-  password?: string
+  password?: string,
+  stripOverlay = false
 ): Promise<string> {
   const raw = await invoke<ArrayBuffer | Uint8Array>('render_pdf_page_png', {
     path,
     pageIndex,
     targetWidthPx: Math.round(targetWidthPx),
     password: password ?? null,
+    stripOverlay: stripOverlay || null,
   });
   const blob = new Blob([toBlobArrayBuffer(raw)], { type: 'image/png' });
   return URL.createObjectURL(blob);
@@ -285,6 +287,11 @@ export async function analyzeCompressBatch(
   });
 }
 
+export async function cancelCompressAnalysis(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('cancel_compress_analysis_cmd');
+}
+
 export async function renderCompressedPreviewBlobUrl(
   previewId: string,
   pageIndex: number,
@@ -332,16 +339,13 @@ export async function saveCompressedBatch(params: {
 
 // --- Edit PDF, Signatures, Annotations, Forms & Crash Recovery ---
 
-export async function inspectPageEditableText(
-  path: string,
-  pageIndex: number,
-  password?: string
-): Promise<PageEditableTextReport> {
-  return invoke<PageEditableTextReport>('inspect_page_editable_text_cmd', {
-    path,
-    pageIndex,
-    password: password ?? null,
-  });
+export async function inspectEditableOverlay(
+  path: string
+): Promise<EditableOverlayState> {
+  if (!isTauriRuntime()) {
+    return { addedTexts: [], addedImages: [], annotations: [] };
+  }
+  return invoke<EditableOverlayState>('inspect_editable_overlay_cmd', { path });
 }
 
 export async function sampleRegionBackground(

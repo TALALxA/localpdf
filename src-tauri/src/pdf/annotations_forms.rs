@@ -2,11 +2,12 @@ use crate::fs_safe::transaction::{
     commit_pdf_bytes_safely, SafeSaveError, SafeSaveOutcome, SaveMode,
 };
 use crate::index::db::{compute_file_fingerprint, normalize_path_str};
-use crate::pdf::engine::PdfEngine;
-use crate::pdf::text_edit::{
-    apply_in_place_text_edits, parse_hex_color, FallbackFontLoader, FontFamilyCategory,
-    InPlaceTextEditOp,
+use crate::pdf::editable_overlay::{
+    embed_editable_overlay, strip_editable_overlay_from_path, EditableOverlayState,
 };
+use crate::pdf::engine::PdfEngine;
+use crate::pdf::rtl_shaping::prepare_line_for_pdfium;
+use crate::pdf::text_edit::{parse_hex_color, FallbackFontLoader, FontFamilyCategory};
 use crate::pdf::viewer::NormalizedRect;
 use image::codecs::png::PngEncoder;
 use image::{ColorType, DynamicImage, ImageEncoder, Rgba, RgbaImage};
@@ -431,7 +432,7 @@ pub fn inspect_pdf_form_fields(
 // Edit PDF Operations & Atomic Commit Pipeline
 // ============================================================================
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddedTextBoxOp {
     pub page_index: u32,
@@ -453,7 +454,7 @@ pub struct AddedTextBoxOp {
     pub cover_background_hex: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddedImageOp {
     pub page_index: u32,
@@ -465,9 +466,11 @@ pub struct AddedImageOp {
     pub image_source: String,
     #[serde(default)]
     pub rotation_degrees: f32,
+    #[serde(default)]
+    pub is_signature: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum EditorAnnotationOp {
     /// Highlight, Underline, or Strikethrough
@@ -480,15 +483,6 @@ pub enum EditorAnnotationOp {
         top: f32,
         width: f32,
         height: f32,
-        color_hex: String,
-    },
-    /// Standard PDF pop-up Sticky Note comment
-    #[serde(rename_all = "camelCase")]
-    StickyNote {
-        page_index: u32,
-        left: f32,
-        top: f32,
-        contents: String,
         color_hex: String,
     },
     /// Smooth freehand ink polyline
@@ -522,8 +516,6 @@ pub struct PdfEditCommitRequest {
     pub source_path: String,
     pub password: Option<String>,
     #[serde(default)]
-    pub in_place_text_edits: Vec<InPlaceTextEditOp>,
-    #[serde(default)]
     pub added_texts: Vec<AddedTextBoxOp>,
     #[serde(default)]
     pub added_images: Vec<AddedImageOp>,
@@ -551,6 +543,13 @@ pub fn execute_commit_pdf_edits(
         .filter(|s| !s.is_empty())
         .map(Zeroizing::new);
 
+    // Strip any prior LocalPDF editable overlay so re-editing never duplicates previous layers
+    let stripped_source_bytes = if zero_pwd.is_none() {
+        strip_editable_overlay_from_path(src_path)
+    } else {
+        None
+    };
+
     // Pre-decode any added images / visual e-signatures before entering the PDFium lock
     let mut decoded_added_images: Vec<(&AddedImageOp, DynamicImage)> =
         Vec::with_capacity(req.added_images.len());
@@ -560,14 +559,19 @@ pub fn execute_commit_pdf_edits(
         decoded_added_images.push((img_op, dyn_img));
     }
 
-    // Apply PDFium mutations (in-place text edits, cover+text, new text, images/signatures,
-    // standard annotations, vector ink/shapes, Text & Checkbox AcroForm fields)
-    let (mut edited_bytes, page_count) = pdf_engine
+    // Apply base PDFium mutations (Text/Checkbox AcroForm updates & password unlock if needed)
+    let (mut edited_bytes, page_dims) = pdf_engine
         .with_pdfium(|pdfium| {
             let pwd_ref = zero_pwd.as_ref().map(|z| z.as_str());
-            let mut loaded_doc = pdfium
-                .load_pdf_from_file(src_path, pwd_ref)
-                .map_err(|e| format!("Failed opening PDF for editing: {e}"))?;
+            let mut loaded_doc = if let Some(ref stripped) = stripped_source_bytes {
+                pdfium
+                    .load_pdf_from_byte_slice(stripped, None)
+                    .map_err(|e| format!("Failed opening stripped base PDF for editing: {e}"))?
+            } else {
+                pdfium
+                    .load_pdf_from_file(src_path, pwd_ref)
+                    .map_err(|e| format!("Failed opening PDF for editing: {e}"))?
+            };
             let mut doc = if pwd_ref.is_some() {
                 let mut clean_doc = pdfium
                     .create_new_pdf()
@@ -581,29 +585,11 @@ pub fn execute_commit_pdf_edits(
                 loaded_doc
             };
 
-            let total_pages = u32::from(doc.pages().len());
-            let mut font_loader = FallbackFontLoader::new();
-
-            // Direct content-stream existing-text edits
-            apply_in_place_text_edits(&mut doc, &req.in_place_text_edits, &mut font_loader)?;
-
-            // Added free-text & Cover-and-Text boxes
-            for tb in &req.added_texts {
-                if tb.text.trim().is_empty() && tb.cover_background_hex.is_none() {
-                    continue;
-                }
-                apply_added_text_or_cover_box(&mut doc, tb, &mut font_loader)?;
-            }
-
-            // Added images & visual e-signatures (preserving full RGBA alpha `/SMask`)
-            for (img_op, dyn_img) in &decoded_added_images {
-                apply_added_image(&mut doc, img_op, dyn_img)?;
-            }
-
-            // Markup annotations (Highlight, Underline, Strikeout, Sticky Note) & vector Ink/Shapes
-            for annot_op in &req.annotations {
-                apply_annotation_or_vector_markup(&mut doc, annot_op)?;
-            }
+            let dims: Vec<(f32, f32)> = doc
+                .pages()
+                .iter()
+                .map(|p| (p.width().value.max(1.0), p.height().value.max(1.0)))
+                .collect();
 
             // AcroForm Text & Checkbox updates directly via PDFium
             for fu in &req.form_updates {
@@ -613,9 +599,11 @@ pub fn execute_commit_pdf_edits(
             let bytes = doc
                 .save_to_bytes()
                 .map_err(|e| format!("Failed serializing edited PDF: {e}"))?;
-            Ok((bytes, total_pages))
+            Ok((bytes, dims))
         })
         .map_err(SafeSaveError::io_error)?;
+
+    let page_count = page_dims.len() as u32;
 
     // Apply Choice (Combo/List) & Radio `/V` updates and `/NeedAppearances true` via `lopdf`
     if !req.form_updates.is_empty() {
@@ -624,7 +612,7 @@ pub fn execute_commit_pdf_edits(
         }
     }
 
-    // Flatten form fields (`page.flatten()`) via PDFium when requested
+    // Flatten form fields (`page.flatten()`) via PDFium BEFORE adding editable LocalPDF annotations
     if req.flatten_forms {
         edited_bytes = pdf_engine
             .with_pdfium(|pdfium| {
@@ -643,11 +631,68 @@ pub fn execute_commit_pdf_edits(
             .map_err(SafeSaveError::io_error)?;
     }
 
-    // Repair shared-glyph `/ToUnicode` maps so newly embedded text stays searchable
-    if !req.in_place_text_edits.is_empty() || !req.added_texts.is_empty() {
-        if let Ok(Some(repaired)) = crate::pdf::tounicode::repair_tounicode_maps(&edited_bytes) {
-            edited_bytes = repaired;
+    // Render visual overlay items (added texts, cover masks, images/signatures, text markups,
+    // freehand ink, and shapes) onto an isolated overlay PDF so they embed cleanly as a
+    // `/LocalPDFOverlay` Form XObject that displays identically across all PDF viewers.
+    let has_added_texts = req
+        .added_texts
+        .iter()
+        .any(|tb| !tb.text.trim().is_empty() || tb.cover_background_hex.is_some());
+    let has_visual_overlay =
+        has_added_texts || !decoded_added_images.is_empty() || !req.annotations.is_empty();
+
+    if has_visual_overlay {
+        let mut overlay_pdf_bytes = pdf_engine
+            .with_pdfium(|pdfium| {
+                let mut ov_doc = pdfium
+                    .create_new_pdf()
+                    .map_err(|e| format!("Failed creating overlay PDF: {e}"))?;
+                for &(w, h) in &page_dims {
+                    let size = PdfPagePaperSize::from_points(PdfPoints::new(w), PdfPoints::new(h));
+                    ov_doc
+                        .pages_mut()
+                        .create_page_at_end(size)
+                        .map_err(|e| format!("Failed creating overlay page: {e}"))?;
+                }
+
+                let mut font_loader = FallbackFontLoader::new();
+
+                for tb in &req.added_texts {
+                    if tb.text.trim().is_empty() && tb.cover_background_hex.is_none() {
+                        continue;
+                    }
+                    apply_added_text_or_cover_box(&mut ov_doc, tb, &mut font_loader)?;
+                }
+
+                for (img_op, dyn_img) in &decoded_added_images {
+                    apply_added_image(&mut ov_doc, img_op, dyn_img)?;
+                }
+
+                for annot_op in &req.annotations {
+                    apply_annotation_or_vector_markup(&mut ov_doc, annot_op)?;
+                }
+
+                ov_doc
+                    .save_to_bytes()
+                    .map_err(|e| format!("Failed serializing overlay PDF: {e}"))
+            })
+            .map_err(SafeSaveError::io_error)?;
+
+        if has_added_texts {
+            if let Ok(Some(repaired)) =
+                crate::pdf::tounicode::repair_tounicode_maps(&overlay_pdf_bytes)
+            {
+                overlay_pdf_bytes = repaired;
+            }
         }
+
+        let overlay_state = EditableOverlayState {
+            added_texts: req.added_texts.clone(),
+            added_images: req.added_images.clone(),
+            annotations: req.annotations.clone(),
+        };
+        edited_bytes = embed_editable_overlay(&edited_bytes, &overlay_pdf_bytes, &overlay_state)
+            .map_err(SafeSaveError::io_error)?;
     }
 
     // Commit atomically (`.tmp` write, fsync, PDFium verify, lock check, Recycle Bin swap)
@@ -706,12 +751,22 @@ fn apply_added_text_or_cover_box<'a>(
         if raw_line.trim().is_empty() {
             continue;
         }
-        let tok = font_loader.resolve_font(doc, category, tb.bold, tb.italic, raw_line);
-        let mut text_obj = PdfPageTextObject::new(doc, *raw_line, tok, PdfPoints::new(font_size))
-            .map_err(|e| format!("Failed creating text object: {e}"))?;
+        let shaped = prepare_line_for_pdfium(raw_line);
+        let tok = font_loader.resolve_font(doc, category, tb.bold, tb.italic, &shaped.visual_text);
+        let mut text_obj =
+            PdfPageTextObject::new(doc, &shaped.visual_text, tok, PdfPoints::new(font_size))
+                .map_err(|e| format!("Failed creating text object: {e}"))?;
         let _ = text_obj.set_fill_color(text_color);
 
-        let baseline_x = left_pts + 2.0;
+        let baseline_x = if shaped.is_rtl {
+            let text_w = text_obj
+                .bounds()
+                .map(|b| b.width().value.abs())
+                .unwrap_or(0.0);
+            right_pts - 2.0 - text_w
+        } else {
+            left_pts + 2.0
+        };
         let baseline_y = top_pts - font_size - (line_idx as f32 * line_height);
         text_obj
             .translate(PdfPoints::new(baseline_x), PdfPoints::new(baseline_y))
@@ -803,79 +858,48 @@ fn apply_annotation_or_vector_markup<'a>(
             let r = (left + width) * page_w;
             let t = page_h * (1.0 - top);
             let b = page_h * (1.0 - (top + height));
-            let rect = PdfRect::new_from_values(b.min(t), l.min(r), t.max(b), r.max(l));
-            let quad = rect.to_quad_points();
+            let min_x = l.min(r);
+            let max_x = l.max(r);
+            let min_y = b.min(t);
+            let max_y = b.max(t);
 
             let base_c = parse_hex_color(color_hex);
 
             match markup_type.as_str() {
                 "underline" => {
-                    let mut annot = page
-                        .annotations_mut()
-                        .create_underline_annotation()
-                        .map_err(|e| format!("Underline annotation failed: {e}"))?;
-                    let _ = annot.set_stroke_color(base_c);
-                    let _ = annot.set_bounds(rect);
-                    let _ = annot
-                        .attachment_points_mut()
-                        .create_attachment_point_at_end(quad);
+                    let y = (min_y + 1.25).min(max_y);
+                    page.objects_mut()
+                        .create_path_object_line(
+                            PdfPoints::new(min_x),
+                            PdfPoints::new(y),
+                            PdfPoints::new(max_x),
+                            PdfPoints::new(y),
+                            base_c,
+                            PdfPoints::new(2.0),
+                        )
+                        .map_err(|e| format!("Underline markup failed: {e}"))?;
                 }
                 "strikeout" => {
-                    let mut annot = page
-                        .annotations_mut()
-                        .create_strikeout_annotation()
-                        .map_err(|e| format!("Strikeout annotation failed: {e}"))?;
-                    let _ = annot.set_stroke_color(base_c);
-                    let _ = annot.set_bounds(rect);
-                    let _ = annot
-                        .attachment_points_mut()
-                        .create_attachment_point_at_end(quad);
+                    let y = (min_y + max_y) * 0.5;
+                    page.objects_mut()
+                        .create_path_object_line(
+                            PdfPoints::new(min_x),
+                            PdfPoints::new(y),
+                            PdfPoints::new(max_x),
+                            PdfPoints::new(y),
+                            base_c,
+                            PdfPoints::new(2.0),
+                        )
+                        .map_err(|e| format!("Strikeout markup failed: {e}"))?;
                 }
                 _ => {
-                    let hl_color = PdfColor::new(base_c.red(), base_c.green(), base_c.blue(), 105);
-                    let mut annot = page
-                        .annotations_mut()
-                        .create_highlight_annotation()
-                        .map_err(|e| format!("Highlight annotation failed: {e}"))?;
-                    let _ = annot.set_stroke_color(hl_color);
-                    let _ = annot.set_bounds(rect);
-                    let _ = annot
-                        .attachment_points_mut()
-                        .create_attachment_point_at_end(quad);
+                    let rect = PdfRect::new_from_values(min_y, min_x, max_y, max_x);
+                    let hl_color = PdfColor::new(base_c.red(), base_c.green(), base_c.blue(), 90);
+                    page.objects_mut()
+                        .create_path_object_rect(rect, None, None, Some(hl_color))
+                        .map_err(|e| format!("Highlight markup failed: {e}"))?;
                 }
             }
-        }
-        EditorAnnotationOp::StickyNote {
-            page_index,
-            left,
-            top,
-            contents,
-            color_hex,
-        } => {
-            let page_u16 =
-                u16::try_from(*page_index).map_err(|_| "Page index overflow".to_string())?;
-            let mut page = doc
-                .pages_mut()
-                .get(page_u16)
-                .map_err(|e| format!("Failed opening page: {e}"))?;
-            let page_w = page.width().value.max(1.0);
-            let page_h = page.height().value.max(1.0);
-
-            let x = left * page_w;
-            let y_top = page_h * (1.0 - top);
-            let note_size = 20.0f32;
-            let rect = PdfRect::new_from_values(y_top - note_size, x, y_top, x + note_size);
-            let c = parse_hex_color(color_hex);
-
-            let mut annot = page
-                .annotations_mut()
-                .create_text_annotation(contents)
-                .map_err(|e| format!("Sticky note creation failed: {e}"))?;
-            // NOTE: Never call `annot.set_fill_color` on FPDF_ANNOT_TEXT (`StickyNote`):
-            // FPDFAnnot_SetColor(InteriorColor) returns false on Text annotations, triggering an
-            // invalid `FPDF_ANNOTATION as FPDF_PAGEOBJECT` cast inside pdfium-render 0.8.37.
-            let _ = annot.set_stroke_color(c);
-            let _ = annot.set_bounds(rect);
         }
         EditorAnnotationOp::FreehandInk {
             page_index,
@@ -1431,14 +1455,7 @@ mod tests {
             })
             .expect("create contract");
 
-        // 2. Inspect editable text spans
-        let report = crate::pdf::text_edit::inspect_page_editable_text(&engine, &src_pdf, 0, None)
-            .expect("inspect spans");
-        assert!(!report.is_scanned_image_page);
-        assert_eq!(report.spans.len(), 1);
-        assert!(report.spans[0].text.contains("Unpaid"));
-
-        // 3. Test paper-background signature cleaner on synthetic dark ink over white paper
+        // 2. Test paper-background signature cleaner on synthetic dark ink over white paper
         let mut paper_sig = RgbaImage::from_pixel(120, 50, Rgba([250, 248, 245, 255]));
         for x in 20..100 {
             paper_sig.put_pixel(x, 25, Rgba([15, 25, 95, 255]));
@@ -1454,40 +1471,62 @@ mod tests {
             save_signature_png(&sig_dir, "My Signature", &cleaned_png).expect("save sig");
         assert!(saved_sig.png_data_url.starts_with("data:image/png;base64,"));
 
-        // 4. Test crash-recovery draft save/load/privacy guard
+        // 3. Test crash-recovery draft save/load/privacy guard
         save_editor_recovery_draft(&rec_dir, &src_pdf, false, r#"{"ops":1}"#).expect("save draft");
         assert!(load_editor_recovery_draft(&rec_dir, &src_pdf).is_some());
         clear_editor_recovery_draft(&rec_dir, &src_pdf);
         assert!(load_editor_recovery_draft(&rec_dir, &src_pdf).is_none());
 
-        // 5. Execute full edit commit: replace existing text with brand-new characters ("PAID #999"),
-        //    add new text box, stamp transparent signature, add Highlight + StickyNote + Arrow!
+        // 4. Execute full edit commit: cover & replace text, add English + Arabic RTL text boxes,
+        //    stamp transparent signature, add Highlight + Arrow!
         let edited_out = tmp.path().join("draft_contract_edited.pdf");
         let req = PdfEditCommitRequest {
             source_path: src_pdf.to_string_lossy().into_owned(),
             password: None,
-            in_place_text_edits: vec![InPlaceTextEditOp {
-                page_index: 0,
-                object_index: report.spans[0].object_index,
-                original_text: report.spans[0].text.clone(),
-                new_text: "Invoice #999 - Status: PAID IN FULL".to_string(),
-                color_hex: Some("#047857".to_string()),
-                font_size_pts: Some(15.0),
-            }],
-            added_texts: vec![AddedTextBoxOp {
-                page_index: 0,
-                left: 0.12,
-                top: 0.25,
-                width: 0.4,
-                height: 0.08,
-                text: "Approved by Finance Department".to_string(),
-                font_family: "sans".to_string(),
-                font_size_pts: 12.0,
-                color_hex: "#1E293B".to_string(),
-                bold: true,
-                italic: false,
-                cover_background_hex: None,
-            }],
+            added_texts: vec![
+                AddedTextBoxOp {
+                    page_index: 0,
+                    left: 0.12,
+                    top: 0.12,
+                    width: 0.5,
+                    height: 0.05,
+                    text: "Invoice #999 - Status: PAID IN FULL".to_string(),
+                    font_family: "sans".to_string(),
+                    font_size_pts: 14.0,
+                    color_hex: "#047857".to_string(),
+                    bold: false,
+                    italic: false,
+                    cover_background_hex: Some("#FFFFFF".to_string()),
+                },
+                AddedTextBoxOp {
+                    page_index: 0,
+                    left: 0.12,
+                    top: 0.25,
+                    width: 0.4,
+                    height: 0.08,
+                    text: "Approved by Finance Department".to_string(),
+                    font_family: "sans".to_string(),
+                    font_size_pts: 12.0,
+                    color_hex: "#1E293B".to_string(),
+                    bold: true,
+                    italic: false,
+                    cover_background_hex: None,
+                },
+                AddedTextBoxOp {
+                    page_index: 0,
+                    left: 0.45,
+                    top: 0.34,
+                    width: 0.42,
+                    height: 0.06,
+                    text: "جامعة البحرين 2026".to_string(),
+                    font_family: "sans".to_string(),
+                    font_size_pts: 14.0,
+                    color_hex: "#0F172A".to_string(),
+                    bold: false,
+                    italic: false,
+                    cover_background_hex: None,
+                },
+            ],
             added_images: vec![AddedImageOp {
                 page_index: 0,
                 left: 0.12,
@@ -1496,6 +1535,7 @@ mod tests {
                 height: 0.08,
                 image_source: saved_sig.png_data_url,
                 rotation_degrees: 0.0,
+                is_signature: true,
             }],
             annotations: vec![
                 EditorAnnotationOp::TextMarkup {
@@ -1506,13 +1546,6 @@ mod tests {
                     width: 0.35,
                     height: 0.03,
                     color_hex: "#FACC15".to_string(),
-                },
-                EditorAnnotationOp::StickyNote {
-                    page_index: 0,
-                    left: 0.75,
-                    top: 0.15,
-                    contents: "Verified offline receipt".to_string(),
-                    color_hex: "#F59E0B".to_string(),
                 },
                 EditorAnnotationOp::Shape {
                     page_index: 0,
@@ -1540,11 +1573,7 @@ mod tests {
         .expect("commit full pdf edits");
         assert_eq!(outcome.page_count, 1);
 
-        // Verify old text "Unpaid" is GONE from PDF stream and new text "PAID IN FULL" + "Approved by Finance" are searchable!
-        assert!(engine
-            .search_in_document(&edited_out, "Unpaid", None)
-            .unwrap()
-            .is_empty());
+        // Verify added English texts are searchable and Arabic RTL text rendered visibly + round-trips logically
         assert_eq!(
             engine
                 .search_in_document(&edited_out, "PAID IN FULL", None)
@@ -1558,6 +1587,36 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+        assert_eq!(
+            engine
+                .search_in_document(&edited_out, "2026", None)
+                .unwrap()
+                .len(),
+            1
+        );
+        let overlay = crate::pdf::editable_overlay::inspect_editable_overlay_from_path(&edited_out)
+            .expect("inspect overlay");
+        assert_eq!(overlay.added_texts[2].text, "جامعة البحرين 2026");
+
+        // Confirm Arabic RTL glyphs rendered dark ink pixels in the right-aligned region of the text box
+        let rendered = engine
+            .render_page_png(&edited_out, 0, 500, None, None)
+            .expect("render edited page");
+        let img = image::load_from_memory(&rendered).unwrap().to_rgba8();
+        let (rw, rh) = img.dimensions();
+        let mut dark_arabic_pixels = 0usize;
+        for y in ((0.34 * rh as f32) as u32)..((0.40 * rh as f32) as u32).min(rh) {
+            for x in ((0.45 * rw as f32) as u32)..((0.88 * rw as f32) as u32).min(rw) {
+                let p = img.get_pixel(x, y).0;
+                if p[0] < 120 && p[1] < 120 && p[2] < 120 {
+                    dark_arabic_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            dark_arabic_pixels > 40,
+            "expected Arabic RTL vector glyphs to render visible ink pixels, got {dark_arabic_pixels}"
         );
     }
 
@@ -1601,15 +1660,6 @@ mod tests {
             })
             .expect("create scanned pdf");
 
-        let scan_report =
-            crate::pdf::text_edit::inspect_page_editable_text(&engine, &scanned_pdf, 0, None)
-                .expect("inspect scanned page");
-        assert!(scan_report.spans.is_empty());
-        assert!(
-            scan_report.is_scanned_image_page,
-            "full-page image with 0 text spans must be flagged as scanned image page"
-        );
-
         let sampled_hex = crate::pdf::text_edit::sample_region_background_hex(
             &engine,
             &scanned_pdf,
@@ -1637,7 +1687,6 @@ mod tests {
         let cover_req = PdfEditCommitRequest {
             source_path: scanned_pdf.to_string_lossy().into_owned(),
             password: None,
-            in_place_text_edits: vec![],
             added_texts: vec![AddedTextBoxOp {
                 page_index: 0,
                 left: 0.2,
@@ -1899,7 +1948,6 @@ mod tests {
         let fill_req = PdfEditCommitRequest {
             source_path: form_pdf.to_string_lossy().into_owned(),
             password: None,
-            in_place_text_edits: vec![],
             added_texts: vec![],
             added_images: vec![],
             annotations: vec![],
@@ -1976,5 +2024,215 @@ mod tests {
             post_flatten.is_empty(),
             "flattened PDF must have 0 remaining interactive AcroForm widgets"
         );
+    }
+
+    #[test]
+    fn round_trips_editable_overlay_across_reopen_strip_and_recommit() {
+        use crate::pdf::editable_overlay::{
+            inspect_editable_overlay_from_path, strip_editable_overlay_from_path,
+        };
+
+        let engine = PdfEngine::discover(None, None);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base_pdf = tmp.path().join("base.pdf");
+        let v1_pdf = tmp.path().join("v1.pdf");
+        let v2_pdf = tmp.path().join("v2.pdf");
+
+        // Create a simple base PDF with one original line of text
+        engine
+            .with_pdfium(|pdfium| {
+                let mut doc = pdfium.create_new_pdf().map_err(|e| e.to_string())?;
+                let mut page = doc
+                    .pages_mut()
+                    .create_page_at_end(PdfPagePaperSize::a4())
+                    .map_err(|e| e.to_string())?;
+                let font = doc.fonts_mut().helvetica();
+                let mut txt = PdfPageTextObject::new(
+                    &doc,
+                    "Base Document Header",
+                    font,
+                    PdfPoints::new(14.0),
+                )
+                .map_err(|e| e.to_string())?;
+                txt.translate(PdfPoints::new(72.0), PdfPoints::new(760.0))
+                    .map_err(|e| e.to_string())?;
+                page.objects_mut()
+                    .add_text_object(txt)
+                    .map_err(|e| e.to_string())?;
+                doc.save_to_file(&base_pdf).map_err(|e| e.to_string())
+            })
+            .expect("create base pdf");
+
+        // Build a tiny transparent PNG signature data URL
+        let sig_rgba = RgbaImage::from_pixel(24, 10, Rgba([15, 23, 42, 255]));
+        let mut sig_png = Vec::new();
+        PngEncoder::new(&mut sig_png)
+            .write_image(sig_rgba.as_raw(), 24, 10, ColorType::Rgba8.into())
+            .unwrap();
+        let sig_data_url = format!("data:image/png;base64,{}", encode_base64(&sig_png));
+
+        // Save v1 with inserted text, signature, highlight, ink, and shape
+        let req_v1 = PdfEditCommitRequest {
+            source_path: base_pdf.to_string_lossy().into_owned(),
+            password: None,
+            added_texts: vec![AddedTextBoxOp {
+                page_index: 0,
+                left: 0.15,
+                top: 0.25,
+                width: 0.35,
+                height: 0.06,
+                text: "First Overlay Note".to_string(),
+                font_family: "sans".to_string(),
+                font_size_pts: 12.0,
+                color_hex: "#0F172A".to_string(),
+                bold: false,
+                italic: false,
+                cover_background_hex: None,
+            }],
+            added_images: vec![AddedImageOp {
+                page_index: 0,
+                left: 0.15,
+                top: 0.40,
+                width: 0.20,
+                height: 0.06,
+                image_source: sig_data_url.clone(),
+                rotation_degrees: 0.0,
+                is_signature: true,
+            }],
+            annotations: vec![
+                EditorAnnotationOp::TextMarkup {
+                    page_index: 0,
+                    markup_type: "highlight".to_string(),
+                    left: 0.12,
+                    top: 0.10,
+                    width: 0.30,
+                    height: 0.03,
+                    color_hex: "#FACC15".to_string(),
+                },
+                EditorAnnotationOp::FreehandInk {
+                    page_index: 0,
+                    points: vec![(0.2, 0.55), (0.3, 0.58)],
+                    color_hex: "#DC2626".to_string(),
+                    stroke_width_pts: 2.2,
+                },
+                EditorAnnotationOp::Shape {
+                    page_index: 0,
+                    shape_type: "rectangle".to_string(),
+                    start_x: 0.5,
+                    start_y: 0.5,
+                    end_x: 0.7,
+                    end_y: 0.65,
+                    stroke_color_hex: "#1D4ED8".to_string(),
+                    fill_color_hex: None,
+                    stroke_width_pts: 2.0,
+                },
+            ],
+            form_updates: vec![],
+            flatten_forms: false,
+        };
+
+        execute_commit_pdf_edits(
+            &engine,
+            &req_v1,
+            SaveMode::SaveAsCopy {
+                destination_path: v1_pdf.clone(),
+            },
+        )
+        .expect("commit v1");
+
+        // Verify v1 is searchable (both base text and overlay text)
+        assert_eq!(
+            engine.search_in_document(&v1_pdf, "Base Document Header", None).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            engine.search_in_document(&v1_pdf, "First Overlay Note", None).unwrap().len(),
+            1
+        );
+
+        // Verify the yellow highlight covers its full rectangle translucently (not collapsed to a sliver)
+        let rendered_png = engine
+            .render_page_png(&v1_pdf, 0, 400, None, None)
+            .expect("render v1 for highlight pixel check");
+        let rendered_img = image::load_from_memory(&rendered_png)
+            .expect("decode rendered png")
+            .to_rgba8();
+        let (rw, rh) = rendered_img.dimensions();
+        // Highlight spans x=[0.12..0.42], y=[0.10..0.13]; sample left-quarter and right-quarter inside it
+        let py = ((0.115 * rh as f32) as u32).min(rh - 1);
+        for nx in [0.16f32, 0.27f32, 0.38f32] {
+            let px = ((nx * rw as f32) as u32).min(rw - 1);
+            let p = rendered_img.get_pixel(px, py).0;
+            // On white background, translucent #FACC15 (alpha ~90) produces warm light yellow: R>240, G>230, B<220 (and B>130 proving alpha transparency)
+            assert!(
+                p[0] > 235 && p[1] > 220 && p[2] < 225 && p[2] > 120,
+                "expected translucent yellow highlight pixel at nx={nx}, got rgba={p:?}"
+            );
+        }
+
+        // Reopen v1: inspect_editable_overlay recovers all inserted items
+        let loaded = inspect_editable_overlay_from_path(&v1_pdf).expect("inspect v1 overlay");
+        assert_eq!(loaded.added_texts.len(), 1);
+        assert_eq!(loaded.added_texts[0].text, "First Overlay Note");
+        assert_eq!(loaded.added_images.len(), 1);
+        assert!(loaded.added_images[0].is_signature);
+        assert_eq!(loaded.annotations.len(), 3);
+
+        // Stripping v1 removes overlay text & managed annotations while keeping base text intact
+        let stripped = strip_editable_overlay_from_path(&v1_pdf).expect("strip v1 overlay");
+        let stripped_path = tmp.path().join("stripped.pdf");
+        fs::write(&stripped_path, &stripped).expect("write stripped");
+        assert_eq!(
+            engine.search_in_document(&stripped_path, "Base Document Header", None).unwrap().len(),
+            1
+        );
+        assert!(engine
+            .search_in_document(&stripped_path, "First Overlay Note", None)
+            .unwrap()
+            .is_empty());
+
+        // Re-edit v1: move & rename text box, delete highlight & ink, save as v2
+        let mut updated_text = loaded.added_texts[0].clone();
+        updated_text.left = 0.45;
+        updated_text.text = "Moved Updated Overlay".to_string();
+
+        let req_v2 = PdfEditCommitRequest {
+            source_path: v1_pdf.to_string_lossy().into_owned(),
+            password: None,
+            added_texts: vec![updated_text],
+            added_images: loaded.added_images,
+            annotations: vec![loaded.annotations[2].clone()], // keep only rectangle shape
+            form_updates: vec![],
+            flatten_forms: false,
+        };
+
+        execute_commit_pdf_edits(
+            &engine,
+            &req_v2,
+            SaveMode::SaveAsCopy {
+                destination_path: v2_pdf.clone(),
+            },
+        )
+        .expect("commit v2");
+
+        // Old overlay text must be completely replaced, new overlay text searchable, base text intact
+        assert_eq!(
+            engine.search_in_document(&v2_pdf, "Base Document Header", None).unwrap().len(),
+            1
+        );
+        assert!(engine
+            .search_in_document(&v2_pdf, "First Overlay Note", None)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            engine.search_in_document(&v2_pdf, "Moved Updated Overlay", None).unwrap().len(),
+            1
+        );
+
+        let loaded_v2 = inspect_editable_overlay_from_path(&v2_pdf).expect("inspect v2 overlay");
+        assert_eq!(loaded_v2.added_texts.len(), 1);
+        assert_eq!(loaded_v2.added_texts[0].text, "Moved Updated Overlay");
+        assert_eq!(loaded_v2.added_images.len(), 1);
+        assert_eq!(loaded_v2.annotations.len(), 1);
     }
 }

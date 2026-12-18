@@ -12,7 +12,6 @@ interface ToolCardSpec {
   id: ToolId;
   title: string;
   description: string;
-  badge?: string;
   accent: string;
   icon: typeof Combine;
 }
@@ -41,7 +40,6 @@ const TOOL_CARDS: ToolCardSpec[] = [
     title: 'Compress PDF',
     description:
       'Reduce file size while keeping text clear, or fit under a size limit.',
-    badge: '< 2 MB',
     accent:
       'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20',
     icon: FileDown,
@@ -59,7 +57,7 @@ const TOOL_CARDS: ToolCardSpec[] = [
     id: 'edit',
     title: 'Edit PDF',
     description:
-      'Edit text, add signatures or images, highlight, draw, and fill forms.',
+      'Add or replace text, sign, insert images, highlight, draw, and fill forms.',
     accent:
       'bg-violet-500/10 text-violet-600 dark:text-violet-400 border-violet-500/20',
     icon: FilePenLine,
@@ -88,17 +86,10 @@ export function ToolHub() {
               onClick={() => openTool(card.id)}
               className="group text-left p-5 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200/90 dark:border-zinc-800 hover:border-rose-500/60 dark:hover:border-rose-500/60 shadow-2xs hover:shadow-md transition-all"
             >
-              <div className="flex items-start justify-between gap-2">
-                <div
-                  className={`w-11 h-11 rounded-xl border flex items-center justify-center ${card.accent}`}
-                >
-                  <Icon className="w-5 h-5" />
-                </div>
-                {card.badge && (
-                  <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/20">
-                    {card.badge}
-                  </span>
-                )}
+              <div
+                className={`w-11 h-11 rounded-xl border flex items-center justify-center ${card.accent}`}
+              >
+                <Icon className="w-5 h-5" />
               </div>
 
               <h2 className="mt-4 text-base font-semibold text-slate-900 dark:text-zinc-100 group-hover:text-rose-600 dark:group-hover:text-rose-400 transition-colors">

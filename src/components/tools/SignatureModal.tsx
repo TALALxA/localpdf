@@ -1,10 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ImagePlus,
   PenTool,
   RotateCcw,
   Trash2,
-  Type,
   X,
 } from 'lucide-react';
 import {
@@ -16,19 +15,9 @@ import {
 } from '../../lib/ipc';
 import type { SavedSignatureItem } from '../../lib/types';
 
-type SigTab = 'saved' | 'draw' | 'type' | 'image';
+type SigTab = 'saved' | 'draw' | 'image';
 
-const SIGNATURE_FONTS = [
-  { name: 'Dancing Script', label: 'Classic Cursive' },
-  { name: 'Great Vibes', label: 'Formal Script' },
-  { name: 'Caveat', label: 'Casual Handwritten' },
-];
-
-const INK_COLORS = [
-  { hex: '#0F172A', label: 'Black Ink' },
-  { hex: '#1D4ED8', label: 'Blue Ink' },
-  { hex: '#334155', label: 'Charcoal' },
-];
+const DEFAULT_INK_COLOR = '#0F172A';
 
 export function SignatureModal({
   onSelectSignature,
@@ -39,9 +28,6 @@ export function SignatureModal({
 }) {
   const [saved, setSaved] = useState<SavedSignatureItem[]>([]);
   const [tab, setTab] = useState<SigTab>('draw');
-  const [inkColor, setInkColor] = useState('#0F172A');
-  const [typedText, setTypedText] = useState('');
-  const [selectedFont, setSelectedFont] = useState(SIGNATURE_FONTS[0].name);
   const [busy, setBusy] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
@@ -50,6 +36,11 @@ export function SignatureModal({
   const hasDrawnRef = useRef(false);
   const pointsRef = useRef<{ x: number; y: number; t: number }[]>([]);
   const lastWidthRef = useRef<number>(3.8);
+
+  const stopDrawing = useCallback(() => {
+    drawingRef.current = false;
+    pointsRef.current = [];
+  }, []);
 
   useEffect(() => {
     listSavedSignatures()
@@ -62,6 +53,18 @@ export function SignatureModal({
       .catch(() => {});
   }, []);
 
+  // Ensure releasing the pointer outside the canvas or losing window focus always ends the stroke
+  useEffect(() => {
+    window.addEventListener('pointerup', stopDrawing);
+    window.addEventListener('pointercancel', stopDrawing);
+    window.addEventListener('blur', stopDrawing);
+    return () => {
+      window.removeEventListener('pointerup', stopDrawing);
+      window.removeEventListener('pointercancel', stopDrawing);
+      window.removeEventListener('blur', stopDrawing);
+    };
+  }, [stopDrawing]);
+
   const clearDrawCanvas = () => {
     const c = canvasRef.current;
     if (!c) return;
@@ -73,15 +76,18 @@ export function SignatureModal({
   const getCanvasPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const c = canvasRef.current!;
     const rect = c.getBoundingClientRect();
+    const rawX = ((e.clientX - rect.left) / rect.width) * c.width;
+    const rawY = ((e.clientY - rect.top) / rect.height) * c.height;
     return {
-      x: ((e.clientX - rect.left) / rect.width) * c.width,
-      y: ((e.clientY - rect.top) / rect.height) * c.height,
+      x: Math.max(0, Math.min(c.width, rawX)),
+      y: Math.max(0, Math.min(c.height, rawY)),
       t: performance.now(),
     };
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    e.currentTarget.setPointerCapture(e.pointerId);
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
     drawingRef.current = true;
     hasDrawnRef.current = true;
     const pt = getCanvasPoint(e);
@@ -90,7 +96,7 @@ export function SignatureModal({
 
     const ctx = canvasRef.current?.getContext('2d');
     if (ctx) {
-      ctx.fillStyle = inkColor;
+      ctx.fillStyle = DEFAULT_INK_COLOR;
       ctx.beginPath();
       ctx.arc(pt.x, pt.y, 1.9, 0, Math.PI * 2);
       ctx.fill();
@@ -99,6 +105,10 @@ export function SignatureModal({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!drawingRef.current || !canvasRef.current) return;
+    if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+      stopDrawing();
+      return;
+    }
     const ctx = canvasRef.current.getContext('2d');
     if (!ctx) return;
 
@@ -116,8 +126,8 @@ export function SignatureModal({
     if (dist < 1.5) return;
 
     const dt = Math.max(1, pt.t - prev.t);
-    const velocity = dist / dt; // px per ms
-    // Stylus pressure if available (>0 && !== 0.5 mouse default), otherwise smooth velocity curve
+    const velocity = dist / dt;
+    // Stylus pressure if available, otherwise smooth velocity curve
     const hasStylusPressure =
       e.pointerType === 'pen' && e.pressure > 0 && e.pressure <= 1;
     const targetWidth = hasStylusPressure
@@ -128,7 +138,7 @@ export function SignatureModal({
 
     pts.push(pt);
 
-    ctx.strokeStyle = inkColor;
+    ctx.strokeStyle = DEFAULT_INK_COLOR;
     ctx.lineWidth = smoothWidth;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
@@ -151,11 +161,6 @@ export function SignatureModal({
     ctx.stroke();
   };
 
-  const handlePointerUp = () => {
-    drawingRef.current = false;
-    pointsRef.current = [];
-  };
-
   const handleSaveDrawn = async () => {
     if (!canvasRef.current || !hasDrawnRef.current) {
       setErrMsg('Draw your signature on the pad first.');
@@ -166,42 +171,6 @@ export function SignatureModal({
     try {
       const dataUrl = canvasRef.current.toDataURL('image/png');
       const item = await saveSignatureDataUrl('Drawn Signature', dataUrl);
-      onSelectSignature(item.pngDataUrl);
-    } catch (err) {
-      setErrMsg(String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleSaveTyped = async () => {
-    const trimmed = typedText.trim();
-    if (!trimmed) {
-      setErrMsg('Type your name or initials first.');
-      return;
-    }
-    setBusy(true);
-    setErrMsg(null);
-    try {
-      if (typeof document !== 'undefined' && 'fonts' in document) {
-        try {
-          await document.fonts.load(`108px "${selectedFont}"`);
-        } catch {
-          // Proceed with fallback if font face API reports warning
-        }
-      }
-      const offscreen = document.createElement('canvas');
-      offscreen.width = 900;
-      offscreen.height = 260;
-      const ctx = offscreen.getContext('2d')!;
-      ctx.clearRect(0, 0, offscreen.width, offscreen.height);
-      ctx.fillStyle = inkColor;
-      ctx.font = `108px "${selectedFont}", cursive`;
-      ctx.textBaseline = 'middle';
-      ctx.fillText(trimmed, 36, 132);
-
-      const dataUrl = offscreen.toDataURL('image/png');
-      const item = await saveSignatureDataUrl(trimmed, dataUrl);
       onSelectSignature(item.pngDataUrl);
     } catch (err) {
       setErrMsg(String(err));
@@ -227,11 +196,17 @@ export function SignatureModal({
 
   const handleDeleteSaved = async (id: string) => {
     await deleteSavedSignature(id);
-    setSaved((prev) => prev.filter((s) => s.id !== id));
+    setSaved((prev) => {
+      const next = prev.filter((s) => s.id !== id);
+      if (next.length === 0 && tab === 'saved') {
+        setTab('draw');
+      }
+      return next;
+    });
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] flex items-center justify-center p-4 select-none">
       <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 shadow-2xl overflow-hidden">
         {/* Header */}
         <div className="px-5 py-3.5 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between">
@@ -276,18 +251,6 @@ export function SignatureModal({
           </button>
           <button
             type="button"
-            onClick={() => setTab('type')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium ${
-              tab === 'type'
-                ? 'bg-rose-600 text-white'
-                : 'bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300'
-            }`}
-          >
-            <Type className="w-3.5 h-3.5" />
-            <span>Type</span>
-          </button>
-          <button
-            type="button"
             onClick={() => setTab('image')}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium ${
               tab === 'image'
@@ -318,6 +281,7 @@ export function SignatureModal({
                     <img
                       src={item.pngDataUrl}
                       alt={item.label}
+                      draggable={false}
                       className="max-h-full max-w-full object-contain"
                     />
                   </div>
@@ -337,28 +301,6 @@ export function SignatureModal({
             </div>
           )}
 
-          {(tab === 'draw' || tab === 'type') && (
-            <div className="flex items-center justify-between text-xs">
-              <span className="text-slate-500">Ink color:</span>
-              <div className="flex items-center gap-2">
-                {INK_COLORS.map((c) => (
-                  <button
-                    key={c.hex}
-                    type="button"
-                    onClick={() => setInkColor(c.hex)}
-                    title={c.label}
-                    style={{ backgroundColor: c.hex }}
-                    className={`w-5 h-5 rounded-full ${
-                      inkColor === c.hex
-                        ? 'ring-2 ring-offset-2 ring-rose-500 dark:ring-offset-zinc-900'
-                        : ''
-                    }`}
-                  />
-                ))}
-              </div>
-            </div>
-          )}
-
           {tab === 'draw' && (
             <div className="space-y-3">
               <div className="relative rounded-xl border-2 border-dashed border-slate-300 dark:border-zinc-700 bg-white overflow-hidden">
@@ -366,11 +308,14 @@ export function SignatureModal({
                   ref={canvasRef}
                   width={760}
                   height={240}
+                  draggable={false}
+                  onDragStart={(e) => e.preventDefault()}
                   onPointerDown={handlePointerDown}
                   onPointerMove={handlePointerMove}
-                  onPointerUp={handlePointerUp}
-                  onPointerCancel={handlePointerUp}
-                  className="w-full h-40 touch-none cursor-crosshair block"
+                  onPointerUp={stopDrawing}
+                  onPointerCancel={stopDrawing}
+                  onPointerLeave={stopDrawing}
+                  className="w-full h-40 touch-none select-none cursor-crosshair block"
                 />
                 <button
                   type="button"
@@ -385,54 +330,6 @@ export function SignatureModal({
                 type="button"
                 disabled={busy}
                 onClick={handleSaveDrawn}
-                className="w-full py-2.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white"
-              >
-                {busy ? 'Saving...' : 'Save & Place Signature'}
-              </button>
-            </div>
-          )}
-
-          {tab === 'type' && (
-            <div className="space-y-3">
-              <input
-                type="text"
-                value={typedText}
-                onChange={(e) => setTypedText(e.target.value)}
-                placeholder="Type your full name or initials"
-                autoFocus
-                className="w-full px-3 py-2 rounded-lg text-sm bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 focus:outline-none focus:border-rose-500"
-              />
-              <div className="grid grid-cols-1 gap-2">
-                {SIGNATURE_FONTS.map((f) => (
-                  <button
-                    key={f.name}
-                    type="button"
-                    onClick={() => setSelectedFont(f.name)}
-                    className={`p-3 rounded-xl border text-left bg-white flex items-center justify-between ${
-                      selectedFont === f.name
-                        ? 'border-rose-500 ring-1 ring-rose-500'
-                        : 'border-slate-200'
-                    }`}
-                  >
-                    <span
-                      style={{
-                        fontFamily: `"${f.name}", cursive`,
-                        color: inkColor,
-                      }}
-                      className="text-2xl truncate pr-2"
-                    >
-                      {typedText.trim() || 'Your Signature'}
-                    </span>
-                    <span className="text-[10px] text-slate-400 shrink-0">
-                      {f.label}
-                    </span>
-                  </button>
-                ))}
-              </div>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={handleSaveTyped}
                 className="w-full py-2.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white"
               >
                 {busy ? 'Saving...' : 'Save & Place Signature'}

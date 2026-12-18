@@ -4,7 +4,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Eye,
-  FileDown,
   FilePenLine,
   Lock,
   X,
@@ -193,24 +192,14 @@ export function QuickPreviewPane({ file, onClose }: QuickPreviewPaneProps) {
           <Eye className="w-3.5 h-3.5" />
           <span>Open in Viewer</span>
         </button>
-        <div className="grid grid-cols-2 gap-2">
-          <button
-            type="button"
-            onClick={() => openTool('edit', [file.path])}
-            className="inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 transition-colors"
-          >
-            <FilePenLine className="w-3.5 h-3.5" />
-            <span>Edit</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => openTool('compress', [file.path])}
-            className="inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 transition-colors"
-          >
-            <FileDown className="w-3.5 h-3.5" />
-            <span>Compress</span>
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => openTool('edit', [file.path])}
+          className="w-full inline-flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 transition-colors"
+        >
+          <FilePenLine className="w-3.5 h-3.5" />
+          <span>Edit PDF</span>
+        </button>
       </div>
     </aside>
   );

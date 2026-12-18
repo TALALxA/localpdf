@@ -353,9 +353,10 @@ export function SplitTool() {
           onUnlock={(pwd) => loadPdf(docInfo.path, pwd)}
         />
       ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
-          {/* Left Configuration Card */}
-          <div className="p-5 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 space-y-4">
+        <>
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
+            {/* Left Configuration Card (pinned on desktop while scrolling page previews) */}
+            <div className="lg:sticky lg:top-6 p-5 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 space-y-4">
             <div>
               <p className="text-xs font-semibold text-slate-900 dark:text-zinc-100 truncate">
                 {docInfo.fileName}
@@ -547,8 +548,34 @@ export function SplitTool() {
                 </div>
               );
             })}
+            </div>
           </div>
-        </div>
+
+          {/* Sticky bottom action bar on narrower windows where the left panel stacks above the grid */}
+          <div className="lg:hidden sticky bottom-4 z-20 mt-6 p-4 rounded-xl bg-white/95 dark:bg-zinc-900/95 backdrop-blur-sm border border-slate-200 dark:border-zinc-800 shadow-lg flex items-center justify-between gap-3">
+            <div className="text-xs text-slate-600 dark:text-zinc-300 truncate">
+              <span className="font-semibold text-slate-900 dark:text-zinc-100">
+                {docInfo.fileName}
+              </span>{' '}
+              • {totalPages} page{totalPages === 1 ? '' : 's'}
+            </div>
+            <button
+              type="button"
+              disabled={!splitPlan.valid || saving}
+              onClick={handleExecuteSplit}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 disabled:opacity-45 text-white shadow-xs transition-colors shrink-0"
+            >
+              <FolderOutput className="w-4 h-4" />
+              <span>
+                {saving
+                  ? 'Splitting...'
+                  : splitPlan.fileCount <= 1
+                    ? 'Extract & Save PDF...'
+                    : `Split into ${splitPlan.fileCount} PDFs...`}
+              </span>
+            </button>
+          </div>
+        </>
       )}
     </div>
   );

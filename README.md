@@ -28,16 +28,17 @@ Download the latest Windows 10 / 11 (x64) release from the [Releases](https://gi
 - **Merge, Split & Organize Pages**
   - **Merge PDF:** Combine multiple PDFs in file order, filter page ranges per file, or expand into a visual page grid to mix and rotate individual pages across documents.
   - **Split PDF:** Extract custom page ranges (as separate files or a single combined PDF), split every *N* pages, or separate pages into individual files.
-  - **Organize Pages:** Drag thumbnails to reorder, multi-select (`Click`, `Ctrl+Click`, `Shift+Click`) to rotate or delete pages, insert blank pages, or insert pages from another PDF.
+  - **Organize Pages:** Drag thumbnails to reorder, click pages to select or deselect individually (or `Shift+Click` for ranges), rotate or delete pages with quick Undo, insert blank pages or pages from another PDF (auto-scrolled and highlighted), with pinned action and save bars.
 
 - **Compress PDF**
-  - Choose between **High Quality**, **Balanced**, **Maximum**, or **Target Size** (such as `< 2 MB`) while keeping text sharp and searchable.
+  - Choose between **High Quality**, **Balanced**, **Maximum**, or **Target Size** (such as `< 2 MB`) while keeping text sharp and searchable, starting compression on demand with instant cancellation.
   - Compare **Before** and **After** visual quality side by side before saving, or compress multiple files in batch.
 
 - **Edit PDF, Sign & Fill Forms**
-  - **Edit Text:** Click existing text lines in digital PDFs to edit or clear them directly, or use **Cover & Text** on scanned pages to match the paper background color and type replacement text on top.
-  - **Signatures & Images:** Draw a smooth handwritten signature, type a signature using bundled script fonts, upload a photo of a signature on paper (with automatic background removal), or place images and stamps.
-  - **Markup & Forms:** Highlight, underline, strikethrough, draw freehand ink or shapes (`Box`, `Circle`, `Line`, `Arrow`), add sticky notes, and fill interactive PDF form fields (with an option to flatten fields on save).
+  - **Add Text & Cover & Text:** Add new text boxes anywhere or drag **Cover & Text** over existing text (on both digital and scanned PDFs) to match the paper background color and type replacement text on top, with built-in Arabic/RTL shaping and bidirectional text support.
+  - **Signatures & Images:** Draw a smooth handwritten signature, upload a photo of a signature on paper (with automatic background removal), or place images and stamps.
+  - **Markup & Forms:** Highlight, underline, strikethrough, draw freehand ink or shapes (`Box`, `Circle`, `Line`, `Arrow`), and fill interactive PDF form fields (with an option to flatten fields on save).
+  - **Re-Editable Layers:** Click any inserted text, cover box, signature, image, highlight, drawing, or shape to move, resize, edit, or delete it anytime — even after reopening a PDF saved by LocalPDF.
   - Full multi-step Undo/Redo (`Ctrl+Z` / `Ctrl+Y`) and automatic crash-recovery drafts.
 
 - **Safe File Handling**
@@ -97,14 +98,13 @@ localpdf/
 ├── .github/workflows/
 │   └── release.yml             # Automated Windows build, tests, and draft releases
 ├── LICENSE                     # MIT License
-├── THIRD_PARTY_NOTICES.md      # Open-source and embedded font attributions
+├── THIRD_PARTY_NOTICES.md      # Open-source attributions and license texts
 ├── SPEC.md                     # Product and technical specification
 ├── scripts/
 │   ├── setup-pdfium.ps1        # Fetches and SHA-256 verifies pdfium.dll
 │   ├── audit-licenses.mjs      # Audits production licenses and updates notices
 │   └── package-portable.ps1    # Builds installers and standalone portable .zip
 ├── src/                        # React + TypeScript UI
-│   ├── assets/fonts/           # Embedded script fonts for typed signatures
 │   ├── components/
 │   │   ├── layout/             # Navigation sidebar and search header
 │   │   ├── hub/                # Tools dashboard
@@ -127,4 +127,4 @@ localpdf/
 
 ## License
 
-Released under the [MIT License](LICENSE). Third-party open-source and font notices are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Released under the [MIT License](LICENSE). Third-party open-source notices are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -27,12 +27,19 @@ pub struct SafeSaveOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SafeSaveError {
-    /// `"TARGET_LOCKED"`, `"VERIFY_FAILED"`, or `"IO_ERROR"`
+    /// `"TARGET_LOCKED"`, `"VERIFY_FAILED"`, `"CANCELLED"`, or `"IO_ERROR"`
     pub code: String,
     pub message: String,
 }
 
 impl SafeSaveError {
+    pub fn cancelled() -> Self {
+        Self {
+            code: "CANCELLED".to_string(),
+            message: "Operation cancelled.".to_string(),
+        }
+    }
+
     pub fn target_locked(path: &Path) -> Self {
         let name = path
             .file_name()

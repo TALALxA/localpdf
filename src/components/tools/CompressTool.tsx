@@ -8,6 +8,7 @@ import {
   FileDown,
   FilePlus2,
   FolderOutput,
+  Loader2,
   Save,
   Scissors,
   Sparkles,
@@ -17,6 +18,7 @@ import {
 } from 'lucide-react';
 import {
   analyzeCompressBatch,
+  cancelCompressAnalysis,
   getPdfDocumentInfo,
   normalizeSaveError,
   pickFolder,
@@ -286,19 +288,97 @@ export function CompressTool() {
     count: number;
   } | null>(null);
   const [saveError, setSaveError] = useState<SafeSaveError | null>(null);
+  const [cancelGuardActive, setCancelGuardActive] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const loadedPathsRef = useRef<Set<string>>(new Set());
+  const runIdRef = useRef(0);
+  const analyzingRef = useRef(false);
+  const cancelGuardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showNotice = (msg: string) => {
+    if (noticeTimerRef.current !== null) {
+      clearTimeout(noticeTimerRef.current);
+    }
+    setNotice(msg);
+    noticeTimerRef.current = setTimeout(() => {
+      noticeTimerRef.current = null;
+      setNotice(null);
+    }, 4000);
+  };
+
+  const dismissNotice = () => {
+    if (noticeTimerRef.current !== null) {
+      clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = null;
+    }
+    setNotice(null);
+  };
+
+  const clearCancelGuard = () => {
+    if (cancelGuardTimerRef.current !== null) {
+      clearTimeout(cancelGuardTimerRef.current);
+      cancelGuardTimerRef.current = null;
+    }
+    setCancelGuardActive(false);
+  };
+
+  const cancelActiveCompression = (clearResults = true) => {
+    runIdRef.current += 1;
+    clearCancelGuard();
+    if (analyzingRef.current) {
+      analyzingRef.current = false;
+      setAnalyzing(false);
+      void cancelCompressAnalysis();
+    }
+    if (clearResults) {
+      setAnalyses({});
+      setCompareTargetPath(null);
+    }
+  };
+
+  // Immediately abort any running backend compression job when leaving this tool
+  useEffect(() => {
+    return () => {
+      runIdRef.current += 1;
+      analyzingRef.current = false;
+      if (cancelGuardTimerRef.current !== null) {
+        clearTimeout(cancelGuardTimerRef.current);
+        cancelGuardTimerRef.current = null;
+      }
+      if (noticeTimerRef.current !== null) {
+        clearTimeout(noticeTimerRef.current);
+        noticeTimerRef.current = null;
+      }
+      void cancelCompressAnalysis();
+    };
+  }, []);
 
   const appendPaths = async (paths: string[]) => {
     const added: QueuedCompressFile[] = [];
+    const skippedNames: string[] = [];
     for (const p of paths) {
       const key = p.toLowerCase();
-      if (loadedPathsRef.current.has(key)) continue;
+      if (loadedPathsRef.current.has(key)) {
+        const name = p.split(/[\\/]/).pop() ?? p;
+        skippedNames.push(name);
+        continue;
+      }
       loadedPathsRef.current.add(key);
       const info = await getPdfDocumentInfo(p, undefined, false);
       added.push({ path: p, info });
     }
+    if (skippedNames.length === 1) {
+      showNotice(`"${skippedNames[0]}" is already in the list.`);
+    } else if (skippedNames.length > 1) {
+      showNotice(`${skippedNames.length} files are already in the list.`);
+    }
     if (added.length > 0) {
+      cancelActiveCompression(false);
+      setSingleOutcome(null);
+      setBatchSummary(null);
+      setSaveError(null);
       setFiles((prev) => [...prev, ...added]);
     }
   };
@@ -319,50 +399,88 @@ export function CompressTool() {
     return { kind: 'balanced' };
   }, [presetTab, targetMb]);
 
+  const activeModeLabel = useMemo(() => {
+    if (presetTab === 'highQuality') return 'High Quality';
+    if (presetTab === 'maximum') return 'Maximum';
+    if (presetTab === 'targetMaxMb') {
+      return `Target < ${Math.max(0.2, targetMb || 2.0)} MB`;
+    }
+    return 'Balanced';
+  }, [presetTab, targetMb]);
+
   const unlockedFiles = useMemo(
     () => files.filter((f) => !f.info.needsPassword && !f.info.errorMessage),
     [files]
   );
 
-  // Run automatic local compression analysis whenever unlocked files or compression mode changes
-  useEffect(() => {
-    if (unlockedFiles.length === 0) {
-      setAnalyses({});
-      return;
-    }
-    let cancelled = false;
-    setAnalyzing(true);
+  const handleSelectPreset = (nextPreset: PresetTab) => {
+    if (nextPreset === presetTab) return;
+    cancelActiveCompression(true);
     setSaveError(null);
+    setSingleOutcome(null);
+    setBatchSummary(null);
+    setPresetTab(nextPreset);
+  };
 
-    const timer = setTimeout(() => {
-      analyzeCompressBatch(
-        unlockedFiles.map((f) => ({
-          path: f.path,
-          password: f.password ?? null,
-        })),
-        activeMode
-      )
-        .then((items) => {
-          if (cancelled) return;
-          const nextMap: Record<string, CompressionAnalysisItem> = {};
-          items.forEach((it) => {
-            nextMap[it.sourcePath.toLowerCase()] = it;
-          });
-          setAnalyses(nextMap);
-          setAnalyzing(false);
-        })
-        .catch((err) => {
-          if (cancelled) return;
-          setSaveError(normalizeSaveError(err));
-          setAnalyzing(false);
+  const handleChangeTargetMb = (nextMb: number) => {
+    cancelActiveCompression(true);
+    setSaveError(null);
+    setSingleOutcome(null);
+    setBatchSummary(null);
+    setTargetMb(nextMb);
+  };
+
+  const handleStartCompress = () => {
+    if (unlockedFiles.length === 0 || saving) return;
+    const myRunId = runIdRef.current + 1;
+    runIdRef.current = myRunId;
+    analyzingRef.current = true;
+
+    // Brief guard so accidental double/rapid clicks on Compress don't immediately trigger Cancel
+    if (cancelGuardTimerRef.current !== null) {
+      clearTimeout(cancelGuardTimerRef.current);
+    }
+    setCancelGuardActive(true);
+    cancelGuardTimerRef.current = setTimeout(() => {
+      cancelGuardTimerRef.current = null;
+      setCancelGuardActive(false);
+    }, 500);
+
+    setAnalyzing(true);
+    setAnalyses({});
+    setCompareTargetPath(null);
+    setSaveError(null);
+    setSingleOutcome(null);
+    setBatchSummary(null);
+
+    analyzeCompressBatch(
+      unlockedFiles.map((f) => ({
+        path: f.path,
+        password: f.password ?? null,
+      })),
+      activeMode
+    )
+      .then((items) => {
+        if (runIdRef.current !== myRunId) return;
+        const nextMap: Record<string, CompressionAnalysisItem> = {};
+        items.forEach((it) => {
+          nextMap[it.sourcePath.toLowerCase()] = it;
         });
-    }, 150);
-
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [unlockedFiles, activeMode]);
+        analyzingRef.current = false;
+        clearCancelGuard();
+        setAnalyses(nextMap);
+        setAnalyzing(false);
+      })
+      .catch((err) => {
+        if (runIdRef.current !== myRunId) return;
+        analyzingRef.current = false;
+        clearCancelGuard();
+        setAnalyzing(false);
+        const normalized = normalizeSaveError(err);
+        if (normalized.code === 'CANCELLED') return;
+        setSaveError(normalized);
+      });
+  };
 
   const findAnalysis = (filePath: string): CompressionAnalysisItem | undefined =>
     analyses[filePath.toLowerCase()];
@@ -376,6 +494,9 @@ export function CompressTool() {
 
   const handleUnlockFile = async (path: string, pwd: string) => {
     const info = await getPdfDocumentInfo(path, pwd, false);
+    if (!info.needsPassword) {
+      cancelActiveCompression(false);
+    }
     setFiles((prev) =>
       prev.map((f) =>
         f.path === path
@@ -390,7 +511,21 @@ export function CompressTool() {
   };
 
   const handleRemoveFile = (path: string) => {
-    loadedPathsRef.current.delete(path.toLowerCase());
+    const key = path.toLowerCase();
+    loadedPathsRef.current.delete(key);
+    if (analyzingRef.current) {
+      cancelActiveCompression(true);
+    } else {
+      setAnalyses((prev) => {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      if (compareTargetPath === path) {
+        setCompareTargetPath(null);
+      }
+    }
     setFiles((prev) => prev.filter((f) => f.path !== path));
   };
 
@@ -449,6 +584,8 @@ export function CompressTool() {
         false
       );
       setFiles([{ ...file, info: refreshedInfo }]);
+      setAnalyses({});
+      setCompareTargetPath(null);
       setSingleOutcome(outcome);
     } catch (err) {
       setSaveError(normalizeSaveError(err));
@@ -494,6 +631,14 @@ export function CompressTool() {
     }
   };
 
+  const hasCompleteAnalysis =
+    unlockedFiles.length > 0 &&
+    unlockedFiles.every((f) => Boolean(analyses[f.path.toLowerCase()]));
+
+  const queuedOrigBytes = unlockedFiles.reduce(
+    (acc, f) => acc + f.info.fileSizeBytes,
+    0
+  );
   const totalOrigBytes = Object.values(analyses).reduce(
     (acc, a) => acc + a.originalBytes,
     0
@@ -594,7 +739,7 @@ export function CompressTool() {
             <button
               key={opt.id}
               type="button"
-              onClick={() => setPresetTab(opt.id)}
+              onClick={() => handleSelectPreset(opt.id)}
               className={`text-left p-3.5 rounded-xl border transition-all ${
                 active
                   ? 'bg-emerald-500/10 border-emerald-500 ring-1 ring-emerald-500'
@@ -634,7 +779,7 @@ export function CompressTool() {
               <button
                 key={mb}
                 type="button"
-                onClick={() => setTargetMb(mb)}
+                onClick={() => handleChangeTargetMb(mb)}
                 className={`px-2.5 py-1 rounded-lg font-semibold border transition-colors ${
                   targetMb === mb
                     ? 'bg-emerald-600 text-white border-emerald-600'
@@ -652,7 +797,7 @@ export function CompressTool() {
                 min="0.25"
                 max="200"
                 value={targetMb}
-                onChange={(e) => setTargetMb(Number(e.target.value))}
+                onChange={(e) => handleChangeTargetMb(Number(e.target.value))}
                 className="w-20 px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 text-right tabular-nums focus:outline-none focus:border-emerald-500"
               />
               <span className="text-slate-500">MB</span>
@@ -814,14 +959,19 @@ export function CompressTool() {
             })}
           </div>
 
-          {/* Summary & Save Action Footer */}
-          <div className="mt-6 p-4 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-4">
+          {/* Summary & Action Footer (pinned at bottom of viewport while scrolling) */}
+          <div className="sticky bottom-4 z-20 mt-6 p-4 rounded-xl bg-white/95 dark:bg-zinc-900/95 backdrop-blur-sm border border-slate-200 dark:border-zinc-800 shadow-lg flex flex-wrap items-center justify-between gap-4">
             <div className="text-xs">
               {analyzing ? (
-                <span className="text-slate-500">
-                  Calculating compressed size...
+                <span className="inline-flex items-center gap-2 text-slate-600 dark:text-zinc-300 font-medium">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600 dark:text-emerald-400" />
+                  <span>
+                    Compressing {unlockedFiles.length}{' '}
+                    {unlockedFiles.length === 1 ? 'file' : 'files'} (
+                    {activeModeLabel})...
+                  </span>
                 </span>
-              ) : (
+              ) : hasCompleteAnalysis ? (
                 <span className="text-slate-700 dark:text-zinc-200">
                   Total:{' '}
                   <span className="font-semibold">
@@ -834,17 +984,53 @@ export function CompressTool() {
                     </span>
                   )}
                 </span>
+              ) : unlockedFiles.length === 0 ? (
+                <span className="text-slate-500 dark:text-zinc-400">
+                  Unlock password-protected PDFs to compress.
+                </span>
+              ) : (
+                <span className="text-slate-600 dark:text-zinc-300">
+                  <span className="font-semibold text-slate-900 dark:text-zinc-100">
+                    {unlockedFiles.length}{' '}
+                    {unlockedFiles.length === 1 ? 'PDF' : 'PDFs'}
+                  </span>{' '}
+                  ({formatFileSize(queuedOrigBytes)}) · {activeModeLabel}
+                </span>
               )}
             </div>
 
-            {files.length === 1 ? (
+            {analyzing ? (
+              <button
+                type="button"
+                disabled={cancelGuardActive}
+                onClick={() => cancelActiveCompression(true)}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-semibold bg-slate-100 dark:bg-zinc-800 hover:bg-rose-500/15 hover:text-rose-600 dark:hover:text-rose-400 text-slate-700 dark:text-zinc-200 disabled:opacity-45 disabled:pointer-events-none transition-colors"
+              >
+                <X className="w-4 h-4" />
+                <span>Cancel</span>
+              </button>
+            ) : !hasCompleteAnalysis ? (
+              <button
+                type="button"
+                disabled={unlockedFiles.length === 0 || saving}
+                onClick={handleStartCompress}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 text-white shadow-xs transition-colors"
+              >
+                <FileDown className="w-4 h-4" />
+                <span>
+                  {unlockedFiles.length > 1
+                    ? `Compress ${unlockedFiles.length} PDFs`
+                    : 'Compress PDF'}
+                </span>
+              </button>
+            ) : files.length === 1 ? (
               <div className="flex items-center gap-2.5">
                 {!files[0].info.isEncrypted &&
                   findAnalysis(files[0].path) &&
                   !findAnalysis(files[0].path)?.alreadyOptimal && (
                     <button
                       type="button"
-                      disabled={saving || analyzing}
+                      disabled={saving}
                       onClick={() => setConfirmReplaceOpen(true)}
                       className="px-3.5 py-2.5 rounded-xl text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 disabled:opacity-45 transition-colors"
                     >
@@ -853,11 +1039,7 @@ export function CompressTool() {
                   )}
                 <button
                   type="button"
-                  disabled={
-                    saving ||
-                    analyzing ||
-                    !findAnalysis(files[0].path)
-                  }
+                  disabled={saving || !findAnalysis(files[0].path)}
                   onClick={() => handleSaveSingleCopy(files[0])}
                   className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 disabled:opacity-45 text-white shadow-xs transition-colors"
                 >
@@ -870,11 +1052,7 @@ export function CompressTool() {
             ) : (
               <button
                 type="button"
-                disabled={
-                  saving ||
-                  analyzing ||
-                  Object.keys(analyses).length === 0
-                }
+                disabled={saving || Object.keys(analyses).length === 0}
                 onClick={handleSaveBatchToFolder}
                 className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 disabled:opacity-45 text-white shadow-xs transition-colors"
               >
@@ -904,6 +1082,24 @@ export function CompressTool() {
           onCancel={() => setConfirmReplaceOpen(false)}
           onConfirm={executeReplaceOriginalSingle}
         />
+      )}
+
+      {notice && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-24 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 px-4 py-2.5 rounded-xl bg-slate-900 dark:bg-zinc-800 text-white text-xs font-medium shadow-lg border border-slate-700/60 dark:border-zinc-700"
+        >
+          <span>{notice}</span>
+          <button
+            type="button"
+            onClick={dismissNotice}
+            aria-label="Dismiss notification"
+            className="p-0.5 rounded text-slate-400 hover:text-white transition-colors"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
       )}
     </div>
   );
