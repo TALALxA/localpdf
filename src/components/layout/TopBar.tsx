@@ -68,6 +68,7 @@ export function TopBar() {
           <button
             type="button"
             onClick={() => setSearchQuery('')}
+            aria-label="Clear search"
             title="Clear search"
             className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200"
           >
@@ -88,7 +89,11 @@ export function TopBar() {
           <span>Open PDF</span>
         </button>
 
-        <div className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800">
+        <div
+          role="radiogroup"
+          aria-label="Color theme"
+          className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800"
+        >
           {themeOptions.map((opt) => {
             const Icon = opt.icon;
             const active = theme === opt.id;
@@ -96,6 +101,9 @@ export function TopBar() {
               <button
                 key={opt.id}
                 type="button"
+                role="radio"
+                aria-checked={active}
+                aria-label={opt.label}
                 onClick={() => setTheme(opt.id)}
                 title={opt.label}
                 className={`p-1.5 rounded-md transition-colors ${

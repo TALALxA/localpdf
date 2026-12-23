@@ -44,7 +44,7 @@ export function Sidebar() {
           <button
             type="button"
             onClick={() => navigate('hub')}
-            className="flex items-center gap-2.5 text-left focus:outline-none"
+            className="flex items-center gap-2.5 text-left rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/60"
           >
             <div className="w-7 h-7 rounded-lg bg-rose-600 text-white font-bold text-xs flex items-center justify-center shadow-xs">
               PDF
@@ -57,8 +57,13 @@ export function Sidebar() {
         <button
           type="button"
           onClick={toggleSidebar}
-          title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-          className={`p-1.5 rounded-md text-slate-500 hover:text-slate-800 dark:text-zinc-400 dark:hover:text-zinc-100 hover:bg-slate-200/70 dark:hover:bg-zinc-800 ${
+          aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          title={
+            sidebarCollapsed
+              ? 'Expand sidebar (Ctrl+B)'
+              : 'Collapse sidebar (Ctrl+B)'
+          }
+          className={`p-1.5 rounded-md text-slate-500 hover:text-slate-800 dark:text-zinc-400 dark:hover:text-zinc-100 hover:bg-slate-200/70 dark:hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/60 ${
             sidebarCollapsed ? 'mx-auto' : ''
           }`}
         >
@@ -71,11 +76,12 @@ export function Sidebar() {
       </div>
 
       {/* Primary views */}
-      <nav className="p-2.5 space-y-1">
+      <nav aria-label="Main navigation" className="p-2.5 space-y-1">
         <button
           type="button"
           onClick={() => navigate('hub')}
-          title="Tools"
+          aria-label="Tools"
+          title="Tools (Ctrl+1)"
           className={navButtonClass(
             activeView === 'hub' || activeView === 'tool'
           )}
@@ -87,7 +93,8 @@ export function Sidebar() {
         <button
           type="button"
           onClick={() => navigate('recents')}
-          title="Recents"
+          aria-label="Recents"
+          title="Recents (Ctrl+2)"
           className={navButtonClass(activeView === 'recents')}
         >
           <Clock className="w-4 h-4 shrink-0" />
@@ -97,7 +104,8 @@ export function Sidebar() {
         <button
           type="button"
           onClick={() => navigate('favorites')}
-          title="Favorites"
+          aria-label="Favorites"
+          title="Favorites (Ctrl+3)"
           className={navButtonClass(activeView === 'favorites')}
         >
           <Star className="w-4 h-4 shrink-0" />
@@ -114,6 +122,7 @@ export function Sidebar() {
               <button
                 type="button"
                 onClick={promptLinkFolder}
+                aria-label="Add folder"
                 title="Add folder"
                 className="p-1 rounded hover:bg-slate-200 dark:hover:bg-zinc-800 text-slate-600 dark:text-zinc-300"
               >
@@ -127,6 +136,7 @@ export function Sidebar() {
           <button
             type="button"
             onClick={promptLinkFolder}
+            aria-label="Add folder"
             title="Add folder"
             className="w-full flex items-center justify-center p-2 rounded-lg text-slate-600 dark:text-zinc-300 hover:bg-slate-200/70 dark:hover:bg-zinc-800"
           >
@@ -163,8 +173,9 @@ export function Sidebar() {
                   <button
                     type="button"
                     onClick={() => unlinkFolder(folder)}
+                    aria-label={`Remove ${folderBaseName(folder)} from list`}
                     title="Remove from list"
-                    className="opacity-0 group-hover:opacity-100 absolute right-1.5 p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 transition-opacity"
+                    className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 absolute right-1.5 p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 transition-opacity"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>

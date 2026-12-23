@@ -38,6 +38,8 @@ pub struct AddedTextBoxOp {
     pub bold: bool,
     #[serde(default)]
     pub italic: bool,
+    #[serde(default)]
+    pub align: Option<String>,
     /// When `Some("#FFFFFF")` / sampled paper hex, draws an opaque mask behind the text
     /// (**Cover & Text** mode for scanned pages & non-decomposable vector spans).
     pub cover_background_hex: Option<String>,
@@ -362,14 +364,19 @@ fn apply_added_text_or_cover_box<'a>(
                 .map_err(|e| format!("Failed creating text object: {e}"))?;
         let _ = text_obj.set_fill_color(text_color);
 
-        let baseline_x = if shaped.is_rtl {
-            let text_w = text_obj
-                .bounds()
-                .map(|b| b.width().value.abs())
-                .unwrap_or(0.0);
-            (right_pts - 2.0 - text_w).max(left_pts + 2.0)
-        } else {
-            left_pts + 2.0
+        let text_w = text_obj
+            .bounds()
+            .map(|b| b.width().value.abs())
+            .unwrap_or(0.0);
+        let box_inner_w = (right_pts - left_pts - 4.0).max(0.0);
+        let effective_align = tb
+            .align
+            .as_deref()
+            .unwrap_or(if shaped.is_rtl { "right" } else { "left" });
+        let baseline_x = match effective_align {
+            "center" => (left_pts + 2.0 + ((box_inner_w - text_w) / 2.0)).max(left_pts + 2.0),
+            "right" => (right_pts - 2.0 - text_w).max(left_pts + 2.0),
+            _ => left_pts + 2.0,
         };
         let baseline_y = top_pts - font_size - (line_idx as f32 * line_height);
         text_obj

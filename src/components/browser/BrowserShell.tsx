@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowUp,
+  ChevronRight,
   Clock,
   Combine,
   ExternalLink,
@@ -47,7 +49,65 @@ import type {
 } from '../../lib/types';
 import { useAppStore } from '../../stores/appStore';
 import { LazyPdfThumbnail } from '../common/LazyPdfThumbnail';
+import { ConfirmModal } from '../common/Modal';
+import { ToastBanner, useToast } from '../common/ToastBanner';
 import { QuickPreviewPane } from './QuickPreviewPane';
+
+type SortField = 'name' | 'modified' | 'size' | 'pages';
+type SortDir = 'asc' | 'desc';
+type SearchScopeFilter = 'all' | 'filename' | 'text';
+
+function buildBreadcrumbs(
+  folderPath: string,
+  linkedFolders: string[]
+): { label: string; path: string }[] {
+  const clean = folderPath.replace(/[\\/]+$/, '');
+  if (!clean) return [];
+
+  // Prefer anchoring breadcrumbs at the matching linked root folder so users don't step above it unintentionally
+  const lower = clean.toLowerCase();
+  const matchingRoot = linkedFolders
+    .map((f) => f.replace(/[\\/]+$/, ''))
+    .filter(
+      (root) =>
+        lower === root.toLowerCase() ||
+        lower.startsWith(`${root.toLowerCase()}\\`) ||
+        lower.startsWith(`${root.toLowerCase()}/`)
+    )
+    .sort((a, b) => b.length - a.length)[0];
+
+  if (matchingRoot) {
+    const rootName =
+      matchingRoot.split(/[\\/]/).filter(Boolean).pop() || matchingRoot;
+    const crumbs = [{ label: rootName, path: matchingRoot }];
+    const remainder = clean
+      .slice(matchingRoot.length)
+      .replace(/^[\\/]+/, '');
+    if (remainder) {
+      let acc = matchingRoot;
+      for (const seg of remainder.split(/[\\/]/).filter(Boolean)) {
+        acc = `${acc}\\${seg}`;
+        crumbs.push({ label: seg, path: acc });
+      }
+    }
+    return crumbs;
+  }
+
+  const parts = clean.split(/[\\/]/).filter(Boolean);
+  const crumbs: { label: string; path: string }[] = [];
+  let acc = '';
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i];
+    if (i === 0 && /^[a-zA-Z]:$/.test(seg)) {
+      acc = `${seg}\\`;
+      crumbs.push({ label: seg, path: acc });
+    } else {
+      acc = acc ? (acc.endsWith('\\') ? `${acc}${seg}` : `${acc}\\${seg}`) : seg;
+      crumbs.push({ label: seg, path: acc });
+    }
+  }
+  return crumbs;
+}
 
 /** Renders search snippets containing `«` and `»` match markers safely */
 function HighlightedSnippet({ snippet }: { snippet: string }) {
@@ -95,6 +155,7 @@ function GridThumbnail({ file }: { file: IndexedPdfRecord }) {
 export function BrowserShell() {
   const activeView = useAppStore((s) => s.activeView);
   const selectedFolder = useAppStore((s) => s.selectedFolder);
+  const linkedFolders = useAppStore((s) => s.linkedFolders);
   const searchQuery = useAppStore((s) => s.searchQuery);
   const libraryRefreshTick = useAppStore((s) => s.libraryRefreshTick);
   const navigate = useAppStore((s) => s.navigate);
@@ -110,11 +171,17 @@ export function BrowserShell() {
   const [actionError, setActionError] = useState<string | null>(null);
 
   const [viewMode, setViewMode] = useState<'list' | 'grid'>('list');
+  const [sortField, setSortField] = useState<SortField>('name');
+  const [sortDir, setSortDir] = useState<SortDir>('asc');
+  const [searchScope, setSearchScope] = useState<SearchScopeFilter>('all');
+  const [searchFolderFilter, setSearchFolderFilter] = useState<string>('all');
+
   const [showPreviewPane, setShowPreviewPane] = useState(true);
   const [previewPath, setPreviewPath] = useState<string | null>(null);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
+  const lastSelectIdxRef = useRef<number | null>(null);
 
-  // Lightweight inline dialogs for New Subfolder & Rename
+  // Inline dialogs & confirmation modals
   const [creatingSubfolder, setCreatingSubfolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
   const [renamingTarget, setRenamingTarget] = useState<{
@@ -122,6 +189,26 @@ export function BrowserShell() {
     currentName: string;
   } | null>(null);
   const [renameValue, setRenameValue] = useState('');
+  const [pendingRecycleTargets, setPendingRecycleTargets] = useState<
+    string[] | null
+  >(null);
+  const [confirmClearRecentsOpen, setConfirmClearRecentsOpen] = useState(false);
+
+  const { message: toastMsg, show: showToast, dismiss: dismissToast } =
+    useToast(3600);
+
+  // Set sensible default sort when switching views
+  useEffect(() => {
+    if (activeView === 'recents') {
+      setSortField('modified');
+      setSortDir('desc');
+    } else {
+      setSortField('name');
+      setSortDir('asc');
+    }
+    setSearchScope('all');
+    setSearchFolderFilter('all');
+  }, [activeView]);
 
   const loadContents = useCallback(async () => {
     setActionError(null);
@@ -178,32 +265,123 @@ export function BrowserShell() {
 
   useEffect(() => {
     setSelectedPaths(new Set());
+    lastSelectIdxRef.current = null;
     setCreatingSubfolder(false);
     setRenamingTarget(null);
   }, [activeView, selectedFolder]);
 
+  const sortedFiles = useMemo(() => {
+    const mult = sortDir === 'asc' ? 1 : -1;
+    return [...files].sort((a, b) => {
+      if (sortField === 'name') {
+        return (
+          a.fileName.localeCompare(b.fileName, undefined, {
+            numeric: true,
+            sensitivity: 'base',
+          }) * mult
+        );
+      }
+      if (sortField === 'modified') {
+        const aTime =
+          activeView === 'recents'
+            ? (a.lastOpenedAt ?? a.mtimeSecs)
+            : a.mtimeSecs;
+        const bTime =
+          activeView === 'recents'
+            ? (b.lastOpenedAt ?? b.mtimeSecs)
+            : b.mtimeSecs;
+        return (aTime - bTime) * mult;
+      }
+      if (sortField === 'size') {
+        return (a.fileSize - b.fileSize) * mult;
+      }
+      return ((a.pageCount ?? -1) - (b.pageCount ?? -1)) * mult;
+    });
+  }, [files, sortField, sortDir, activeView]);
+
+  const searchFolders = useMemo(() => {
+    const set = new Set<string>();
+    for (const h of searchHits) {
+      if (h.file.parentDir) set.add(h.file.parentDir);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [searchHits]);
+
+  const filteredSearchHits = useMemo(() => {
+    return searchHits.filter((h) => {
+      if (searchScope === 'filename' && h.matchedPage !== null) return false;
+      if (searchScope === 'text' && h.matchedPage === null) return false;
+      if (
+        searchFolderFilter !== 'all' &&
+        h.file.parentDir !== searchFolderFilter
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [searchHits, searchScope, searchFolderFilter]);
+
   const displayedFiles = useMemo(() => {
     if (activeView === 'search') {
-      return searchHits.map((h) => h.file);
+      return filteredSearchHits.map((h) => h.file);
     }
-    return files;
-  }, [activeView, files, searchHits]);
+    return sortedFiles;
+  }, [activeView, sortedFiles, filteredSearchHits]);
 
   const previewFile = useMemo(
     () => displayedFiles.find((f) => f.path === previewPath) ?? null,
     [displayedFiles, previewPath]
   );
 
-  const toggleSelect = (path: string) => {
+  const toggleSort = (field: SortField) => {
+    if (sortField === field) {
+      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortField(field);
+      setSortDir(field === 'name' ? 'asc' : 'desc');
+    }
+  };
+
+  const toggleSelect = (path: string, index: number, shiftKey = false) => {
+    if (shiftKey && lastSelectIdxRef.current !== null) {
+      const start = Math.min(lastSelectIdxRef.current, index);
+      const end = Math.max(lastSelectIdxRef.current, index);
+      setSelectedPaths((prev) => {
+        const next = new Set(prev);
+        for (let i = start; i <= end; i++) {
+          const item = sortedFiles[i];
+          if (item) next.add(item.path);
+        }
+        return next;
+      });
+      lastSelectIdxRef.current = index;
+      return;
+    }
+
     setSelectedPaths((prev) => {
       const next = new Set(prev);
       if (next.has(path)) next.delete(path);
       else next.add(path);
       return next;
     });
+    lastSelectIdxRef.current = index;
   };
 
-  const handleToggleStar = async (e: React.MouseEvent, file: IndexedPdfRecord) => {
+  const allSelected =
+    sortedFiles.length > 0 && selectedPaths.size === sortedFiles.length;
+
+  const toggleSelectAll = () => {
+    if (allSelected) {
+      setSelectedPaths(new Set());
+    } else {
+      setSelectedPaths(new Set(sortedFiles.map((f) => f.path)));
+    }
+  };
+
+  const handleToggleStar = async (
+    e: React.MouseEvent,
+    file: IndexedPdfRecord
+  ) => {
     e.stopPropagation();
     try {
       await toggleFavoritePdf(file.path);
@@ -249,13 +427,18 @@ export function BrowserShell() {
     try {
       await movePdfsToFolder(pathsToMove, dest);
       setSelectedPaths(new Set());
+      showToast(
+        pathsToMove.length === 1
+          ? 'Moved 1 PDF.'
+          : `Moved ${pathsToMove.length} PDFs.`
+      );
       bumpLibraryRefresh();
     } catch (err) {
       setActionError(String(err));
     }
   };
 
-  const handleRecycleDelete = async (pathsToDelete: string[]) => {
+  const executeRecycleDelete = async (pathsToDelete: string[]) => {
     if (pathsToDelete.length === 0) return;
     try {
       await deleteToRecycleBin(pathsToDelete);
@@ -263,36 +446,158 @@ export function BrowserShell() {
         setPreviewPath(null);
       }
       setSelectedPaths(new Set());
+      showToast(
+        pathsToDelete.length === 1
+          ? 'Moved 1 item to Recycle Bin.'
+          : `Moved ${pathsToDelete.length} items to Recycle Bin.`
+      );
       bumpLibraryRefresh();
     } catch (err) {
       setActionError(String(err));
     }
   };
 
-  const handleRemoveFromRecents = async (pathsToRemove: string[]) => {
-    if (pathsToRemove.length === 0) return;
-    try {
-      await removeFromRecents(pathsToRemove);
-      if (previewPath && pathsToRemove.includes(previewPath)) {
-        setPreviewPath(null);
+  const handleRemoveFromRecents = useCallback(
+    async (pathsToRemove: string[]) => {
+      if (pathsToRemove.length === 0) return;
+      try {
+        await removeFromRecents(pathsToRemove);
+        if (previewPath && pathsToRemove.includes(previewPath)) {
+          setPreviewPath(null);
+        }
+        setSelectedPaths(new Set());
+        bumpLibraryRefresh();
+      } catch (err) {
+        setActionError(String(err));
       }
-      setSelectedPaths(new Set());
-      bumpLibraryRefresh();
-    } catch (err) {
-      setActionError(String(err));
-    }
-  };
+    },
+    [previewPath, bumpLibraryRefresh]
+  );
 
-  const handleClearRecents = async () => {
+  const executeClearRecents = async () => {
     try {
       await clearRecents();
       setPreviewPath(null);
       setSelectedPaths(new Set());
+      showToast('Cleared recent files history.');
       bumpLibraryRefresh();
     } catch (err) {
       setActionError(String(err));
     }
   };
+
+  // Keyboard navigation across file list (Arrows, Enter, F2, Delete, Escape, Ctrl+A)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (pendingRecycleTargets || confirmClearRecentsOpen) return;
+
+      const target = e.target as HTMLElement | null;
+      const inEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+
+      if (e.key === 'Escape') {
+        if (creatingSubfolder) {
+          e.preventDefault();
+          setCreatingSubfolder(false);
+          return;
+        }
+        if (renamingTarget) {
+          e.preventDefault();
+          setRenamingTarget(null);
+          return;
+        }
+        if (!inEditable && selectedPaths.size > 0) {
+          e.preventDefault();
+          setSelectedPaths(new Set());
+          return;
+        }
+      }
+
+      if (inEditable) return;
+
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === 'a' &&
+        activeView !== 'search' &&
+        sortedFiles.length > 0
+      ) {
+        e.preventDefault();
+        setSelectedPaths(new Set(sortedFiles.map((f) => f.path)));
+        return;
+      }
+
+      if (displayedFiles.length === 0) return;
+
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const curIdx = displayedFiles.findIndex((f) => f.path === previewPath);
+        const nextIdx =
+          e.key === 'ArrowDown'
+            ? curIdx < 0
+              ? 0
+              : Math.min(displayedFiles.length - 1, curIdx + 1)
+            : curIdx < 0
+              ? displayedFiles.length - 1
+              : Math.max(0, curIdx - 1);
+        setPreviewPath(displayedFiles[nextIdx].path);
+        return;
+      }
+
+      if (e.key === 'Enter' && previewFile) {
+        // Avoid hijacking Enter when a specific button has focus
+        if (target && target.tagName === 'BUTTON') return;
+        e.preventDefault();
+        void openPdfInViewer(previewFile.path);
+        return;
+      }
+
+      if (e.key === 'F2' && previewFile && activeView === 'folder') {
+        e.preventDefault();
+        setRenamingTarget({
+          path: previewFile.path,
+          currentName: previewFile.fileName,
+        });
+        setRenameValue(previewFile.fileName.replace(/\.pdf$/i, ''));
+        return;
+      }
+
+      if (e.key === 'Delete') {
+        const targets =
+          selectedPaths.size > 0
+            ? Array.from(selectedPaths)
+            : previewFile
+              ? [previewFile.path]
+              : [];
+        if (targets.length === 0) return;
+        if (activeView === 'folder') {
+          e.preventDefault();
+          setPendingRecycleTargets(targets);
+        } else if (activeView === 'recents') {
+          e.preventDefault();
+          void handleRemoveFromRecents(targets);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    pendingRecycleTargets,
+    confirmClearRecentsOpen,
+    creatingSubfolder,
+    renamingTarget,
+    selectedPaths,
+    activeView,
+    sortedFiles,
+    displayedFiles,
+    previewPath,
+    previewFile,
+    openPdfInViewer,
+    handleRemoveFromRecents,
+  ]);
 
   const heading =
     activeView === 'recents'
@@ -312,19 +617,28 @@ export function BrowserShell() {
           ? Search
           : FolderOpen;
 
+  const breadcrumbs = useMemo(
+    () =>
+      activeView === 'folder' && selectedFolder
+        ? buildBreadcrumbs(selectedFolder, linkedFolders)
+        : [],
+    [activeView, selectedFolder, linkedFolders]
+  );
+
   const selectedArray = Array.from(selectedPaths);
 
   return (
-    <div className="h-full flex overflow-hidden">
+    <div className="h-full flex overflow-hidden relative">
       {/* Main Browser Column */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
         {/* Folder / View Header Bar */}
-        <div className="px-5 py-3.5 border-b border-slate-200 dark:border-zinc-800 bg-white/60 dark:bg-zinc-950/60 flex items-center justify-between gap-3">
+        <div className="px-5 py-3.5 border-b border-slate-200 dark:border-zinc-800 bg-white/60 dark:bg-zinc-950/60 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
             {activeView === 'folder' && parentPath && (
               <button
                 type="button"
                 onClick={() => navigate('folder', parentPath)}
+                aria-label={`Up to ${parentPath}`}
                 title={`Up to ${parentPath}`}
                 className="p-1.5 rounded-lg bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 shrink-0"
               >
@@ -335,26 +649,61 @@ export function BrowserShell() {
               <HeaderIcon className="w-4 h-4" />
             </div>
             <div className="min-w-0">
-              <h1
-                className="text-sm font-bold text-slate-900 dark:text-zinc-100 truncate"
-                title={heading}
-              >
-                {heading}
-              </h1>
+              {breadcrumbs.length > 0 ? (
+                <nav
+                  aria-label="Folder breadcrumbs"
+                  className="flex items-center flex-wrap gap-0.5 text-sm font-bold text-slate-900 dark:text-zinc-100"
+                >
+                  {breadcrumbs.map((crumb, idx) => {
+                    const isLast = idx === breadcrumbs.length - 1;
+                    return (
+                      <span
+                        key={crumb.path}
+                        className="inline-flex items-center gap-0.5 min-w-0"
+                      >
+                        {idx > 0 && (
+                          <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        )}
+                        {isLast ? (
+                          <span className="truncate" title={crumb.path}>
+                            {crumb.label}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => navigate('folder', crumb.path)}
+                            title={crumb.path}
+                            className="truncate text-slate-500 dark:text-zinc-400 hover:text-rose-600 dark:hover:text-rose-400 transition-colors"
+                          >
+                            {crumb.label}
+                          </button>
+                        )}
+                      </span>
+                    );
+                  })}
+                </nav>
+              ) : (
+                <h1
+                  className="text-sm font-bold text-slate-900 dark:text-zinc-100 truncate"
+                  title={heading}
+                >
+                  {heading}
+                </h1>
+              )}
               <p className="text-[11px] text-slate-500 dark:text-zinc-400">
                 {activeView === 'search'
-                  ? `${searchHits.length} match${searchHits.length === 1 ? '' : 'es'} across linked folders`
+                  ? `${filteredSearchHits.length} match${filteredSearchHits.length === 1 ? '' : 'es'} across linked folders`
                   : `${subfolders.length > 0 ? `${subfolders.length} folder${subfolders.length === 1 ? '' : 's'} • ` : ''}${files.length} PDF${files.length === 1 ? '' : 's'}`}
               </p>
             </div>
           </div>
 
           {/* Right Toolbar Controls */}
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             {activeView === 'recents' && files.length > 0 && (
               <button
                 type="button"
-                onClick={handleClearRecents}
+                onClick={() => setConfirmClearRecentsOpen(true)}
                 title="Clear recent files history (keeps all files on your PC)"
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 hover:border-rose-500/60 text-slate-700 dark:text-zinc-200 transition-colors"
               >
@@ -377,11 +726,46 @@ export function BrowserShell() {
               </button>
             )}
 
+            {activeView !== 'search' && files.length > 1 && (
+              <div className="inline-flex items-center gap-1">
+                <select
+                  aria-label="Sort PDFs by"
+                  value={sortField}
+                  onChange={(e) => setSortField(e.target.value as SortField)}
+                  className="px-2 py-1.5 rounded-lg text-xs bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-slate-700 dark:text-zinc-200 focus:outline-none focus:border-rose-500"
+                >
+                  <option value="name">Name</option>
+                  <option value="modified">Date</option>
+                  <option value="size">Size</option>
+                  <option value="pages">Pages</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))
+                  }
+                  aria-label={
+                    sortDir === 'asc' ? 'Sort descending' : 'Sort ascending'
+                  }
+                  title={sortDir === 'asc' ? 'Ascending' : 'Descending'}
+                  className="p-1.5 rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-slate-600 dark:text-zinc-300 hover:border-slate-300"
+                >
+                  {sortDir === 'asc' ? (
+                    <ArrowUp className="w-3.5 h-3.5" />
+                  ) : (
+                    <ArrowDown className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              </div>
+            )}
+
             {activeView !== 'search' && (
               <div className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800">
                 <button
                   type="button"
                   onClick={() => setViewMode('list')}
+                  aria-label="List view"
+                  aria-pressed={viewMode === 'list'}
                   title="List view"
                   className={`p-1.5 rounded-md ${
                     viewMode === 'list'
@@ -394,6 +778,8 @@ export function BrowserShell() {
                 <button
                   type="button"
                   onClick={() => setViewMode('grid')}
+                  aria-label="Thumbnail grid view"
+                  aria-pressed={viewMode === 'grid'}
                   title="Thumbnail grid view"
                   className={`p-1.5 rounded-md ${
                     viewMode === 'grid'
@@ -409,6 +795,7 @@ export function BrowserShell() {
             <button
               type="button"
               onClick={() => setShowPreviewPane((v) => !v)}
+              aria-pressed={showPreviewPane}
               title="Toggle Quick Preview pane"
               className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
                 showPreviewPane
@@ -425,6 +812,50 @@ export function BrowserShell() {
             </button>
           </div>
         </div>
+
+        {/* Search Filter Bar */}
+        {activeView === 'search' && searchHits.length > 0 && (
+          <div className="px-5 py-2 border-b border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-900/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="inline-flex items-center gap-1">
+              {(
+                [
+                  ['all', 'All Matches'],
+                  ['filename', 'Filename Only'],
+                  ['text', 'Page Text'],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setSearchScope(id)}
+                  className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                    searchScope === id
+                      ? 'bg-rose-600 text-white'
+                      : 'text-slate-600 dark:text-zinc-300 hover:bg-slate-200/70 dark:hover:bg-zinc-800'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {searchFolders.length > 1 && (
+              <select
+                aria-label="Filter search results by folder"
+                value={searchFolderFilter}
+                onChange={(e) => setSearchFolderFilter(e.target.value)}
+                className="max-w-xs px-2 py-1 rounded-md text-xs bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-slate-700 dark:text-zinc-200"
+              >
+                <option value="all">All folders ({searchFolders.length})</option>
+                {searchFolders.map((dir) => (
+                  <option key={dir} value={dir}>
+                    {dir.split(/[\\/]/).pop() || dir}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+        )}
 
         {/* Inline Error Banner */}
         {actionError && (
@@ -449,8 +880,15 @@ export function BrowserShell() {
             <FolderPlus className="w-4 h-4 text-amber-500 shrink-0" />
             <input
               type="text"
+              aria-label="Subfolder name"
               value={newFolderName}
               onChange={(e) => setNewFolderName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.stopPropagation();
+                  setCreatingSubfolder(false);
+                }
+              }}
               placeholder="Subfolder name"
               autoFocus
               className="flex-1 px-2.5 py-1 rounded text-xs bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 focus:outline-none focus:border-rose-500"
@@ -481,8 +919,15 @@ export function BrowserShell() {
             <span className="text-xs text-slate-500 shrink-0">Rename to:</span>
             <input
               type="text"
+              aria-label="New file or folder name"
               value={renameValue}
               onChange={(e) => setRenameValue(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.stopPropagation();
+                  setRenamingTarget(null);
+                }
+              }}
               autoFocus
               className="flex-1 px-2.5 py-1 rounded text-xs bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 focus:outline-none focus:border-rose-500"
             />
@@ -504,12 +949,21 @@ export function BrowserShell() {
 
         {/* Multi-Select Batch Action Strip */}
         {selectedArray.length > 0 && (
-          <div className="mx-5 mt-3 px-3.5 py-2 rounded-lg bg-slate-900 dark:bg-zinc-800 text-white flex items-center justify-between gap-3 text-xs">
+          <div className="mx-5 mt-3 px-3.5 py-2 rounded-lg bg-slate-900 dark:bg-zinc-800 text-white flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-medium">
               {selectedArray.length} PDF{selectedArray.length === 1 ? '' : 's'}{' '}
               selected
             </span>
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {!allSelected && (
+                <button
+                  type="button"
+                  onClick={toggleSelectAll}
+                  className="px-2 py-1 rounded bg-white/10 hover:bg-white/20"
+                >
+                  Select All
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => openTool('merge', selectedArray)}
@@ -546,7 +1000,7 @@ export function BrowserShell() {
               ) : activeView === 'folder' ? (
                 <button
                   type="button"
-                  onClick={() => handleRecycleDelete(selectedArray)}
+                  onClick={() => setPendingRecycleTargets(selectedArray)}
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-rose-500/80 hover:bg-rose-600"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -567,8 +1021,7 @@ export function BrowserShell() {
         {/* Main Content Scroll Area */}
         <div className="flex-1 overflow-y-auto p-5">
           {activeView === 'search' ? (
-            /* Search Results */
-            searchHits.length === 0 ? (
+            filteredSearchHits.length === 0 ? (
               <div className="p-12 text-center text-xs text-slate-500 dark:text-zinc-400">
                 {loading
                   ? 'Searching...'
@@ -576,9 +1029,10 @@ export function BrowserShell() {
               </div>
             ) : (
               <div className="space-y-2">
-                {searchHits.map((hit, i) => (
+                {filteredSearchHits.map((hit, i) => (
                   <div
                     key={`${hit.file.id}-${hit.matchedPage ?? 0}-${i}`}
+                    tabIndex={0}
                     onClick={() => setPreviewPath(hit.file.path)}
                     onDoubleClick={() =>
                       openPdfInViewer(hit.file.path, {
@@ -586,7 +1040,17 @@ export function BrowserShell() {
                         initialSearch: searchQuery.trim(),
                       })
                     }
-                    className={`p-3.5 rounded-xl border transition-colors cursor-pointer ${
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && e.target === e.currentTarget) {
+                        void openPdfInViewer(hit.file.path, {
+                          initialPage: hit.matchedPage
+                            ? hit.matchedPage - 1
+                            : 0,
+                          initialSearch: searchQuery.trim(),
+                        });
+                      }
+                    }}
+                    className={`p-3.5 rounded-xl border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/50 ${
                       previewPath === hit.file.path
                         ? 'bg-rose-50/70 dark:bg-rose-950/20 border-rose-500/50'
                         : 'bg-white dark:bg-zinc-900 border-slate-200 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700'
@@ -607,21 +1071,43 @@ export function BrowserShell() {
                           <Lock className="w-3.5 h-3.5 text-amber-500 shrink-0" />
                         )}
                       </div>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void openPdfInViewer(hit.file.path, {
-                            initialPage: hit.matchedPage
-                              ? hit.matchedPage - 1
-                              : 0,
-                            initialSearch: searchQuery.trim(),
-                          });
-                        }}
-                        className="px-2.5 py-1 rounded-md text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-rose-600 hover:text-white text-slate-700 dark:text-zinc-200 transition-colors shrink-0"
+                      <div
+                        className="flex items-center gap-1 shrink-0"
+                        onClick={(e) => e.stopPropagation()}
                       >
-                        Open{hit.matchedPage ? ` p.${hit.matchedPage}` : ''}
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void openPdfInViewer(hit.file.path, {
+                              initialPage: hit.matchedPage
+                                ? hit.matchedPage - 1
+                                : 0,
+                              initialSearch: searchQuery.trim(),
+                            })
+                          }
+                          className="px-2.5 py-1 rounded-md text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-rose-600 hover:text-white text-slate-700 dark:text-zinc-200 transition-colors"
+                        >
+                          Open{hit.matchedPage ? ` p.${hit.matchedPage}` : ''}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Edit ${hit.file.fileName}`}
+                          title="Edit PDF"
+                          onClick={() => openTool('edit', [hit.file.path])}
+                          className="p-1.5 rounded-md text-violet-600 dark:text-violet-400 hover:bg-violet-500/15 transition-colors"
+                        >
+                          <FilePenLine className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Show ${hit.file.fileName} in Explorer`}
+                          title="Show in Windows File Explorer"
+                          onClick={() => void revealInExplorer(hit.file.path)}
+                          className="p-1.5 rounded-md text-slate-500 dark:text-zinc-400 hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
                     <p className="mt-1.5 text-xs text-slate-600 dark:text-zinc-300 leading-relaxed">
                       <HighlightedSnippet snippet={hit.snippet} />
@@ -633,8 +1119,7 @@ export function BrowserShell() {
                 ))}
               </div>
             )
-          ) : subfolders.length === 0 && files.length === 0 ? (
-            /* Empty State */
+          ) : subfolders.length === 0 && sortedFiles.length === 0 ? (
             <div className="p-12 rounded-xl border border-dashed border-slate-300 dark:border-zinc-800 bg-white/50 dark:bg-zinc-900/40 text-center">
               <p className="text-xs text-slate-500 dark:text-zinc-400">
                 {loading
@@ -654,8 +1139,14 @@ export function BrowserShell() {
                   {subfolders.map((sub) => (
                     <div
                       key={sub.path}
+                      tabIndex={0}
                       onClick={() => navigate('folder', sub.path)}
-                      className="group p-3 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 hover:border-amber-500/60 flex items-center justify-between gap-2 cursor-pointer"
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && e.target === e.currentTarget) {
+                          navigate('folder', sub.path);
+                        }
+                      }}
+                      className="group p-3 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 hover:border-amber-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/50 flex items-center justify-between gap-2 cursor-pointer"
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
                         <FolderOpen className="w-5 h-5 text-amber-500 shrink-0" />
@@ -665,6 +1156,7 @@ export function BrowserShell() {
                       </div>
                       <button
                         type="button"
+                        aria-label={`Rename folder ${sub.name}`}
                         title="Rename folder"
                         onClick={(e) => {
                           e.stopPropagation();
@@ -674,7 +1166,7 @@ export function BrowserShell() {
                           });
                           setRenameValue(sub.name);
                         }}
-                        className="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-400"
+                        className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 p-1 rounded hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-400"
                       >
                         <Pencil className="w-3 h-3" />
                       </button>
@@ -684,15 +1176,21 @@ export function BrowserShell() {
               )}
 
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
-                {files.map((file) => {
+                {sortedFiles.map((file, idx) => {
                   const isSelected = selectedPaths.has(file.path);
                   const isPreview = previewPath === file.path;
                   return (
                     <div
                       key={file.path}
+                      tabIndex={0}
                       onClick={() => setPreviewPath(file.path)}
                       onDoubleClick={() => openPdfInViewer(file.path)}
-                      className={`group rounded-xl p-3 border transition-all cursor-pointer flex flex-col ${
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && e.target === e.currentTarget) {
+                          void openPdfInViewer(file.path);
+                        }
+                      }}
+                      className={`group rounded-xl p-3 border transition-all cursor-pointer flex flex-col focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/50 ${
                         isPreview
                           ? 'bg-rose-50/70 dark:bg-rose-950/20 border-rose-500/60 shadow-xs'
                           : 'bg-white dark:bg-zinc-900 border-slate-200 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700'
@@ -701,14 +1199,23 @@ export function BrowserShell() {
                       <div className="flex items-center justify-between mb-2">
                         <input
                           type="checkbox"
+                          aria-label={`Select ${file.fileName}`}
                           checked={isSelected}
-                          onChange={() => toggleSelect(file.path)}
-                          onClick={(e) => e.stopPropagation()}
+                          onChange={() => {}}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleSelect(file.path, idx, e.shiftKey);
+                          }}
                           className="rounded accent-rose-600"
                         />
                         <div className="flex items-center gap-0.5">
                           <button
                             type="button"
+                            aria-label={
+                              file.isFavorite
+                                ? `Remove ${file.fileName} from Favorites`
+                                : `Add ${file.fileName} to Favorites`
+                            }
                             onClick={(e) => handleToggleStar(e, file)}
                             className={`p-1 rounded ${
                               file.isFavorite
@@ -724,6 +1231,7 @@ export function BrowserShell() {
                           {activeView === 'recents' && (
                             <button
                               type="button"
+                              aria-label={`Remove ${file.fileName} from Recents`}
                               title="Remove from Recents"
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -757,14 +1265,88 @@ export function BrowserShell() {
               </div>
             </div>
           ) : (
-            /* Clean List Mode */
+            /* Clean List Mode with Sortable Column Header */
             <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden divide-y divide-slate-200/80 dark:divide-zinc-800">
+              {sortedFiles.length > 0 && (
+                <div className="px-4 py-2 bg-slate-50/90 dark:bg-zinc-900/90 flex items-center justify-between gap-3 text-[11px] font-semibold text-slate-500 dark:text-zinc-400 select-none">
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all PDFs"
+                      checked={allSelected}
+                      onChange={toggleSelectAll}
+                      className="rounded accent-rose-600 shrink-0"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('name')}
+                      className="inline-flex items-center gap-1 hover:text-slate-800 dark:hover:text-zinc-200"
+                    >
+                      <span>Name</span>
+                      {sortField === 'name' &&
+                        (sortDir === 'asc' ? (
+                          <ArrowUp className="w-3 h-3" />
+                        ) : (
+                          <ArrowDown className="w-3 h-3" />
+                        ))}
+                    </button>
+                  </div>
+                  <div className="hidden sm:flex items-center gap-4 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('pages')}
+                      className="inline-flex items-center gap-0.5 hover:text-slate-800 dark:hover:text-zinc-200"
+                    >
+                      <span>Pages</span>
+                      {sortField === 'pages' &&
+                        (sortDir === 'asc' ? (
+                          <ArrowUp className="w-3 h-3" />
+                        ) : (
+                          <ArrowDown className="w-3 h-3" />
+                        ))}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('size')}
+                      className="inline-flex items-center gap-0.5 hover:text-slate-800 dark:hover:text-zinc-200"
+                    >
+                      <span>Size</span>
+                      {sortField === 'size' &&
+                        (sortDir === 'asc' ? (
+                          <ArrowUp className="w-3 h-3" />
+                        ) : (
+                          <ArrowDown className="w-3 h-3" />
+                        ))}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('modified')}
+                      className="inline-flex items-center gap-0.5 hover:text-slate-800 dark:hover:text-zinc-200"
+                    >
+                      <span>Date</span>
+                      {sortField === 'modified' &&
+                        (sortDir === 'asc' ? (
+                          <ArrowUp className="w-3 h-3" />
+                        ) : (
+                          <ArrowDown className="w-3 h-3" />
+                        ))}
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Subfolder rows */}
               {subfolders.map((sub) => (
                 <div
                   key={sub.path}
+                  tabIndex={0}
                   onClick={() => navigate('folder', sub.path)}
-                  className="group px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-slate-50 dark:hover:bg-zinc-800/50 cursor-pointer"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && e.target === e.currentTarget) {
+                      navigate('folder', sub.path);
+                    }
+                  }}
+                  className="group px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-slate-50 dark:hover:bg-zinc-800/50 focus-visible:outline-none focus-visible:bg-slate-50 dark:focus-visible:bg-zinc-800/60 cursor-pointer"
                 >
                   <div className="flex items-center gap-3 min-w-0">
                     <FolderOpen className="w-4 h-4 text-amber-500 shrink-0" />
@@ -772,9 +1354,10 @@ export function BrowserShell() {
                       {sub.name}
                     </span>
                   </div>
-                  <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                  <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
                     <button
                       type="button"
+                      aria-label={`Rename subfolder ${sub.name}`}
                       title="Rename subfolder"
                       onClick={(e) => {
                         e.stopPropagation();
@@ -790,6 +1373,7 @@ export function BrowserShell() {
                     </button>
                     <button
                       type="button"
+                      aria-label={`Show ${sub.name} in Explorer`}
                       title="Show in File Explorer"
                       onClick={(e) => {
                         e.stopPropagation();
@@ -801,10 +1385,11 @@ export function BrowserShell() {
                     </button>
                     <button
                       type="button"
+                      aria-label={`Move ${sub.name} to Recycle Bin`}
                       title="Move subfolder to Recycle Bin"
                       onClick={(e) => {
                         e.stopPropagation();
-                        void handleRecycleDelete([sub.path]);
+                        setPendingRecycleTargets([sub.path]);
                       }}
                       className="p-1.5 rounded hover:bg-rose-500/15 text-slate-500 hover:text-rose-600"
                     >
@@ -815,30 +1400,45 @@ export function BrowserShell() {
               ))}
 
               {/* PDF file rows */}
-              {files.map((file) => {
+              {sortedFiles.map((file, idx) => {
                 const isSelected = selectedPaths.has(file.path);
                 const isPreview = previewPath === file.path;
                 return (
                   <div
                     key={file.path}
+                    tabIndex={0}
                     onClick={() => setPreviewPath(file.path)}
                     onDoubleClick={() => openPdfInViewer(file.path)}
-                    className={`group px-4 py-2.5 flex items-center justify-between gap-3 cursor-pointer transition-colors ${
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && e.target === e.currentTarget) {
+                        void openPdfInViewer(file.path);
+                      }
+                    }}
+                    className={`group px-4 py-2.5 flex items-center justify-between gap-3 cursor-pointer transition-colors focus-visible:outline-none ${
                       isPreview
                         ? 'bg-rose-50/70 dark:bg-rose-950/25'
-                        : 'hover:bg-slate-50 dark:hover:bg-zinc-800/50'
+                        : 'hover:bg-slate-50 dark:hover:bg-zinc-800/50 focus-visible:bg-slate-50 dark:focus-visible:bg-zinc-800/50'
                     }`}
                   >
                     <div className="flex items-center gap-3 min-w-0 flex-1">
                       <input
                         type="checkbox"
+                        aria-label={`Select ${file.fileName}`}
                         checked={isSelected}
-                        onChange={() => toggleSelect(file.path)}
-                        onClick={(e) => e.stopPropagation()}
+                        onChange={() => {}}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleSelect(file.path, idx, e.shiftKey);
+                        }}
                         className="rounded accent-rose-600 shrink-0"
                       />
                       <button
                         type="button"
+                        aria-label={
+                          file.isFavorite
+                            ? `Remove ${file.fileName} from Favorites`
+                            : `Add ${file.fileName} to Favorites`
+                        }
                         onClick={(e) => handleToggleStar(e, file)}
                         title={
                           file.isFavorite
@@ -887,21 +1487,20 @@ export function BrowserShell() {
                       </div>
                     </div>
 
-                    {/* Metadata + Hover Quick Actions */}
+                    {/* Metadata + Hover/Focus Quick Actions */}
                     <div className="flex items-center gap-3 shrink-0">
                       <span className="text-[11px] text-slate-500 dark:text-zinc-400 tabular-nums hidden sm:inline">
-                        {file.pageCount !== null
-                          ? `${file.pageCount}p • `
-                          : ''}
+                        {file.pageCount !== null ? `${file.pageCount}p • ` : ''}
                         {formatFileSize(file.fileSize)}
                       </span>
 
                       <div
-                        className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity"
+                        className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity"
                         onClick={(e) => e.stopPropagation()}
                       >
                         <button
                           type="button"
+                          aria-label={`Open ${file.fileName} in Viewer`}
                           title="Open in Viewer"
                           onClick={() => openPdfInViewer(file.path)}
                           className="p-1.5 rounded text-rose-600 dark:text-rose-400 hover:bg-rose-500/15 transition-colors"
@@ -910,6 +1509,7 @@ export function BrowserShell() {
                         </button>
                         <button
                           type="button"
+                          aria-label={`Edit ${file.fileName}`}
                           title="Edit PDF"
                           onClick={() => openTool('edit', [file.path])}
                           className="p-1.5 rounded text-violet-600 dark:text-violet-400 hover:bg-violet-500/15 transition-colors"
@@ -918,6 +1518,7 @@ export function BrowserShell() {
                         </button>
                         <button
                           type="button"
+                          aria-label={`Organize ${file.fileName}`}
                           title="Organize Pages"
                           onClick={() => openTool('organize', [file.path])}
                           className="p-1.5 rounded text-sky-600 dark:text-sky-400 hover:bg-sky-500/15 transition-colors"
@@ -926,6 +1527,7 @@ export function BrowserShell() {
                         </button>
                         <button
                           type="button"
+                          aria-label={`Split ${file.fileName}`}
                           title="Split PDF"
                           onClick={() => openTool('split', [file.path])}
                           className="p-1.5 rounded text-orange-600 dark:text-orange-400 hover:bg-orange-500/15 transition-colors"
@@ -934,6 +1536,7 @@ export function BrowserShell() {
                         </button>
                         <button
                           type="button"
+                          aria-label={`Compress ${file.fileName}`}
                           title="Compress PDF"
                           onClick={() => openTool('compress', [file.path])}
                           className="p-1.5 rounded text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/15 transition-colors"
@@ -943,7 +1546,8 @@ export function BrowserShell() {
                         <div className="mx-1 h-3.5 w-px bg-slate-200 dark:bg-zinc-700" />
                         <button
                           type="button"
-                          title="Rename PDF"
+                          aria-label={`Rename ${file.fileName}`}
+                          title="Rename PDF (F2)"
                           onClick={() => {
                             setRenamingTarget({
                               path: file.path,
@@ -959,6 +1563,7 @@ export function BrowserShell() {
                         </button>
                         <button
                           type="button"
+                          aria-label={`Move ${file.fileName} to folder`}
                           title="Move to Folder..."
                           onClick={() => handleMoveFiles([file.path])}
                           className="p-1.5 rounded hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-600 dark:text-zinc-300"
@@ -967,6 +1572,7 @@ export function BrowserShell() {
                         </button>
                         <button
                           type="button"
+                          aria-label={`Show ${file.fileName} in Windows File Explorer`}
                           title="Show in Windows File Explorer"
                           onClick={() => revealInExplorer(file.path)}
                           className="p-1.5 rounded hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-600 dark:text-zinc-300"
@@ -976,6 +1582,7 @@ export function BrowserShell() {
                         {activeView === 'recents' ? (
                           <button
                             type="button"
+                            aria-label={`Remove ${file.fileName} from Recents`}
                             title="Remove from Recents"
                             onClick={() => handleRemoveFromRecents([file.path])}
                             className="p-1.5 rounded hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-500 hover:text-slate-800 dark:hover:text-zinc-100"
@@ -985,8 +1592,11 @@ export function BrowserShell() {
                         ) : activeView === 'folder' ? (
                           <button
                             type="button"
+                            aria-label={`Move ${file.fileName} to Recycle Bin`}
                             title="Move to Windows Recycle Bin"
-                            onClick={() => handleRecycleDelete([file.path])}
+                            onClick={() =>
+                              setPendingRecycleTargets([file.path])
+                            }
                             className="p-1.5 rounded hover:bg-rose-500/15 text-slate-500 hover:text-rose-600"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -1002,13 +1612,72 @@ export function BrowserShell() {
         </div>
       </div>
 
-      {/* Right-Side Quick Preview Pane */}
+      {/* Right-Side Quick Preview Pane (docked >= lg, slide-over overlay on narrow windows) */}
       {showPreviewPane && previewFile && (
-        <QuickPreviewPane
-          file={previewFile}
-          onClose={() => setPreviewPath(null)}
+        <>
+          <div
+            onClick={() => setPreviewPath(null)}
+            className="lg:hidden fixed inset-0 z-30 bg-black/30 backdrop-blur-[1px]"
+          />
+          <div className="fixed lg:static right-0 top-14 bottom-0 z-40 lg:z-auto shadow-2xl lg:shadow-none">
+            <QuickPreviewPane
+              file={previewFile}
+              onClose={() => setPreviewPath(null)}
+            />
+          </div>
+        </>
+      )}
+
+      {/* Recycle Bin Confirmation Modal */}
+      {pendingRecycleTargets && pendingRecycleTargets.length > 0 && (
+        <ConfirmModal
+          title="Move to Recycle Bin?"
+          message={
+            pendingRecycleTargets.length === 1 ? (
+              <>
+                Move{' '}
+                <span className="font-semibold">
+                  {pendingRecycleTargets[0].split(/[\\/]/).pop()}
+                </span>{' '}
+                to the Windows Recycle Bin? You can restore it from the Recycle
+                Bin later.
+              </>
+            ) : (
+              <>
+                Move{' '}
+                <span className="font-semibold">
+                  {pendingRecycleTargets.length} selected items
+                </span>{' '}
+                to the Windows Recycle Bin? You can restore them from the
+                Recycle Bin later.
+              </>
+            )
+          }
+          confirmLabel="Move to Recycle Bin"
+          onConfirm={() => {
+            const targets = pendingRecycleTargets;
+            setPendingRecycleTargets(null);
+            void executeRecycleDelete(targets);
+          }}
+          onCancel={() => setPendingRecycleTargets(null)}
         />
       )}
+
+      {/* Clear Recents Confirmation Modal */}
+      {confirmClearRecentsOpen && (
+        <ConfirmModal
+          title="Clear Recent Files History?"
+          message="This only clears your Recents list inside LocalPDF. All PDF files remain safely untouched on your PC."
+          confirmLabel="Clear Recents"
+          onConfirm={() => {
+            setConfirmClearRecentsOpen(false);
+            void executeClearRecents();
+          }}
+          onCancel={() => setConfirmClearRecentsOpen(false)}
+        />
+      )}
+
+      <ToastBanner message={toastMsg} onDismiss={dismissToast} />
     </div>
   );
 }

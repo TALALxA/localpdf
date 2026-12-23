@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   DndContext,
+  KeyboardSensor,
   PointerSensor,
   closestCenter,
   useSensor,
@@ -11,12 +12,15 @@ import {
   SortableContext,
   arrayMove,
   rectSortingStrategy,
+  sortableKeyboardCoordinates,
   useSortable,
   verticalListSortingStrategy,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import {
+  ArrowDownAZ,
   ArrowLeft,
+  ArrowUpDown,
   Combine,
   FilePlus2,
   GripVertical,
@@ -27,6 +31,7 @@ import {
   Save,
   Trash2,
 } from 'lucide-react';
+import { formatFileSize } from '../../lib/format';
 import {
   assemblePdf,
   getPdfDocumentInfo,
@@ -42,7 +47,7 @@ import type {
   SafeSaveOutcome,
 } from '../../lib/types';
 import { useAppStore } from '../../stores/appStore';
-import { formatFileSize } from '../../lib/format';
+import { ConfirmModal } from '../common/Modal';
 import { ToastBanner, useToast } from '../common/ToastBanner';
 import {
   InlinePasswordCard,
@@ -127,8 +132,9 @@ function SortableFileRow({
         type="button"
         {...attributes}
         {...listeners}
-        className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 cursor-grab active:cursor-grabbing shrink-0"
-        title="Drag to reorder file"
+        aria-label={`Reorder ${doc.info.fileName}`}
+        className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 cursor-grab active:cursor-grabbing shrink-0 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/60"
+        title="Drag to reorder file (or press Space + Arrows)"
       >
         <GripVertical className="w-4 h-4" />
       </button>
@@ -164,13 +170,13 @@ function SortableFileRow({
         )}
       </div>
 
-      {/* Optional page subset input */}
       <div className="w-36 shrink-0">
         <label className="block text-[10px] text-slate-500 dark:text-zinc-400 mb-0.5">
           Pages (optional)
         </label>
         <input
           type="text"
+          aria-label={`Page range for ${doc.info.fileName}`}
           value={doc.rangeFilter}
           onChange={(e) => onChangeRange(e.target.value)}
           placeholder={`All (1-${Math.max(1, totalPages)})`}
@@ -181,6 +187,7 @@ function SortableFileRow({
       <button
         type="button"
         onClick={onRemove}
+        aria-label={`Remove ${doc.info.fileName}`}
         title="Remove from merge list"
         className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-500/10 shrink-0"
       >
@@ -220,20 +227,23 @@ function SortableMixedPageTile({
       className="group p-2.5 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 hover:border-rose-500/50 flex flex-col shadow-2xs"
     >
       <div className="flex items-center justify-between gap-1 mb-1.5">
-        <span
+        <button
+          type="button"
           {...attributes}
           {...listeners}
-          className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 dark:text-zinc-300 cursor-grab active:cursor-grabbing"
-          title="Drag to reorder page"
+          aria-label={`Reorder output page ${index + 1}`}
+          className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 dark:text-zinc-300 cursor-grab active:cursor-grabbing rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/60"
+          title="Drag to reorder page (or press Space + Arrows)"
         >
           <GripVertical className="w-3.5 h-3.5 text-slate-400" />
           #{index + 1}
-        </span>
+        </button>
 
-        <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+        <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
           <button
             type="button"
             onClick={() => onRotate(-90)}
+            aria-label={`Rotate page ${index + 1} left`}
             title="Rotate 90° left"
             className="p-1 rounded hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-500"
           >
@@ -242,6 +252,7 @@ function SortableMixedPageTile({
           <button
             type="button"
             onClick={() => onRotate(90)}
+            aria-label={`Rotate page ${index + 1} right`}
             title="Rotate 90° right"
             className="p-1 rounded hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-500"
           >
@@ -251,6 +262,7 @@ function SortableMixedPageTile({
             type="button"
             disabled={!canDelete}
             onClick={onDelete}
+            aria-label={`Remove page ${index + 1}`}
             title="Remove page"
             className="p-1 rounded hover:bg-rose-500/15 text-slate-500 hover:text-rose-600 disabled:opacity-30"
           >
@@ -299,16 +311,21 @@ export function MergeTool() {
   const [sources, setSources] = useState<MergeSourceDoc[]>([]);
   const [granularity, setGranularity] = useState<'files' | 'pages'>('files');
   const [mixedPages, setMixedPages] = useState<MixedPageCard[]>([]);
+  const [mixPagesDirty, setMixPagesDirty] = useState(false);
+  const [confirmLeaveMixOpen, setConfirmLeaveMixOpen] = useState(false);
+
   const [saving, setSaving] = useState(false);
   const [saveOutcome, setSaveOutcome] = useState<SafeSaveOutcome | null>(null);
   const [saveError, setSaveError] = useState<SafeSaveError | null>(null);
-  const { message: notice, show: showNotice, dismiss: dismissNotice } = useToast();
+  const { message: notice, show: showNotice, dismiss: dismissNotice } =
+    useToast();
 
   const loadedPathsRef = useRef<Set<string>>(new Set());
   const nextIdCounter = useRef(1);
 
   const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 5 } })
+    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
   );
 
   const appendPaths = async (paths: string[]) => {
@@ -391,14 +408,48 @@ export function MergeTool() {
     setMixedPages((prev) => prev.filter((p) => p.sourceId !== sourceId));
   };
 
+  const handleClearAll = () => {
+    loadedPathsRef.current.clear();
+    setSources([]);
+    setMixedPages([]);
+    setMixPagesDirty(false);
+    setGranularity('files');
+    setSaveOutcome(null);
+    setSaveError(null);
+  };
+
+  const handleSortAZ = () => {
+    setSources((prev) =>
+      [...prev].sort((a, b) =>
+        a.info.fileName.localeCompare(b.info.fileName, undefined, {
+          numeric: true,
+          sensitivity: 'base',
+        })
+      )
+    );
+  };
+
+  const handleReverseFiles = () => {
+    setSources((prev) => [...prev].reverse());
+  };
+
   const switchToPageView = () => {
     setMixedPages(expandSourcesToMixedPages(sources, nextIdCounter));
+    setMixPagesDirty(false);
     setGranularity('pages');
+  };
+
+  const requestSwitchToFileView = () => {
+    if (granularity === 'files') return;
+    if (mixPagesDirty) {
+      setConfirmLeaveMixOpen(true);
+    } else {
+      setGranularity('files');
+    }
   };
 
   const hasLockedSource = sources.some((s) => s.info.needsPassword);
 
-  // Build final PageRecipeItem[] from active view mode
   const plannedRecipe = useMemo((): {
     ok: boolean;
     items: PageRecipeItem[];
@@ -426,6 +477,15 @@ export function MergeTool() {
         ok: items.length > 0,
         items,
         validationError: items.length === 0 ? 'Add at least 1 page.' : null,
+      };
+    }
+
+    if (sources.length === 1 && !sources[0].rangeFilter.trim()) {
+      return {
+        ok: false,
+        items: [],
+        validationError:
+          'Add at least one more PDF to merge, or enter a page range to extract.',
       };
     }
 
@@ -482,6 +542,7 @@ export function MergeTool() {
   const handlePageDragEnd = (event: DragEndEvent) => {
     const { active, over } = event;
     if (!over || active.id === over.id) return;
+    setMixPagesDirty(true);
     setMixedPages((prev) => {
       const oldIdx = prev.findIndex((i) => i.id === active.id);
       const newIdx = prev.findIndex((i) => i.id === over.id);
@@ -543,12 +604,12 @@ export function MergeTool() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {sources.length > 0 && !hasLockedSource && (
             <div className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-xs">
               <button
                 type="button"
-                onClick={() => setGranularity('files')}
+                onClick={requestSwitchToFileView}
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium transition-colors ${
                   granularity === 'files'
                     ? 'bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-2xs'
@@ -573,6 +634,16 @@ export function MergeTool() {
             </div>
           )}
 
+          {sources.length > 0 && (
+            <button
+              type="button"
+              onClick={handleClearAll}
+              className="px-3 py-2 rounded-lg text-xs font-medium text-slate-500 hover:text-rose-600 hover:bg-rose-500/10 transition-colors"
+            >
+              Clear All
+            </button>
+          )}
+
           <button
             type="button"
             onClick={handlePickMore}
@@ -586,6 +657,7 @@ export function MergeTool() {
 
       <SaveSuccessBanner
         outcome={saveOutcome}
+        currentTool="merge"
         onDismiss={() => setSaveOutcome(null)}
       />
       <SaveErrorBanner
@@ -595,8 +667,16 @@ export function MergeTool() {
 
       {sources.length === 0 ? (
         <div
+          role="button"
+          tabIndex={0}
           onClick={handlePickMore}
-          className="p-14 rounded-2xl border-2 border-dashed border-slate-300 dark:border-zinc-800 bg-white/60 dark:bg-zinc-900/40 hover:border-rose-500/60 text-center cursor-pointer transition-colors"
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              void handlePickMore();
+            }
+          }}
+          className="p-14 rounded-2xl border-2 border-dashed border-slate-300 dark:border-zinc-800 bg-white/60 dark:bg-zinc-900/40 hover:border-rose-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/60 text-center cursor-pointer transition-colors"
         >
           <Combine className="w-9 h-9 text-rose-500 mx-auto mb-3" />
           <p className="text-sm font-semibold text-slate-800 dark:text-zinc-200">
@@ -608,6 +688,27 @@ export function MergeTool() {
         </div>
       ) : (
         <>
+          {granularity === 'files' && sources.length > 1 && (
+            <div className="mb-3 flex items-center justify-end gap-1.5 text-xs">
+              <button
+                type="button"
+                onClick={handleSortAZ}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 hover:border-rose-500/50 text-slate-600 dark:text-zinc-300"
+              >
+                <ArrowDownAZ className="w-3.5 h-3.5" />
+                <span>Sort A–Z</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleReverseFiles}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 hover:border-rose-500/50 text-slate-600 dark:text-zinc-300"
+              >
+                <ArrowUpDown className="w-3.5 h-3.5" />
+                <span>Reverse</span>
+              </button>
+            </div>
+          )}
+
           {granularity === 'files' ? (
             <DndContext
               sensors={sensors}
@@ -656,7 +757,8 @@ export function MergeTool() {
                       item={item}
                       index={index}
                       canDelete={mixedPages.length > 1}
-                      onRotate={(delta) =>
+                      onRotate={(delta) => {
+                        setMixPagesDirty(true);
                         setMixedPages((prev) =>
                           prev.map((p) =>
                             p.id === item.id
@@ -667,13 +769,14 @@ export function MergeTool() {
                                 }
                               : p
                           )
-                        )
-                      }
-                      onDelete={() =>
+                        );
+                      }}
+                      onDelete={() => {
+                        setMixPagesDirty(true);
                         setMixedPages((prev) =>
                           prev.filter((p) => p.id !== item.id)
-                        )
-                      }
+                        );
+                      }}
                     />
                   ))}
                 </div>
@@ -681,7 +784,7 @@ export function MergeTool() {
             </DndContext>
           )}
 
-          {/* Action Footer (pinned at bottom of viewport while scrolling) */}
+          {/* Action Footer */}
           <div className="sticky bottom-4 z-20 mt-6 p-4 rounded-xl bg-white/95 dark:bg-zinc-900/95 backdrop-blur-sm border border-slate-200 dark:border-zinc-800 shadow-lg flex flex-wrap items-center justify-between gap-4">
             <div className="text-xs">
               <span className="font-semibold text-slate-900 dark:text-zinc-100">
@@ -709,6 +812,20 @@ export function MergeTool() {
             </button>
           </div>
         </>
+      )}
+
+      {confirmLeaveMixOpen && (
+        <ConfirmModal
+          title="Switch Back to File Order?"
+          message="Your custom page order, rotations, and removals in Mix Pages will be discarded when returning to File Order."
+          confirmLabel="Discard Mix Changes"
+          onConfirm={() => {
+            setConfirmLeaveMixOpen(false);
+            setMixPagesDirty(false);
+            setGranularity('files');
+          }}
+          onCancel={() => setConfirmLeaveMixOpen(false)}
+        />
       )}
 
       <ToastBanner message={notice} onDismiss={dismissNotice} />

@@ -18,7 +18,8 @@ pub use recovery::{
 };
 pub use signatures::{
     clean_signature_image_bytes, clean_uploaded_signature_image_file, delete_saved_signature,
-    list_saved_signatures, save_signature_png, SavedSignatureItem, SavedSignatureMeta,
+    list_saved_signatures, rename_saved_signature, save_signature_png, SavedSignatureItem,
+    SavedSignatureMeta,
 };
 
 use lopdf::Document as LoDocument;
@@ -128,6 +129,11 @@ mod tests {
         let saved_sig =
             save_signature_png(&sig_dir, "My Signature", &cleaned_png).expect("save sig");
         assert!(saved_sig.png_data_url.starts_with("data:image/png;base64,"));
+        let renamed =
+            rename_saved_signature(&sig_dir, &saved_sig.id, "Work Signature").expect("rename sig");
+        assert_eq!(renamed, "Work Signature");
+        let listed_sigs = list_saved_signatures(&sig_dir).expect("list sigs");
+        assert_eq!(listed_sigs[0].label, "Work Signature");
 
         // 3. Test crash-recovery draft save/load/privacy guard
         save_editor_recovery_draft(&rec_dir, &src_pdf, false, r#"{"ops":1}"#).expect("save draft");
@@ -154,6 +160,7 @@ mod tests {
                     color_hex: "#047857".to_string(),
                     bold: false,
                     italic: false,
+                    align: None,
                     cover_background_hex: Some("#FFFFFF".to_string()),
                 },
                 AddedTextBoxOp {
@@ -168,6 +175,7 @@ mod tests {
                     color_hex: "#1E293B".to_string(),
                     bold: true,
                     italic: false,
+                    align: None,
                     cover_background_hex: None,
                 },
                 AddedTextBoxOp {
@@ -182,6 +190,7 @@ mod tests {
                     color_hex: "#0F172A".to_string(),
                     bold: false,
                     italic: false,
+                    align: None,
                     cover_background_hex: None,
                 },
             ],
@@ -357,6 +366,7 @@ mod tests {
                 color_hex: "#111827".to_string(),
                 bold: false,
                 italic: true,
+                align: None,
                 cover_background_hex: Some(sampled_hex),
             }],
             added_images: vec![],
@@ -745,6 +755,7 @@ mod tests {
                 color_hex: "#0F172A".to_string(),
                 bold: false,
                 italic: false,
+                align: None,
                 cover_background_hex: None,
             }],
             added_images: vec![AddedImageOp {
@@ -941,6 +952,7 @@ mod tests {
                 color_hex: "#0F172A".to_string(),
                 bold: false,
                 italic: false,
+                align: None,
                 cover_background_hex: None,
             }],
             added_images: vec![

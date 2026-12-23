@@ -1,4 +1,11 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   ArrowLeft,
   BookOpen,
@@ -7,9 +14,13 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Columns2,
+  Contrast,
+  ExternalLink,
   FileDown,
   FilePenLine,
   FileText,
+  Info,
   KeyRound,
   LayoutPanelLeft,
   LayoutPanelTop,
@@ -17,19 +28,25 @@ import {
   Maximize2,
   Minus,
   Plus,
+  RotateCcw,
+  RotateCw,
   Save,
   Scissors,
   Search,
+  Star,
   X,
 } from 'lucide-react';
 import { formatFileSize } from '../../lib/format';
 import {
   commitPdfEdits,
   inspectPdfFormFields,
+  listFavoritePdfs,
   pickSavePdfDestination,
   renderPdfPageBlobUrl,
+  revealInExplorer,
   searchInPdf,
   suggestOutputCopyPath,
+  toggleFavoritePdf,
 } from '../../lib/ipc';
 import type {
   FormFieldUpdateOp,
@@ -57,6 +74,8 @@ interface PdfPageSlotProps {
   page: PdfPageDimension;
   displayWidthPx: number;
   displayHeightPx: number;
+  viewRotation: 0 | 90 | 180 | 270;
+  darkReadingMode: boolean;
   inRenderWindow: boolean;
   pageMatches: PageSearchOverlayMatch[];
   activeGlobalMatchIndex: number;
@@ -75,6 +94,8 @@ const PdfPageSlot = memo(function PdfPageSlot({
   page,
   displayWidthPx,
   displayHeightPx,
+  viewRotation,
+  darkReadingMode,
   inRenderWindow,
   pageMatches,
   activeGlobalMatchIndex,
@@ -147,57 +168,82 @@ const PdfPageSlot = memo(function PdfPageSlot({
     };
   }, []);
 
+  const isQuarterTurn = viewRotation === 90 || viewRotation === 270;
+  const outerW = Math.round(isQuarterTurn ? displayHeightPx : displayWidthPx);
+  const outerH = Math.round(isQuarterTurn ? displayWidthPx : displayHeightPx);
+  const innerW = Math.round(displayWidthPx);
+  const innerH = Math.round(displayHeightPx);
+
   return (
     <div
       ref={setRef}
       data-page-index={page.pageIndex}
       style={{
-        width: `${Math.round(displayWidthPx)}px`,
-        height: `${Math.round(displayHeightPx)}px`,
+        width: `${outerW}px`,
+        height: `${outerH}px`,
       }}
-      className="relative mx-auto bg-white shadow-md rounded-xs overflow-hidden select-none border border-slate-200/80 dark:border-zinc-800 shrink-0"
+      className="relative bg-white shadow-md rounded-xs overflow-hidden select-none border border-slate-200/80 dark:border-zinc-800 shrink-0"
     >
-      {imgUrl ? (
-        <img
-          src={imgUrl}
-          alt={`Page ${page.pageIndex + 1}`}
-          draggable={false}
-          className="w-full h-full block object-fill"
-        />
-      ) : (
-        <div className="w-full h-full flex items-center justify-center text-xs text-slate-400">
-          Page {page.pageIndex + 1}
-        </div>
-      )}
-
-      {/* Ctrl+F Search Match Highlight Overlays */}
-      {pageMatches.map(({ globalMatchIndex, match }) => {
-        const isCurrent = globalMatchIndex === activeGlobalMatchIndex;
-        return match.rects.map((r, rIdx) => (
-          <div
-            key={`${globalMatchIndex}-${rIdx}`}
-            style={{
-              left: `${r.left * 100}%`,
-              top: `${r.top * 100}%`,
-              width: `${r.width * 100}%`,
-              height: `${r.height * 100}%`,
-            }}
-            className={`pointer-events-none absolute rounded-[2px] transition-colors ${
-              isCurrent
-                ? 'bg-orange-500/45 ring-2 ring-rose-600 z-10'
-                : 'bg-amber-400/35'
-            }`}
+      <div
+        style={{
+          width: `${innerW}px`,
+          height: `${innerH}px`,
+          position: 'absolute',
+          left: '50%',
+          top: '50%',
+          transform: `translate(-50%, -50%)${
+            viewRotation !== 0 ? ` rotate(${viewRotation}deg)` : ''
+          }`,
+        }}
+      >
+        {imgUrl ? (
+          <img
+            src={imgUrl}
+            alt={`Page ${page.pageIndex + 1}`}
+            draggable={false}
+            style={
+              darkReadingMode
+                ? { filter: 'invert(0.88) hue-rotate(180deg)' }
+                : undefined
+            }
+            className="w-full h-full block object-fill"
           />
-        ));
-      })}
+        ) : (
+          <div className="w-full h-full flex items-center justify-center text-xs text-slate-400">
+            Page {page.pageIndex + 1}
+          </div>
+        )}
 
-      {/* Interactive Form Widgets */}
-      <FormWidgetsOverlay
-        fields={pageFormFields}
-        formValues={formValues}
-        radioNamePrefix="viewer_radio"
-        onUpdateField={(field, next) => onUpdateFormField(field, next)}
-      />
+        {/* Ctrl+F Search Match Highlight Overlays */}
+        {pageMatches.map(({ globalMatchIndex, match }) => {
+          const isCurrent = globalMatchIndex === activeGlobalMatchIndex;
+          return match.rects.map((r, rIdx) => (
+            <div
+              key={`${globalMatchIndex}-${rIdx}`}
+              data-active-match={isCurrent && rIdx === 0 ? 'true' : undefined}
+              style={{
+                left: `${r.left * 100}%`,
+                top: `${r.top * 100}%`,
+                width: `${r.width * 100}%`,
+                height: `${r.height * 100}%`,
+              }}
+              className={`pointer-events-none absolute rounded-[2px] transition-colors ${
+                isCurrent
+                  ? 'bg-orange-500/45 ring-2 ring-rose-600 z-10'
+                  : 'bg-amber-400/35'
+              }`}
+            />
+          ));
+        })}
+
+        {/* Interactive Form Widgets */}
+        <FormWidgetsOverlay
+          fields={pageFormFields}
+          formValues={formValues}
+          radioNamePrefix="viewer_radio"
+          onUpdateField={(field, next) => onUpdateFormField(field, next)}
+        />
+      </div>
     </div>
   );
 });
@@ -219,6 +265,8 @@ function SidebarThumbnailItem({
     <button
       type="button"
       onClick={onClick}
+      aria-label={`Jump to page ${pageIndex + 1}`}
+      aria-current={active ? 'page' : undefined}
       className={`w-full p-2 rounded-lg flex flex-col items-center gap-1.5 transition-colors ${
         active
           ? 'bg-rose-500/15 ring-1 ring-rose-500'
@@ -251,28 +299,91 @@ function SidebarThumbnailItem({
   );
 }
 
+function findActiveBookmarkKey(
+  nodes: PdfBookmarkNode[],
+  currentPage: number
+): string | null {
+  let bestKey: string | null = null;
+  let bestPage = -1;
+
+  const visit = (list: PdfBookmarkNode[], prefix: string) => {
+    list.forEach((node, idx) => {
+      const key = `${prefix}/${idx}`;
+      if (
+        node.pageIndex !== null &&
+        node.pageIndex <= currentPage &&
+        node.pageIndex >= bestPage
+      ) {
+        bestPage = node.pageIndex;
+        bestKey = key;
+      }
+      if (node.children.length > 0) {
+        visit(node.children, key);
+      }
+    });
+  };
+  visit(nodes, 'root');
+  return bestKey;
+}
+
+function filterBookmarkNodes(
+  nodes: PdfBookmarkNode[],
+  queryLower: string
+): PdfBookmarkNode[] {
+  if (!queryLower) return nodes;
+  const result: PdfBookmarkNode[] = [];
+  for (const node of nodes) {
+    const filteredChildren = filterBookmarkNodes(node.children, queryLower);
+    if (
+      node.title.toLowerCase().includes(queryLower) ||
+      filteredChildren.length > 0
+    ) {
+      result.push({ ...node, children: filteredChildren });
+    }
+  }
+  return result;
+}
+
 function BookmarkTreeItem({
   node,
+  nodeKey,
   depth,
+  activeKey,
+  expandOverride,
   onJumpPage,
 }: {
   node: PdfBookmarkNode;
+  nodeKey: string;
   depth: number;
+  activeKey: string | null;
+  expandOverride: { expanded: boolean; tick: number } | null;
   onJumpPage: (pageIndex: number) => void;
 }) {
   const [expanded, setExpanded] = useState(depth < 1);
   const hasChildren = node.children.length > 0;
+  const isActive = nodeKey === activeKey;
+
+  useEffect(() => {
+    if (expandOverride) {
+      setExpanded(expandOverride.expanded);
+    }
+  }, [expandOverride]);
 
   return (
     <div>
       <div
         style={{ paddingLeft: `${depth * 12 + 8}px` }}
-        className="flex items-center gap-1 py-1 pr-2 rounded-md hover:bg-slate-200/60 dark:hover:bg-zinc-800/70 text-xs"
+        className={`flex items-center gap-1 py-1 pr-2 rounded-md text-xs transition-colors ${
+          isActive
+            ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 font-semibold'
+            : 'hover:bg-slate-200/60 dark:hover:bg-zinc-800/70 text-slate-700 dark:text-zinc-200'
+        }`}
       >
         {hasChildren ? (
           <button
             type="button"
             onClick={() => setExpanded((v) => !v)}
+            aria-label={expanded ? 'Collapse section' : 'Expand section'}
             className="p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 shrink-0"
           >
             {expanded ? (
@@ -291,7 +402,7 @@ function BookmarkTreeItem({
             if (node.pageIndex !== null) onJumpPage(node.pageIndex);
           }}
           title={node.title}
-          className="flex-1 text-left truncate text-slate-700 dark:text-zinc-200 disabled:opacity-50"
+          className="flex-1 text-left truncate disabled:opacity-50"
         >
           {node.title}
         </button>
@@ -305,9 +416,12 @@ function BookmarkTreeItem({
         <div>
           {node.children.map((child, idx) => (
             <BookmarkTreeItem
-              key={`${child.title}-${idx}`}
+              key={`${nodeKey}/${idx}`}
               node={child}
+              nodeKey={`${nodeKey}/${idx}`}
               depth={depth + 1}
+              activeKey={activeKey}
+              expandOverride={expandOverride}
               onJumpPage={onJumpPage}
             />
           ))}
@@ -327,25 +441,42 @@ export function ViewerShell() {
   const navigate = useAppStore((s) => s.navigate);
   const openTool = useAppStore((s) => s.openTool);
   const openPdfInViewer = useAppStore((s) => s.openPdfInViewer);
+  const bumpLibraryRefresh = useAppStore((s) => s.bumpLibraryRefresh);
+  const setUnsavedWork = useAppStore((s) => s.setUnsavedWork);
 
   const [passwordInput, setPasswordInput] = useState('');
 
-  // Zoom & layout state
+  // Zoom, reading mode & layout state
   const [zoomScale, setZoomScale] = useState(1.15);
   const [fitMode, setFitMode] = useState<'custom' | 'width' | 'page'>('width');
+  const [twoPageSpread, setTwoPageSpread] = useState(false);
+  const [viewRotation, setViewRotation] = useState<0 | 90 | 180 | 270>(0);
+  const [darkReadingMode, setDarkReadingMode] = useState(false);
   const [viewportSize, setViewportSize] = useState({ width: 900, height: 700 });
   const [currentPage, setCurrentPage] = useState(0);
   const [pageInputText, setPageInputText] = useState('1');
+
+  // Favorite & Document Info popover
+  const [isFavorite, setIsFavorite] = useState(false);
+  const [infoOpen, setInfoOpen] = useState(false);
+  const infoPopoverRef = useRef<HTMLDivElement | null>(null);
 
   // Left drawer (Thumbnails / Bookmarks)
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<'thumbnails' | 'bookmarks'>(
     'thumbnails'
   );
+  const [bookmarkFilter, setBookmarkFilter] = useState('');
+  const [bookmarkExpandOverride, setBookmarkExpandOverride] = useState<{
+    expanded: boolean;
+    tick: number;
+  } | null>(null);
 
   // Ctrl+F in-document search state
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState('');
+  const [findMatchCase, setFindMatchCase] = useState(false);
+  const [findWholeWord, setFindWholeWord] = useState(false);
   const [findMatches, setFindMatches] = useState<InDocSearchMatch[]>([]);
   const [activeMatchIdx, setActiveMatchIdx] = useState(0);
   const [findSearching, setFindSearching] = useState(false);
@@ -383,6 +514,70 @@ export function ViewerShell() {
       el.scrollIntoView({ behavior: 'auto', block: 'start' });
     }
   }, []);
+
+  const scrollToActiveMatchRect = useCallback((pageIdx: number) => {
+    scrollToPage(pageIdx);
+    requestAnimationFrame(() => {
+      const container = scrollContainerRef.current;
+      const activeEl = container?.querySelector<HTMLElement>(
+        '[data-active-match="true"]'
+      );
+      if (activeEl) {
+        activeEl.scrollIntoView({
+          behavior: 'smooth',
+          block: 'center',
+          inline: 'nearest',
+        });
+      }
+    });
+  }, [scrollToPage]);
+
+  // Close Document Info popover on outside click or Escape
+  useEffect(() => {
+    if (!infoOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (
+        infoPopoverRef.current &&
+        !infoPopoverRef.current.contains(e.target as Node)
+      ) {
+        setInfoOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setInfoOpen(false);
+    };
+    window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [infoOpen]);
+
+  // Sync favorite status when document changes
+  useEffect(() => {
+    setInfoOpen(false);
+    setViewRotation(0);
+    setBookmarkFilter('');
+    if (!viewerDoc) {
+      setIsFavorite(false);
+      return;
+    }
+    let cancelled = false;
+    const targetLower = viewerDoc.path.toLowerCase();
+    listFavoritePdfs()
+      .then((favs) => {
+        if (!cancelled) {
+          setIsFavorite(favs.some((f) => f.path.toLowerCase() === targetLower));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setIsFavorite(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [viewerDoc?.path]);
 
   // Measure scroll viewport for Fit Width / Fit Page
   useEffect(() => {
@@ -466,7 +661,12 @@ export function ViewerShell() {
     return () => {
       cancelled = true;
     };
-  }, [viewerDoc?.path, viewerDoc?.needsPassword, viewerDoc?.errorMessage, viewerPasswordMemory]);
+  }, [
+    viewerDoc?.path,
+    viewerDoc?.needsPassword,
+    viewerDoc?.errorMessage,
+    viewerPasswordMemory,
+  ]);
 
   const handleUpdateViewerFormField = useCallback(
     (
@@ -523,6 +723,24 @@ export function ViewerShell() {
     return updates;
   }, [formFields, formValues, initialFormValues]);
 
+  // Register unsaved form edits with app-wide close/navigation guard
+  useEffect(() => {
+    if (modifiedFormUpdates.length > 0 && viewerDoc) {
+      setUnsavedWork({
+        source: 'viewer',
+        summary: `You have ${modifiedFormUpdates.length} unsaved form field ${
+          modifiedFormUpdates.length === 1 ? 'change' : 'changes'
+        } in "${viewerDoc.fileName}".`,
+      });
+    } else {
+      setUnsavedWork(null);
+    }
+  }, [modifiedFormUpdates.length, viewerDoc, setUnsavedWork]);
+
+  useEffect(() => {
+    return () => setUnsavedWork(null);
+  }, [setUnsavedWork]);
+
   const handleSaveFilledFormCopy = async () => {
     if (!viewerDoc || modifiedFormUpdates.length === 0) return;
     const defaultPath = await suggestOutputCopyPath(viewerDoc.path, '_filled');
@@ -555,9 +773,62 @@ export function ViewerShell() {
     }
   };
 
-  // Keyboard shortcuts inside Viewer: Ctrl+F & Ctrl+MouseWheel zoom
+  const getEffectiveZoomScale = useCallback((): number => {
+    if (fitMode === 'custom') return zoomScale;
+    const activePageDim =
+      viewerDoc?.pages[currentPage] ?? viewerDoc?.pages[0] ?? null;
+    if (!activePageDim) return zoomScale;
+    const isQuarter = viewRotation === 90 || viewRotation === 270;
+    const baseCssW =
+      ((isQuarter ? activePageDim.heightPts : activePageDim.widthPts) / 72) * 96;
+    const baseCssH =
+      ((isQuarter ? activePageDim.widthPts : activePageDim.heightPts) / 72) * 96;
+    const availW = twoPageSpread
+      ? Math.max(240, (viewportSize.width - 16) / 2)
+      : Math.min(1150, viewportSize.width);
+    if (fitMode === 'width') {
+      return availW / Math.max(1, baseCssW);
+    }
+    return Math.min(
+      availW / Math.max(1, baseCssW),
+      viewportSize.height / Math.max(1, baseCssH)
+    );
+  }, [fitMode, zoomScale, viewerDoc, currentPage, viewportSize, twoPageSpread, viewRotation]);
+
+  const adjustZoom = useCallback(
+    (delta: number) => {
+      const base = getEffectiveZoomScale();
+      const next = Math.min(3.0, Math.max(0.4, Number((base + delta).toFixed(2))));
+      setFitMode('custom');
+      setZoomScale(next);
+    },
+    [getEffectiveZoomScale]
+  );
+
+  const stepSearchMatch = useCallback(
+    (delta: number) => {
+      if (findMatches.length === 0) return;
+      const next =
+        (activeMatchIdx + delta + findMatches.length) % findMatches.length;
+      setActiveMatchIdx(next);
+      scrollToActiveMatchRect(findMatches[next].pageIndex);
+    },
+    [findMatches, activeMatchIdx, scrollToActiveMatchRect]
+  );
+
+  const totalPages = viewerDoc?.pages.length ?? 0;
+
+  // Keyboard shortcuts inside Viewer: navigation, zoom, search (Ctrl+F / F3 / Shift+F3)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         setFindOpen(true);
@@ -565,13 +836,77 @@ export function ViewerShell() {
           findInputRef.current?.focus();
           findInputRef.current?.select();
         });
-      } else if (e.key === 'Escape' && findOpen) {
+        return;
+      }
+
+      if (e.key === 'F3') {
+        e.preventDefault();
+        if (!findOpen) {
+          setFindOpen(true);
+          if (findMatches.length > 0) {
+            stepSearchMatch(e.shiftKey ? -1 : 1);
+          } else {
+            requestAnimationFrame(() => findInputRef.current?.focus());
+          }
+        } else {
+          stepSearchMatch(e.shiftKey ? -1 : 1);
+        }
+        return;
+      }
+
+      if (e.key === 'Escape' && findOpen) {
         setFindOpen(false);
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey) {
+        if (e.key === '+' || e.key === '=') {
+          e.preventDefault();
+          adjustZoom(0.15);
+          return;
+        }
+        if (e.key === '-') {
+          e.preventDefault();
+          adjustZoom(-0.15);
+          return;
+        }
+        if (e.key === '0') {
+          e.preventDefault();
+          setFitMode('width');
+          return;
+        }
+      }
+
+      if (inEditable || totalPages === 0 || viewerDoc?.needsPassword) return;
+
+      const step = twoPageSpread ? 2 : 1;
+      if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+        e.preventDefault();
+        scrollToPage(Math.max(0, currentPage - step));
+      } else if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+        e.preventDefault();
+        scrollToPage(Math.min(totalPages - 1, currentPage + step));
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        scrollToPage(0);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        scrollToPage(totalPages - 1);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [findOpen]);
+  }, [
+    findOpen,
+    findMatches.length,
+    stepSearchMatch,
+    adjustZoom,
+    totalPages,
+    viewerDoc?.needsPassword,
+    twoPageSpread,
+    currentPage,
+    scrollToPage,
+  ]);
 
   // Run Ctrl+F search across open PDF
   useEffect(() => {
@@ -589,19 +924,21 @@ export function ViewerShell() {
     setFindSearching(true);
 
     const timer = setTimeout(() => {
-      searchInPdf(viewerDoc.path, findQuery.trim(), viewerPasswordMemory)
+      searchInPdf(viewerDoc.path, findQuery.trim(), viewerPasswordMemory, {
+        matchCase: findMatchCase,
+        wholeWord: findWholeWord,
+      })
         .then((matches) => {
           if (cancelled) return;
           setFindMatches(matches);
           setFindSearching(false);
           if (matches.length > 0) {
-            // Prefer first match on or after currentPage
             const bestIdx = Math.max(
               0,
               matches.findIndex((m) => m.pageIndex >= currentPage)
             );
             setActiveMatchIdx(bestIdx);
-            scrollToPage(matches[bestIdx].pageIndex);
+            scrollToActiveMatchRect(matches[bestIdx].pageIndex);
           } else {
             setActiveMatchIdx(0);
           }
@@ -616,15 +953,15 @@ export function ViewerShell() {
       clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [findOpen, findQuery, viewerDoc?.path, viewerDoc?.needsPassword, viewerPasswordMemory]);
-
-  const stepSearchMatch = (delta: number) => {
-    if (findMatches.length === 0) return;
-    const next =
-      (activeMatchIdx + delta + findMatches.length) % findMatches.length;
-    setActiveMatchIdx(next);
-    scrollToPage(findMatches[next].pageIndex);
-  };
+  }, [
+    findOpen,
+    findQuery,
+    findMatchCase,
+    findWholeWord,
+    viewerDoc?.path,
+    viewerDoc?.needsPassword,
+    viewerPasswordMemory,
+  ]);
 
   // Group search matches by pageIndex for fast O(1) page overlay rendering
   const matchesByPage = useMemo(() => {
@@ -642,7 +979,7 @@ export function ViewerShell() {
     setPageInputText(String(idx + 1));
   }, []);
 
-  // Single shared IntersectionObserver tracks the dominant visible page (instead of 2N per-page observers)
+  // Single shared IntersectionObserver tracks the dominant visible page
   useEffect(() => {
     const root = scrollContainerRef.current;
     if (
@@ -689,39 +1026,14 @@ export function ViewerShell() {
     viewerDoc?.path,
     viewerDoc?.pages.length,
     viewerDoc?.needsPassword,
+    twoPageSpread,
     handleVisiblePageChange,
   ]);
-
-  const getEffectiveZoomScale = useCallback((): number => {
-    if (fitMode === 'custom') return zoomScale;
-    const activePageDim =
-      viewerDoc?.pages[currentPage] ?? viewerDoc?.pages[0] ?? null;
-    if (!activePageDim) return zoomScale;
-    const baseCssW = (activePageDim.widthPts / 72) * 96;
-    const baseCssH = (activePageDim.heightPts / 72) * 96;
-    if (fitMode === 'width') {
-      return Math.min(1150, viewportSize.width) / Math.max(1, baseCssW);
-    }
-    return Math.min(
-      viewportSize.width / Math.max(1, baseCssW),
-      viewportSize.height / Math.max(1, baseCssH)
-    );
-  }, [fitMode, zoomScale, viewerDoc, currentPage, viewportSize]);
-
-  const adjustZoom = useCallback(
-    (delta: number) => {
-      const base = getEffectiveZoomScale();
-      const next = Math.min(3.0, Math.max(0.5, Number((base + delta).toFixed(2))));
-      setFitMode('custom');
-      setZoomScale(next);
-    },
-    [getEffectiveZoomScale]
-  );
 
   const adjustZoomRef = useRef(adjustZoom);
   adjustZoomRef.current = adjustZoom;
 
-  // Bind non-passive wheel listener so Ctrl+Wheel zooms only the PDF canvas, not WebView2 chrome
+  // Bind non-passive wheel listener so Ctrl+Wheel zooms only the PDF canvas
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
@@ -734,6 +1046,42 @@ export function ViewerShell() {
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
   }, [viewerDoc?.path]);
+
+  const filteredBookmarks = useMemo(() => {
+    if (!viewerDoc) return [];
+    return filterBookmarkNodes(
+      viewerDoc.bookmarks,
+      bookmarkFilter.trim().toLowerCase()
+    );
+  }, [viewerDoc, bookmarkFilter]);
+
+  const activeBookmarkKey = useMemo(
+    () => findActiveBookmarkKey(filteredBookmarks, currentPage),
+    [filteredBookmarks, currentPage]
+  );
+
+  const pageRows = useMemo(() => {
+    if (!viewerDoc) return [];
+    if (!twoPageSpread) {
+      return viewerDoc.pages.map((p) => [p]);
+    }
+    const rows: PdfPageDimension[][] = [];
+    for (let i = 0; i < viewerDoc.pages.length; i += 2) {
+      rows.push(viewerDoc.pages.slice(i, i + 2));
+    }
+    return rows;
+  }, [viewerDoc, twoPageSpread]);
+
+  const handleToggleFavorite = async () => {
+    if (!viewerDoc) return;
+    try {
+      const next = await toggleFavoritePdf(viewerDoc.path);
+      setIsFavorite(next);
+      bumpLibraryRefresh();
+    } catch {
+      // Ignore error on non-indexed external file if any
+    }
+  };
 
   if (viewerLoading && !viewerDoc) {
     return (
@@ -773,19 +1121,22 @@ export function ViewerShell() {
     });
   };
 
-  const totalPages = viewerDoc.pages.length;
-
   const computePageDisplaySize = (p: PdfPageDimension) => {
     const baseCssW = (p.widthPts / 72) * 96;
     const baseCssH = (p.heightPts / 72) * 96;
+    const isQuarter = viewRotation === 90 || viewRotation === 270;
+    const effW = isQuarter ? baseCssH : baseCssW;
+    const effH = isQuarter ? baseCssW : baseCssH;
+    const availW = twoPageSpread
+      ? Math.max(240, (viewportSize.width - 16) / 2)
+      : Math.min(1150, viewportSize.width);
+
     if (fitMode === 'width') {
-      const w = Math.min(1150, viewportSize.width);
-      return { width: w, height: w * (p.heightPts / p.widthPts) };
+      const s = availW / Math.max(1, effW);
+      return { width: baseCssW * s, height: baseCssH * s };
     }
     if (fitMode === 'page') {
-      const scaleW = viewportSize.width / baseCssW;
-      const scaleH = viewportSize.height / baseCssH;
-      const s = Math.min(scaleW, scaleH);
+      const s = Math.min(availW / Math.max(1, effW), viewportSize.height / Math.max(1, effH));
       return { width: baseCssW * s, height: baseCssH * s };
     }
     return { width: baseCssW * zoomScale, height: baseCssH * zoomScale };
@@ -793,10 +1144,10 @@ export function ViewerShell() {
 
   return (
     <div className="h-full flex flex-col overflow-hidden relative">
-      {/* Minimal Single-Row Viewer Toolbar */}
-      <div className="h-12 px-3.5 flex items-center justify-between gap-3 border-b border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shrink-0">
-        {/* Left: Back + Drawer Toggle + Title */}
-        <div className="flex items-center gap-2 min-w-0 flex-1">
+      {/* Responsive Viewer Toolbar */}
+      <div className="min-h-12 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shrink-0">
+        {/* Left: Back + Drawer Toggle + Title + Quick Info/Favorite/Explorer */}
+        <div className="flex items-center gap-1.5 min-w-0 flex-1">
           <button
             type="button"
             onClick={() =>
@@ -804,8 +1155,9 @@ export function ViewerShell() {
                 previousView && previousView !== 'viewer' ? previousView : 'hub'
               )
             }
-            className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-100 hover:bg-slate-100 dark:hover:bg-zinc-800"
-            title="Back"
+            aria-label="Back"
+            className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-100 hover:bg-slate-100 dark:hover:bg-zinc-800 shrink-0"
+            title="Back (Alt+Left)"
           >
             <ArrowLeft className="w-4 h-4" />
           </button>
@@ -814,8 +1166,10 @@ export function ViewerShell() {
             <button
               type="button"
               onClick={() => setDrawerOpen((v) => !v)}
+              aria-label="Toggle Page Thumbnails & Bookmarks"
+              aria-expanded={drawerOpen}
               title="Toggle Page Thumbnails & Bookmarks"
-              className={`p-1.5 rounded-lg transition-colors ${
+              className={`p-1.5 rounded-lg transition-colors shrink-0 ${
                 drawerOpen
                   ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
                   : 'text-slate-500 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-100 hover:bg-slate-100 dark:hover:bg-zinc-800'
@@ -825,8 +1179,11 @@ export function ViewerShell() {
             </button>
           )}
 
-          <div className="min-w-0 ml-1">
-            <h2 className="text-xs font-semibold truncate text-slate-900 dark:text-zinc-100">
+          <div className="min-w-0 ml-0.5">
+            <h2
+              className="text-xs font-semibold truncate text-slate-900 dark:text-zinc-100 max-w-[160px] lg:max-w-[240px]"
+              title={viewerDoc.fileName}
+            >
               {viewerDoc.fileName}
             </h2>
             <p className="text-[11px] text-slate-500 dark:text-zinc-400 truncate">
@@ -836,24 +1193,146 @@ export function ViewerShell() {
                 : ''}
             </p>
           </div>
+
+          <div className="flex items-center gap-0.5 ml-1 shrink-0">
+            <button
+              type="button"
+              onClick={handleToggleFavorite}
+              aria-label={
+                isFavorite ? 'Remove from Favorites' : 'Add to Favorites'
+              }
+              aria-pressed={isFavorite}
+              title={isFavorite ? 'Remove from Favorites' : 'Add to Favorites'}
+              className={`p-1.5 rounded-lg transition-colors ${
+                isFavorite
+                  ? 'text-amber-500 hover:bg-amber-500/10'
+                  : 'text-slate-400 hover:text-amber-500 hover:bg-slate-100 dark:hover:bg-zinc-800'
+              }`}
+            >
+              <Star
+                className="w-3.5 h-3.5"
+                fill={isFavorite ? 'currentColor' : 'none'}
+              />
+            </button>
+            <button
+              type="button"
+              onClick={() => void revealInExplorer(viewerDoc.path)}
+              aria-label="Show in Windows File Explorer"
+              title="Show in Windows File Explorer"
+              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-800 dark:hover:text-zinc-100 hover:bg-slate-100 dark:hover:bg-zinc-800 transition-colors"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+            </button>
+            <div ref={infoPopoverRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setInfoOpen((v) => !v)}
+                aria-label="Document Info"
+                aria-expanded={infoOpen}
+                title="Document Info"
+                className={`p-1.5 rounded-lg transition-colors ${
+                  infoOpen
+                    ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                    : 'text-slate-400 hover:text-slate-800 dark:hover:text-zinc-100 hover:bg-slate-100 dark:hover:bg-zinc-800'
+                }`}
+              >
+                <Info className="w-3.5 h-3.5" />
+              </button>
+              {infoOpen && (
+                <div className="absolute left-0 top-full mt-1.5 w-72 p-3.5 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 shadow-xl z-40 text-xs space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-slate-900 dark:text-zinc-100">
+                      Document Info
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setInfoOpen(false)}
+                      aria-label="Close document info"
+                      className="p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <dl className="space-y-1.5 text-[11px]">
+                    <div>
+                      <dt className="text-slate-400">File Name</dt>
+                      <dd className="font-medium text-slate-800 dark:text-zinc-200 break-words">
+                        {viewerDoc.fileName}
+                      </dd>
+                    </div>
+                    {viewerDoc.title && (
+                      <div>
+                        <dt className="text-slate-400">Title</dt>
+                        <dd className="font-medium text-slate-800 dark:text-zinc-200 break-words">
+                          {viewerDoc.title}
+                        </dd>
+                      </div>
+                    )}
+                    {viewerDoc.author && (
+                      <div>
+                        <dt className="text-slate-400">Author</dt>
+                        <dd className="font-medium text-slate-800 dark:text-zinc-200 break-words">
+                          {viewerDoc.author}
+                        </dd>
+                      </div>
+                    )}
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <dt className="text-slate-400">Pages</dt>
+                        <dd className="font-medium text-slate-800 dark:text-zinc-200 tabular-nums">
+                          {totalPages}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-slate-400">File Size</dt>
+                        <dd className="font-medium text-slate-800 dark:text-zinc-200 tabular-nums">
+                          {formatFileSize(viewerDoc.fileSizeBytes)}
+                        </dd>
+                      </div>
+                    </div>
+                    <div>
+                      <dt className="text-slate-400">Protection</dt>
+                      <dd className="font-medium text-slate-800 dark:text-zinc-200">
+                        {viewerDoc.isEncrypted
+                          ? 'Password-protected'
+                          : 'Standard (unlocked)'}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-slate-400">Location</dt>
+                      <dd className="text-slate-600 dark:text-zinc-400 break-all">
+                        {viewerDoc.path}
+                      </dd>
+                    </div>
+                  </dl>
+                </div>
+              )}
+            </div>
+          </div>
         </div>
 
-        {/* Center: Page Stepper + Zoom Controls */}
+        {/* Center: Page Stepper + Zoom + Reading Modes + Find */}
         {!viewerDoc.needsPassword && totalPages > 0 && (
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
             {/* Page Jumper */}
-            <div className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 dark:bg-zinc-800 text-xs">
+            <div className="inline-flex items-center gap-1 px-1.5 py-1 rounded-lg bg-slate-100 dark:bg-zinc-800 text-xs">
               <button
                 type="button"
                 disabled={currentPage <= 0}
-                onClick={() => scrollToPage(currentPage - 1)}
+                onClick={() =>
+                  scrollToPage(
+                    Math.max(0, currentPage - (twoPageSpread ? 2 : 1))
+                  )
+                }
+                aria-label="Previous page"
                 className="p-0.5 disabled:opacity-35 hover:text-rose-600"
-                title="Previous page"
+                title="Previous page (Left / PageUp)"
               >
                 <ChevronLeft className="w-3.5 h-3.5" />
               </button>
               <input
                 type="text"
+                aria-label="Current page number"
                 value={pageInputText}
                 onChange={(e) => setPageInputText(e.target.value)}
                 onKeyDown={(e) => {
@@ -872,20 +1351,29 @@ export function ViewerShell() {
               <button
                 type="button"
                 disabled={currentPage >= totalPages - 1}
-                onClick={() => scrollToPage(currentPage + 1)}
+                onClick={() =>
+                  scrollToPage(
+                    Math.min(
+                      totalPages - 1,
+                      currentPage + (twoPageSpread ? 2 : 1)
+                    )
+                  )
+                }
+                aria-label="Next page"
                 className="p-0.5 disabled:opacity-35 hover:text-rose-600"
-                title="Next page"
+                title="Next page (Right / PageDown)"
               >
                 <ChevronRight className="w-3.5 h-3.5" />
               </button>
             </div>
 
             {/* Zoom & Fit */}
-            <div className="inline-flex items-center gap-1 px-1.5 py-1 rounded-lg bg-slate-100 dark:bg-zinc-800 text-xs">
+            <div className="inline-flex items-center gap-0.5 px-1.5 py-1 rounded-lg bg-slate-100 dark:bg-zinc-800 text-xs">
               <button
                 type="button"
                 onClick={() => adjustZoom(-0.15)}
-                title="Zoom out"
+                aria-label="Zoom out"
+                title="Zoom out (Ctrl+-)"
                 className="p-0.5 hover:text-rose-600"
               >
                 <Minus className="w-3.5 h-3.5" />
@@ -895,7 +1383,7 @@ export function ViewerShell() {
                 onClick={() =>
                   setFitMode((m) => (m === 'width' ? 'page' : 'width'))
                 }
-                title="Toggle Fit Width / Fit Page"
+                title="Toggle Fit Width / Fit Page (Ctrl+0 resets Fit Width)"
                 className="px-1.5 font-medium tabular-nums hover:text-rose-600 inline-flex items-center gap-1"
               >
                 <Maximize2 className="w-3 h-3" />
@@ -910,10 +1398,69 @@ export function ViewerShell() {
               <button
                 type="button"
                 onClick={() => adjustZoom(0.15)}
-                title="Zoom in"
+                aria-label="Zoom in"
+                title="Zoom in (Ctrl++)"
                 className="p-0.5 hover:text-rose-600"
               >
                 <Plus className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {/* Reading Modes: Spread, Rotate View, Dark Reading */}
+            <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-100 dark:bg-zinc-800">
+              <button
+                type="button"
+                onClick={() => setTwoPageSpread((v) => !v)}
+                aria-label="Toggle two-page spread"
+                aria-pressed={twoPageSpread}
+                title="Two-page spread"
+                className={`p-1 rounded-md transition-colors ${
+                  twoPageSpread
+                    ? 'bg-white dark:bg-zinc-700 text-rose-600 dark:text-rose-400 shadow-2xs'
+                    : 'text-slate-600 dark:text-zinc-300 hover:text-slate-900'
+                }`}
+              >
+                <Columns2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setViewRotation(
+                    (r) => (((r + 270) % 360) as 0 | 90 | 180 | 270)
+                  )
+                }
+                aria-label="Rotate view left 90 degrees"
+                title="Rotate view left (temporary)"
+                className="p-1 rounded-md text-slate-600 dark:text-zinc-300 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setViewRotation(
+                    (r) => (((r + 90) % 360) as 0 | 90 | 180 | 270)
+                  )
+                }
+                aria-label="Rotate view right 90 degrees"
+                title="Rotate view right (temporary)"
+                className="p-1 rounded-md text-slate-600 dark:text-zinc-300 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors"
+              >
+                <RotateCw className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setDarkReadingMode((v) => !v)}
+                aria-label="Toggle dark reading mode"
+                aria-pressed={darkReadingMode}
+                title="Dark reading mode (inverts bright pages)"
+                className={`p-1 rounded-md transition-colors ${
+                  darkReadingMode
+                    ? 'bg-white dark:bg-zinc-700 text-rose-600 dark:text-rose-400 shadow-2xs'
+                    : 'text-slate-600 dark:text-zinc-300 hover:text-slate-900'
+                }`}
+              >
+                <Contrast className="w-3.5 h-3.5" />
               </button>
             </div>
 
@@ -924,6 +1471,8 @@ export function ViewerShell() {
                 setFindOpen((v) => !v);
                 requestAnimationFrame(() => findInputRef.current?.focus());
               }}
+              aria-label="Find in document"
+              aria-expanded={findOpen}
               title="Find in document (Ctrl+F)"
               className={`p-1.5 rounded-lg transition-colors ${
                 findOpen
@@ -937,53 +1486,66 @@ export function ViewerShell() {
         )}
 
         {/* Right: 1-Click Tool Handoff Strip */}
-        <div className="flex items-center gap-1.5 shrink-0 flex-1 justify-end">
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
-            onClick={() => openTool('edit', [viewerDoc.path], viewerPasswordMemory)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-violet-500/15 hover:text-violet-700 dark:hover:text-violet-300 text-slate-700 dark:text-zinc-200 transition-colors"
+            onClick={() =>
+              openTool('edit', [viewerDoc.path], viewerPasswordMemory)
+            }
+            aria-label="Edit PDF"
+            title="Edit PDF"
+            className="inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-violet-500/15 hover:text-violet-700 dark:hover:text-violet-300 text-slate-700 dark:text-zinc-200 transition-colors"
           >
-            <FilePenLine className="w-3.5 h-3.5" />
-            <span className="hidden md:inline">Edit</span>
+            <FilePenLine className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" />
+            <span className="hidden xl:inline">Edit</span>
           </button>
           <button
             type="button"
             onClick={() =>
               openTool('organize', [viewerDoc.path], viewerPasswordMemory)
             }
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-sky-500/15 hover:text-sky-700 dark:hover:text-sky-300 text-slate-700 dark:text-zinc-200 transition-colors"
+            aria-label="Organize Pages"
+            title="Organize Pages"
+            className="inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-sky-500/15 hover:text-sky-700 dark:hover:text-sky-300 text-slate-700 dark:text-zinc-200 transition-colors"
           >
-            <LayoutPanelTop className="w-3.5 h-3.5" />
-            <span className="hidden md:inline">Organize</span>
+            <LayoutPanelTop className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+            <span className="hidden xl:inline">Organize</span>
           </button>
           <button
             type="button"
-            onClick={() => openTool('split', [viewerDoc.path], viewerPasswordMemory)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-orange-500/15 hover:text-orange-700 dark:hover:text-orange-300 text-slate-700 dark:text-zinc-200 transition-colors"
+            onClick={() =>
+              openTool('split', [viewerDoc.path], viewerPasswordMemory)
+            }
+            aria-label="Split PDF"
+            title="Split PDF"
+            className="inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-orange-500/15 hover:text-orange-700 dark:hover:text-orange-300 text-slate-700 dark:text-zinc-200 transition-colors"
           >
-            <Scissors className="w-3.5 h-3.5" />
-            <span className="hidden md:inline">Split</span>
+            <Scissors className="w-3.5 h-3.5 text-orange-600 dark:text-orange-400" />
+            <span className="hidden xl:inline">Split</span>
           </button>
           <button
             type="button"
             onClick={() =>
               openTool('compress', [viewerDoc.path], viewerPasswordMemory)
             }
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-emerald-500/15 hover:text-emerald-700 dark:hover:text-emerald-300 text-slate-700 dark:text-zinc-200 transition-colors"
+            aria-label="Compress PDF"
+            title="Compress PDF"
+            className="inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-emerald-500/15 hover:text-emerald-700 dark:hover:text-emerald-300 text-slate-700 dark:text-zinc-200 transition-colors"
           >
-            <FileDown className="w-3.5 h-3.5" />
-            <span className="hidden md:inline">Compress</span>
+            <FileDown className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+            <span className="hidden xl:inline">Compress</span>
           </button>
         </div>
       </div>
 
       {/* Floating Ctrl+F Search Popover */}
       {findOpen && !viewerDoc.needsPassword && (
-        <div className="absolute top-14 right-5 z-30 p-2 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 shadow-lg flex items-center gap-1.5">
-          <Search className="w-3.5 h-3.5 text-slate-400 ml-1.5 shrink-0" />
+        <div className="absolute top-14 right-5 z-30 p-2 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 shadow-lg flex items-center gap-1">
+          <Search className="w-3.5 h-3.5 text-slate-400 ml-1 shrink-0" />
           <input
             ref={findInputRef}
             type="text"
+            aria-label="Find in PDF"
             value={findQuery}
             onChange={(e) => setFindQuery(e.target.value)}
             onKeyDown={(e) => {
@@ -996,21 +1558,60 @@ export function ViewerShell() {
             }}
             placeholder="Find in PDF..."
             autoFocus
-            className="w-44 px-1.5 py-1 text-xs bg-transparent text-slate-900 dark:text-zinc-100 focus:outline-none"
+            className="w-40 px-1.5 py-1 text-xs bg-transparent text-slate-900 dark:text-zinc-100 focus:outline-none"
           />
-          <span className="text-[11px] text-slate-400 tabular-nums px-1 shrink-0">
+
+          <button
+            type="button"
+            onClick={() => setFindMatchCase((v) => !v)}
+            aria-label="Match case"
+            aria-pressed={findMatchCase}
+            title="Match case"
+            className={`px-1.5 py-0.5 rounded text-[11px] font-semibold transition-colors ${
+              findMatchCase
+                ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                : 'text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200'
+            }`}
+          >
+            Aa
+          </button>
+          <button
+            type="button"
+            onClick={() => setFindWholeWord((v) => !v)}
+            aria-label="Whole word"
+            aria-pressed={findWholeWord}
+            title="Match whole word"
+            className={`px-1.5 py-0.5 rounded text-[11px] font-semibold transition-colors ${
+              findWholeWord
+                ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                : 'text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200'
+            }`}
+          >
+            W
+          </button>
+
+          <span
+            className={`text-[11px] tabular-nums px-1 shrink-0 ${
+              !findSearching && findQuery.trim() && findMatches.length === 0
+                ? 'text-rose-600 dark:text-rose-400 font-medium'
+                : 'text-slate-400'
+            }`}
+          >
             {findSearching
               ? '...'
               : findQuery.trim()
-                ? `${findMatches.length === 0 ? 0 : activeMatchIdx + 1}/${findMatches.length}`
+                ? findMatches.length === 0
+                  ? 'No matches'
+                  : `${activeMatchIdx + 1}/${findMatches.length}`
                 : ''}
           </span>
           <button
             type="button"
             disabled={findMatches.length === 0}
             onClick={() => stepSearchMatch(-1)}
+            aria-label="Previous match"
             className="p-1 rounded hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-35"
-            title="Previous match (Shift+Enter)"
+            title="Previous match (Shift+Enter / Shift+F3)"
           >
             <ChevronUp className="w-3.5 h-3.5" />
           </button>
@@ -1018,14 +1619,16 @@ export function ViewerShell() {
             type="button"
             disabled={findMatches.length === 0}
             onClick={() => stepSearchMatch(1)}
+            aria-label="Next match"
             className="p-1 rounded hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-35"
-            title="Next match (Enter)"
+            title="Next match (Enter / F3)"
           >
             <ChevronDown className="w-3.5 h-3.5" />
           </button>
           <button
             type="button"
             onClick={() => setFindOpen(false)}
+            aria-label="Close find bar"
             className="p-1 rounded hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-400"
             title="Close (Esc)"
           >
@@ -1074,6 +1677,7 @@ export function ViewerShell() {
               </span>
               <button
                 type="button"
+                aria-label="Dismiss notice"
                 onClick={() => setSavedFormNotice(null)}
                 className="text-slate-400 hover:text-slate-700"
               >
@@ -1114,6 +1718,45 @@ export function ViewerShell() {
               </button>
             </div>
 
+            {drawerTab === 'bookmarks' && viewerDoc.bookmarks.length > 0 && (
+              <div className="p-2 border-b border-slate-200 dark:border-zinc-800 space-y-1.5">
+                <input
+                  type="text"
+                  aria-label="Filter bookmarks"
+                  value={bookmarkFilter}
+                  onChange={(e) => setBookmarkFilter(e.target.value)}
+                  placeholder="Filter outline..."
+                  className="w-full px-2 py-1 rounded-md text-xs bg-white dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 focus:outline-none focus:border-rose-500"
+                />
+                <div className="flex items-center justify-between text-[11px] px-0.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setBookmarkExpandOverride((prev) => ({
+                        expanded: true,
+                        tick: (prev?.tick ?? 0) + 1,
+                      }))
+                    }
+                    className="text-slate-500 hover:text-slate-800 dark:hover:text-zinc-200"
+                  >
+                    Expand all
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setBookmarkExpandOverride((prev) => ({
+                        expanded: false,
+                        tick: (prev?.tick ?? 0) + 1,
+                      }))
+                    }
+                    className="text-slate-500 hover:text-slate-800 dark:hover:text-zinc-200"
+                  >
+                    Collapse all
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="flex-1 overflow-y-auto p-2">
               {drawerTab === 'thumbnails' ? (
                 <div className="space-y-2">
@@ -1132,13 +1775,20 @@ export function ViewerShell() {
                 <p className="p-4 text-center text-xs text-slate-400">
                   No bookmarks in this PDF.
                 </p>
+              ) : filteredBookmarks.length === 0 ? (
+                <p className="p-4 text-center text-xs text-slate-400">
+                  No matching bookmarks.
+                </p>
               ) : (
                 <div className="space-y-0.5">
-                  {viewerDoc.bookmarks.map((bm, idx) => (
+                  {filteredBookmarks.map((bm, idx) => (
                     <BookmarkTreeItem
-                      key={`${bm.title}-${idx}`}
+                      key={`root/${idx}`}
                       node={bm}
+                      nodeKey={`root/${idx}`}
                       depth={0}
+                      activeKey={activeBookmarkKey}
+                      expandOverride={bookmarkExpandOverride}
                       onJumpPage={scrollToPage}
                     />
                   ))}
@@ -1205,33 +1855,42 @@ export function ViewerShell() {
             </div>
           ) : (
             <div className="space-y-5">
-              {viewerDoc.pages.map((p) => {
-                const { width, height } = computePageDisplaySize(p);
-                return (
-                  <PdfPageSlot
-                    key={`${viewerDoc.path}-${p.pageIndex}`}
-                    docPath={viewerDoc.path}
-                    password={viewerPasswordMemory}
-                    page={p}
-                    displayWidthPx={width}
-                    displayHeightPx={height}
-                    inRenderWindow={
-                      Math.abs(p.pageIndex - currentPage) <=
-                      VIEWER_RENDER_WINDOW_RADIUS
-                    }
-                    pageMatches={
-                      matchesByPage.get(p.pageIndex) ?? EMPTY_PAGE_MATCHES
-                    }
-                    activeGlobalMatchIndex={activeMatchIdx}
-                    pageFormFields={
-                      formFieldsByPage.get(p.pageIndex) ?? EMPTY_PAGE_FORMS
-                    }
-                    formValues={formValues}
-                    onUpdateFormField={handleUpdateViewerFormField}
-                    registerPageEl={registerPageEl}
-                  />
-                );
-              })}
+              {pageRows.map((row, rowIdx) => (
+                <div
+                  key={rowIdx}
+                  className="flex items-start justify-center gap-4"
+                >
+                  {row.map((p) => {
+                    const { width, height } = computePageDisplaySize(p);
+                    return (
+                      <PdfPageSlot
+                        key={`${viewerDoc.path}-${p.pageIndex}`}
+                        docPath={viewerDoc.path}
+                        password={viewerPasswordMemory}
+                        page={p}
+                        displayWidthPx={width}
+                        displayHeightPx={height}
+                        viewRotation={viewRotation}
+                        darkReadingMode={darkReadingMode}
+                        inRenderWindow={
+                          Math.abs(p.pageIndex - currentPage) <=
+                          VIEWER_RENDER_WINDOW_RADIUS
+                        }
+                        pageMatches={
+                          matchesByPage.get(p.pageIndex) ?? EMPTY_PAGE_MATCHES
+                        }
+                        activeGlobalMatchIndex={activeMatchIdx}
+                        pageFormFields={
+                          formFieldsByPage.get(p.pageIndex) ?? EMPTY_PAGE_FORMS
+                        }
+                        formValues={formValues}
+                        onUpdateFormField={handleUpdateViewerFormField}
+                        registerPageEl={registerPageEl}
+                      />
+                    );
+                  })}
+                </div>
+              ))}
             </div>
           )}
         </div>

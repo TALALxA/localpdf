@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import type {
   AppSettings,
@@ -214,13 +215,16 @@ export async function renderPdfPageBlobUrl(
 export async function searchInPdf(
   path: string,
   query: string,
-  password?: string
+  password?: string,
+  opts?: { matchCase?: boolean; wholeWord?: boolean }
 ): Promise<InDocSearchMatch[]> {
   if (!isTauriRuntime()) return [];
   return invoke<InDocSearchMatch[]>('search_in_pdf', {
     path,
     query,
     password: password ?? null,
+    matchCase: opts?.matchCase ?? false,
+    wholeWord: opts?.wholeWord ?? false,
   });
 }
 
@@ -404,6 +408,13 @@ export async function importAndCleanSignatureImage(
   });
 }
 
+export async function renameSavedSignature(
+  id: string,
+  newLabel: string
+): Promise<string> {
+  return invoke<string>('rename_saved_signature_cmd', { id, newLabel });
+}
+
 export async function deleteSavedSignature(id: string): Promise<void> {
   await invoke('delete_saved_signature_cmd', { id });
 }
@@ -534,6 +545,7 @@ export async function subscribeLibraryUpdated(
 export async function subscribeNativeFileDrop(handlers: {
   onHoverChange: (hovering: boolean) => void;
   onDropPdfPaths: (paths: string[]) => void;
+  onDropNonPdf?: (rejectedCount: number) => void;
 }): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => { };
   return getCurrentWebview().onDragDropEvent((event) => {
@@ -547,9 +559,32 @@ export async function subscribeNativeFileDrop(handlers: {
       const pdfs = payload.paths.filter((p) =>
         p.toLowerCase().endsWith('.pdf')
       );
+      const rejected = payload.paths.length - pdfs.length;
       if (pdfs.length > 0) {
         handlers.onDropPdfPaths(pdfs);
       }
+      if (rejected > 0 && handlers.onDropNonPdf) {
+        handlers.onDropNonPdf(rejected);
+      }
+    }
+  });
+}
+
+export async function subscribeWindowCloseRequested(
+  shouldBlockClose: () => boolean,
+  onBlockedCloseAttempt: (proceedClose: () => void) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  const win = getCurrentWindow();
+  let forceClosing = false;
+  return win.onCloseRequested((event) => {
+    if (forceClosing) return;
+    if (shouldBlockClose()) {
+      event.preventDefault();
+      onBlockedCloseAttempt(() => {
+        forceClosing = true;
+        void win.destroy();
+      });
     }
   });
 }

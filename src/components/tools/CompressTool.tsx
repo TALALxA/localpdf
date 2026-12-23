@@ -1,14 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
-  Columns2,
   ChevronLeft,
   ChevronRight,
+  Columns2,
   FileDown,
   FilePlus2,
   FolderOutput,
   Loader2,
+  RefreshCw,
   Save,
   Scissors,
   Sparkles,
@@ -16,6 +17,7 @@ import {
   X,
   ZoomIn,
 } from 'lucide-react';
+import { formatFileSize } from '../../lib/format';
 import {
   analyzeCompressBatch,
   cancelCompressAnalysis,
@@ -38,7 +40,7 @@ import type {
   SafeSaveOutcome,
 } from '../../lib/types';
 import { useAppStore } from '../../stores/appStore';
-import { formatFileSize } from '../../lib/format';
+import { Modal } from '../common/Modal';
 import { ToastBanner, useToast } from '../common/ToastBanner';
 import {
   InlinePasswordCard,
@@ -64,16 +66,38 @@ function SideBySideCompareModal({
   analysis: CompressionAnalysisItem;
   onClose: () => void;
 }) {
+  const titleId = useId();
   const [pageIdx, setPageIdx] = useState(0);
   const [zoomPx, setZoomPx] = useState<850 | 1250 | 1750>(1250);
   const [origUrl, setOrigUrl] = useState<string | null>(null);
   const [compUrl, setCompUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
+  const origUrlRef = useRef<string | null>(null);
+  const compUrlRef = useRef<string | null>(null);
+  const leftPaneRef = useRef<HTMLDivElement | null>(null);
+  const rightPaneRef = useRef<HTMLDivElement | null>(null);
+  const syncingScrollRef = useRef<'left' | 'right' | null>(null);
+
+  const handlePaneScroll = (source: 'left' | 'right') => {
+    if (syncingScrollRef.current && syncingScrollRef.current !== source) {
+      return;
+    }
+    const from = source === 'left' ? leftPaneRef.current : rightPaneRef.current;
+    const to = source === 'left' ? rightPaneRef.current : leftPaneRef.current;
+    if (!from || !to) return;
+    syncingScrollRef.current = source;
+    to.scrollTop = from.scrollTop;
+    to.scrollLeft = from.scrollLeft;
+    requestAnimationFrame(() => {
+      if (syncingScrollRef.current === source) {
+        syncingScrollRef.current = null;
+      }
+    });
+  };
+
   useEffect(() => {
     let cancelled = false;
-    let oCreated: string | null = null;
-    let cCreated: string | null = null;
     setLoading(true);
 
     Promise.all([
@@ -86,16 +110,14 @@ function SideBySideCompareModal({
           URL.revokeObjectURL(cUrl);
           return;
         }
-        oCreated = oUrl;
-        cCreated = cUrl;
-        setOrigUrl((prev) => {
-          if (prev) URL.revokeObjectURL(prev);
-          return oUrl;
-        });
-        setCompUrl((prev) => {
-          if (prev) URL.revokeObjectURL(prev);
-          return cUrl;
-        });
+        const prevO = origUrlRef.current;
+        const prevC = compUrlRef.current;
+        origUrlRef.current = oUrl;
+        compUrlRef.current = cUrl;
+        setOrigUrl(oUrl);
+        setCompUrl(cUrl);
+        if (prevO && prevO !== oUrl) URL.revokeObjectURL(prevO);
+        if (prevC && prevC !== cUrl) URL.revokeObjectURL(prevC);
         setLoading(false);
       })
       .catch(() => {
@@ -104,161 +126,173 @@ function SideBySideCompareModal({
 
     return () => {
       cancelled = true;
-      if (oCreated && oCreated !== origUrl) URL.revokeObjectURL(oCreated);
-      if (cCreated && cCreated !== compUrl) URL.revokeObjectURL(cCreated);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [file.path, file.password, analysis.previewId, pageIdx, zoomPx]);
 
   useEffect(() => {
     return () => {
-      setOrigUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return null;
-      });
-      setCompUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return null;
-      });
+      if (origUrlRef.current) {
+        URL.revokeObjectURL(origUrlRef.current);
+        origUrlRef.current = null;
+      }
+      if (compUrlRef.current) {
+        URL.revokeObjectURL(compUrlRef.current);
+        compUrlRef.current = null;
+      }
     };
   }, []);
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] flex items-center justify-center p-5">
-      <div className="w-full max-w-6xl h-[86vh] rounded-2xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 shadow-2xl flex flex-col overflow-hidden">
-        {/* Top bar */}
-        <div className="h-13 px-5 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between gap-4 shrink-0">
-          <div className="min-w-0">
-            <h3 className="text-sm font-bold text-slate-900 dark:text-zinc-100 truncate">
-              Visual Quality Preview — {analysis.fileName}
-            </h3>
-            <p className="text-[11px] text-slate-500 dark:text-zinc-400">
-              {formatFileSize(analysis.originalBytes)} →{' '}
-              {formatFileSize(analysis.compressedBytes)} (
-              {analysis.alreadyOptimal
-                ? '0% change'
-                : `-${analysis.savedPercent.toFixed(1)}%`}
-              )
-            </p>
+    <Modal
+      onClose={onClose}
+      labelledBy={titleId}
+      backdropClassName="bg-black/55 backdrop-blur-[2px] p-5"
+      containerClassName="w-full max-w-6xl h-[86vh] rounded-2xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 shadow-2xl flex flex-col overflow-hidden"
+    >
+      {/* Top bar */}
+      <div className="h-13 px-5 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between gap-4 shrink-0">
+        <div className="min-w-0">
+          <h3
+            id={titleId}
+            className="text-sm font-bold text-slate-900 dark:text-zinc-100 truncate"
+          >
+            Visual Quality Preview — {analysis.fileName}
+          </h3>
+          <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+            {formatFileSize(analysis.originalBytes)} →{' '}
+            {formatFileSize(analysis.compressedBytes)} (
+            {analysis.alreadyOptimal
+              ? '0% change'
+              : `-${analysis.savedPercent.toFixed(1)}%`}
+            )
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2.5 shrink-0">
+          {analysis.pageCount > 1 && (
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-zinc-800 text-xs">
+              <button
+                type="button"
+                aria-label="Previous preview page"
+                disabled={pageIdx <= 0}
+                onClick={() => setPageIdx((p) => Math.max(0, p - 1))}
+                className="disabled:opacity-35"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <span className="tabular-nums font-medium">
+                Page {pageIdx + 1} / {analysis.pageCount}
+              </span>
+              <button
+                type="button"
+                aria-label="Next preview page"
+                disabled={pageIdx >= analysis.pageCount - 1}
+                onClick={() =>
+                  setPageIdx((p) => Math.min(analysis.pageCount - 1, p + 1))
+                }
+                className="disabled:opacity-35"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-zinc-800 text-xs">
+            <ZoomIn className="w-3.5 h-3.5 text-slate-400 ml-1.5" />
+            {(
+              [
+                [850, '100%'],
+                [1250, '150%'],
+                [1750, '200%'],
+              ] as const
+            ).map(([px, label]) => (
+              <button
+                key={px}
+                type="button"
+                onClick={() => setZoomPx(px)}
+                className={`px-2 py-1 rounded font-medium ${
+                  zoomPx === px
+                    ? 'bg-white dark:bg-zinc-700 text-slate-900 dark:text-zinc-100 shadow-2xs'
+                    : 'text-slate-500 dark:text-zinc-400'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
-            {/* Page stepper */}
-            {analysis.pageCount > 1 && (
-              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-zinc-800 text-xs">
-                <button
-                  type="button"
-                  disabled={pageIdx <= 0}
-                  onClick={() => setPageIdx((p) => Math.max(0, p - 1))}
-                  className="disabled:opacity-35"
-                >
-                  <ChevronLeft className="w-3.5 h-3.5" />
-                </button>
-                <span className="tabular-nums font-medium">
-                  Page {pageIdx + 1} / {analysis.pageCount}
-                </span>
-                <button
-                  type="button"
-                  disabled={pageIdx >= analysis.pageCount - 1}
-                  onClick={() =>
-                    setPageIdx((p) => Math.min(analysis.pageCount - 1, p + 1))
-                  }
-                  className="disabled:opacity-35"
-                >
-                  <ChevronRight className="w-3.5 h-3.5" />
-                </button>
-              </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close visual comparison"
+            className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-zinc-800"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* Synchronized side-by-side comparison panes */}
+      <div className="flex-1 grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-slate-200 dark:divide-zinc-800 overflow-hidden bg-slate-100 dark:bg-zinc-950">
+        <div className="flex flex-col overflow-hidden">
+          <div className="px-4 py-2 bg-white/80 dark:bg-zinc-900/80 border-b border-slate-200 dark:border-zinc-800 text-xs font-semibold flex items-center justify-between">
+            <span>Before (Original)</span>
+            <span className="text-slate-500">
+              {formatFileSize(analysis.originalBytes)}
+            </span>
+          </div>
+          <div
+            ref={leftPaneRef}
+            onScroll={() => handlePaneScroll('left')}
+            className="flex-1 overflow-auto p-4 flex items-start justify-center"
+          >
+            {origUrl ? (
+              <img
+                src={origUrl}
+                alt="Original page"
+                className="max-w-none bg-white shadow-md border border-slate-200 dark:border-zinc-800"
+                style={{ width: `${Math.round(zoomPx * 0.52)}px` }}
+              />
+            ) : (
+              <span className="text-xs text-slate-400 mt-10">
+                {loading ? 'Rendering original...' : 'Unavailable'}
+              </span>
             )}
-
-            {/* Detail Zoom Selector */}
-            <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-zinc-800 text-xs">
-              <ZoomIn className="w-3.5 h-3.5 text-slate-400 ml-1.5" />
-              {(
-                [
-                  [850, '100%'],
-                  [1250, '150%'],
-                  [1750, '200%'],
-                ] as const
-              ).map(([px, label]) => (
-                <button
-                  key={px}
-                  type="button"
-                  onClick={() => setZoomPx(px)}
-                  className={`px-2 py-1 rounded font-medium ${
-                    zoomPx === px
-                      ? 'bg-white dark:bg-zinc-700 text-slate-900 dark:text-zinc-100 shadow-2xs'
-                      : 'text-slate-500 dark:text-zinc-400'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-
-            <button
-              type="button"
-              onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-zinc-800"
-            >
-              <X className="w-4 h-4" />
-            </button>
           </div>
         </div>
 
-        {/* Side-by-side comparison panes */}
-        <div className="flex-1 grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-slate-200 dark:divide-zinc-800 overflow-hidden bg-slate-100 dark:bg-zinc-950">
-          <div className="flex flex-col overflow-hidden">
-            <div className="px-4 py-2 bg-white/80 dark:bg-zinc-900/80 border-b border-slate-200 dark:border-zinc-800 text-xs font-semibold flex items-center justify-between">
-              <span>Before (Original)</span>
-              <span className="text-slate-500">
-                {formatFileSize(analysis.originalBytes)}
-              </span>
-            </div>
-            <div className="flex-1 overflow-auto p-4 flex items-start justify-center">
-              {origUrl ? (
-                <img
-                  src={origUrl}
-                  alt="Original page"
-                  className="max-w-none bg-white shadow-md border border-slate-200 dark:border-zinc-800"
-                  style={{ width: `${Math.round(zoomPx * 0.52)}px` }}
-                />
-              ) : (
-                <span className="text-xs text-slate-400 mt-10">
-                  {loading ? 'Rendering original...' : 'Unavailable'}
-                </span>
-              )}
-            </div>
+        <div className="flex flex-col overflow-hidden">
+          <div className="px-4 py-2 bg-white/80 dark:bg-zinc-900/80 border-b border-slate-200 dark:border-zinc-800 text-xs font-semibold flex items-center justify-between">
+            <span className="text-emerald-700 dark:text-emerald-400">
+              After (Compressed)
+            </span>
+            <span className="text-emerald-700 dark:text-emerald-400">
+              {formatFileSize(analysis.compressedBytes)}
+              {!analysis.alreadyOptimal &&
+                ` (-${analysis.savedPercent.toFixed(1)}%)`}
+            </span>
           </div>
-
-          <div className="flex flex-col overflow-hidden">
-            <div className="px-4 py-2 bg-white/80 dark:bg-zinc-900/80 border-b border-slate-200 dark:border-zinc-800 text-xs font-semibold flex items-center justify-between">
-              <span className="text-emerald-700 dark:text-emerald-400">
-                After (Compressed)
+          <div
+            ref={rightPaneRef}
+            onScroll={() => handlePaneScroll('right')}
+            className="flex-1 overflow-auto p-4 flex items-start justify-center"
+          >
+            {compUrl ? (
+              <img
+                src={compUrl}
+                alt="Compressed page"
+                className="max-w-none bg-white shadow-md border border-slate-200 dark:border-zinc-800"
+                style={{ width: `${Math.round(zoomPx * 0.52)}px` }}
+              />
+            ) : (
+              <span className="text-xs text-slate-400 mt-10">
+                {loading ? 'Rendering compressed...' : 'Unavailable'}
               </span>
-              <span className="text-emerald-700 dark:text-emerald-400">
-                {formatFileSize(analysis.compressedBytes)}
-                {!analysis.alreadyOptimal &&
-                  ` (-${analysis.savedPercent.toFixed(1)}%)`}
-              </span>
-            </div>
-            <div className="flex-1 overflow-auto p-4 flex items-start justify-center">
-              {compUrl ? (
-                <img
-                  src={compUrl}
-                  alt="Compressed page"
-                  className="max-w-none bg-white shadow-md border border-slate-200 dark:border-zinc-800"
-                  style={{ width: `${Math.round(zoomPx * 0.52)}px` }}
-                />
-              ) : (
-                <span className="text-xs text-slate-400 mt-10">
-                  {loading ? 'Rendering compressed...' : 'Unavailable'}
-                </span>
-              )}
-            </div>
+            )}
           </div>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }
 
@@ -271,11 +305,16 @@ export function CompressTool() {
   const [files, setFiles] = useState<QueuedCompressFile[]>([]);
   const [presetTab, setPresetTab] = useState<PresetTab>('balanced');
   const [targetMb, setTargetMb] = useState<number>(2.0);
+  const [targetMbInput, setTargetMbInput] = useState<string>('2');
 
   const [analyses, setAnalyses] = useState<
     Record<string, CompressionAnalysisItem>
   >({});
   const [analyzing, setAnalyzing] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<{
+    current: number;
+    total: number;
+  } | null>(null);
 
   const [compareTargetPath, setCompareTargetPath] = useState<string | null>(
     null
@@ -291,12 +330,15 @@ export function CompressTool() {
   } | null>(null);
   const [saveError, setSaveError] = useState<SafeSaveError | null>(null);
   const [cancelGuardActive, setCancelGuardActive] = useState(false);
-  const { message: notice, show: showNotice, dismiss: dismissNotice } = useToast();
+  const { message: notice, show: showNotice, dismiss: dismissNotice } =
+    useToast();
 
   const loadedPathsRef = useRef<Set<string>>(new Set());
   const runIdRef = useRef(0);
   const analyzingRef = useRef(false);
-  const cancelGuardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelGuardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
 
   const clearCancelGuard = () => {
     if (cancelGuardTimerRef.current !== null) {
@@ -312,6 +354,7 @@ export function CompressTool() {
     if (analyzingRef.current) {
       analyzingRef.current = false;
       setAnalyzing(false);
+      setBatchProgress(null);
       void cancelCompressAnalysis();
     }
     if (clearResults) {
@@ -320,7 +363,6 @@ export function CompressTool() {
     }
   };
 
-  // Immediately abort any running backend compression job when leaving this tool
   useEffect(() => {
     return () => {
       runIdRef.current += 1;
@@ -406,21 +448,21 @@ export function CompressTool() {
     setPresetTab(nextPreset);
   };
 
-  const handleChangeTargetMb = (nextMb: number) => {
+  const handleSelectTargetPresetMb = (mb: number) => {
     cancelActiveCompression(true);
     setSaveError(null);
     setSingleOutcome(null);
     setBatchSummary(null);
-    setTargetMb(nextMb);
+    setTargetMb(mb);
+    setTargetMbInput(String(mb));
   };
 
-  const handleStartCompress = () => {
+  const handleStartCompress = async () => {
     if (unlockedFiles.length === 0 || saving) return;
     const myRunId = runIdRef.current + 1;
     runIdRef.current = myRunId;
     analyzingRef.current = true;
 
-    // Brief guard so accidental double/rapid clicks on Compress don't immediately trigger Cancel
     if (cancelGuardTimerRef.current !== null) {
       clearTimeout(cancelGuardTimerRef.current);
     }
@@ -437,33 +479,42 @@ export function CompressTool() {
     setSingleOutcome(null);
     setBatchSummary(null);
 
-    analyzeCompressBatch(
-      unlockedFiles.map((f) => ({
-        path: f.path,
-        password: f.password ?? null,
-      })),
-      activeMode
-    )
-      .then((items) => {
+    const total = unlockedFiles.length;
+    setBatchProgress({ current: 1, total });
+
+    try {
+      for (let i = 0; i < unlockedFiles.length; i++) {
         if (runIdRef.current !== myRunId) return;
-        const nextMap: Record<string, CompressionAnalysisItem> = {};
-        items.forEach((it) => {
-          nextMap[it.sourcePath.toLowerCase()] = it;
-        });
-        analyzingRef.current = false;
-        clearCancelGuard();
-        setAnalyses(nextMap);
-        setAnalyzing(false);
-      })
-      .catch((err) => {
+        setBatchProgress({ current: i + 1, total });
+        const f = unlockedFiles[i];
+        const items = await analyzeCompressBatch(
+          [{ path: f.path, password: f.password ?? null }],
+          activeMode
+        );
         if (runIdRef.current !== myRunId) return;
-        analyzingRef.current = false;
-        clearCancelGuard();
-        setAnalyzing(false);
-        const normalized = normalizeSaveError(err);
-        if (normalized.code === 'CANCELLED') return;
-        setSaveError(normalized);
-      });
+        if (items[0]) {
+          const item = items[0];
+          setAnalyses((prev) => ({
+            ...prev,
+            [item.sourcePath.toLowerCase()]: item,
+          }));
+        }
+      }
+      if (runIdRef.current !== myRunId) return;
+      analyzingRef.current = false;
+      clearCancelGuard();
+      setBatchProgress(null);
+      setAnalyzing(false);
+    } catch (err) {
+      if (runIdRef.current !== myRunId) return;
+      analyzingRef.current = false;
+      clearCancelGuard();
+      setBatchProgress(null);
+      setAnalyzing(false);
+      const normalized = normalizeSaveError(err);
+      if (normalized.code === 'CANCELLED') return;
+      setSaveError(normalized);
+    }
   };
 
   const findAnalysis = (filePath: string): CompressionAnalysisItem | undefined =>
@@ -474,6 +525,15 @@ export function CompressTool() {
     if (picked.length > 0) {
       await appendPaths(picked);
     }
+  };
+
+  const handleClearAll = () => {
+    cancelActiveCompression(true);
+    loadedPathsRef.current.clear();
+    setFiles([]);
+    setSingleOutcome(null);
+    setBatchSummary(null);
+    setSaveError(null);
   };
 
   const handleUnlockFile = async (path: string, pwd: string) => {
@@ -561,7 +621,6 @@ export function CompressTool() {
         mode: activeMode,
         replaceOriginalPath: file.path,
       });
-      // Refresh local metadata after replacing original
       const refreshedInfo = await getPdfDocumentInfo(
         file.path,
         file.password,
@@ -661,19 +720,31 @@ export function CompressTool() {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={handlePickMore}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 hover:border-emerald-500/60 text-slate-800 dark:text-zinc-100 transition-colors"
-        >
-          <FilePlus2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-          <span>Add PDFs</span>
-        </button>
+        <div className="flex items-center gap-2">
+          {files.length > 0 && (
+            <button
+              type="button"
+              onClick={handleClearAll}
+              className="px-3 py-2 rounded-lg text-xs font-medium text-slate-500 hover:text-rose-600 hover:bg-rose-500/10 transition-colors"
+            >
+              Clear All
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handlePickMore}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 hover:border-emerald-500/60 text-slate-800 dark:text-zinc-100 transition-colors"
+          >
+            <FilePlus2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+            <span>Add PDFs</span>
+          </button>
+        </div>
       </div>
 
       <SaveSuccessBanner
         outcome={singleOutcome}
         multiSummary={batchSummary}
+        currentTool="compress"
         onDismiss={() => {
           setSingleOutcome(null);
           setBatchSummary(null);
@@ -723,6 +794,7 @@ export function CompressTool() {
             <button
               key={opt.id}
               type="button"
+              aria-pressed={active}
               onClick={() => handleSelectPreset(opt.id)}
               className={`text-left p-3.5 rounded-xl border transition-all ${
                 active
@@ -748,7 +820,7 @@ export function CompressTool() {
         })}
       </div>
 
-      {/* Portal Target MB Selector Bar */}
+      {/* Target MB Selector Bar */}
       {presetTab === 'targetMaxMb' && (
         <div className="mb-5 p-3.5 rounded-xl bg-white dark:bg-zinc-900 border border-emerald-500/30 flex flex-wrap items-center justify-between gap-3 text-xs">
           <div className="flex items-center gap-2">
@@ -763,7 +835,7 @@ export function CompressTool() {
               <button
                 key={mb}
                 type="button"
-                onClick={() => handleChangeTargetMb(mb)}
+                onClick={() => handleSelectTargetPresetMb(mb)}
                 className={`px-2.5 py-1 rounded-lg font-semibold border transition-colors ${
                   targetMb === mb
                     ? 'bg-emerald-600 text-white border-emerald-600'
@@ -777,11 +849,32 @@ export function CompressTool() {
             <div className="inline-flex items-center gap-1.5 ml-1">
               <input
                 type="number"
+                aria-label="Custom maximum file size in megabytes"
                 step="0.25"
                 min="0.25"
                 max="200"
-                value={targetMb}
-                onChange={(e) => handleChangeTargetMb(Number(e.target.value))}
+                value={targetMbInput}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setTargetMbInput(raw);
+                  const parsed = parseFloat(raw);
+                  if (Number.isFinite(parsed) && parsed >= 0.2) {
+                    cancelActiveCompression(true);
+                    setSaveError(null);
+                    setSingleOutcome(null);
+                    setBatchSummary(null);
+                    setTargetMb(Math.min(200, parsed));
+                  }
+                }}
+                onBlur={() => {
+                  const parsed = parseFloat(targetMbInput);
+                  const clamped =
+                    Number.isFinite(parsed) && parsed >= 0.2
+                      ? Math.min(200, parsed)
+                      : targetMb;
+                  setTargetMb(clamped);
+                  setTargetMbInput(String(clamped));
+                }}
                 className="w-20 px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 text-right tabular-nums focus:outline-none focus:border-emerald-500"
               />
               <span className="text-slate-500">MB</span>
@@ -793,8 +886,16 @@ export function CompressTool() {
       {/* Queued Files & Live Before/After Results */}
       {files.length === 0 ? (
         <div
+          role="button"
+          tabIndex={0}
           onClick={handlePickMore}
-          className="p-14 rounded-2xl border-2 border-dashed border-slate-300 dark:border-zinc-800 bg-white/60 dark:bg-zinc-900/40 hover:border-emerald-500/60 text-center cursor-pointer transition-colors"
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              void handlePickMore();
+            }
+          }}
+          className="p-14 rounded-2xl border-2 border-dashed border-slate-300 dark:border-zinc-800 bg-white/60 dark:bg-zinc-900/40 hover:border-emerald-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/60 text-center cursor-pointer transition-colors"
         >
           <FileDown className="w-9 h-9 text-emerald-500 mx-auto mb-3" />
           <p className="text-sm font-semibold text-slate-800 dark:text-zinc-200">
@@ -837,13 +938,13 @@ export function CompressTool() {
                         {f.info.pages.length}p
                       </span>
 
-                      {analyzing && (
+                      {analyzing && !analysis && (
                         <span className="px-2 py-0.5 rounded-full text-[11px] bg-slate-100 dark:bg-zinc-800 text-slate-500">
                           Optimizing...
                         </span>
                       )}
 
-                      {!analyzing && analysis && (
+                      {analysis && (
                         <>
                           {analysis.alreadyOptimal ? (
                             <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300">
@@ -886,7 +987,6 @@ export function CompressTool() {
                       </p>
                     )}
 
-                    {/* Helpful 1-click Split fallback if a dense multi-page scan cannot fit under target MB */}
                     {!analyzing &&
                       analysis &&
                       analysis.targetCeilingBytes !== null &&
@@ -906,7 +1006,6 @@ export function CompressTool() {
                       )}
                   </div>
 
-                  {/* Per-file Compare + Save / Remove Controls */}
                   <div className="flex items-center gap-2 shrink-0">
                     {analysis && !analyzing && (
                       <button
@@ -932,6 +1031,7 @@ export function CompressTool() {
                     <button
                       type="button"
                       onClick={() => handleRemoveFile(f.path)}
+                      aria-label={`Remove ${f.info.fileName}`}
                       title="Remove file"
                       className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-500/10"
                     >
@@ -943,16 +1043,16 @@ export function CompressTool() {
             })}
           </div>
 
-          {/* Summary & Action Footer (pinned at bottom of viewport while scrolling) */}
+          {/* Summary & Action Footer */}
           <div className="sticky bottom-4 z-20 mt-6 p-4 rounded-xl bg-white/95 dark:bg-zinc-900/95 backdrop-blur-sm border border-slate-200 dark:border-zinc-800 shadow-lg flex flex-wrap items-center justify-between gap-4">
             <div className="text-xs">
               {analyzing ? (
                 <span className="inline-flex items-center gap-2 text-slate-600 dark:text-zinc-300 font-medium">
                   <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600 dark:text-emerald-400" />
                   <span>
-                    Compressing {unlockedFiles.length}{' '}
-                    {unlockedFiles.length === 1 ? 'file' : 'files'} (
-                    {activeModeLabel})...
+                    {batchProgress && batchProgress.total > 1
+                      ? `Compressing file ${batchProgress.current} of ${batchProgress.total} (${activeModeLabel})...`
+                      : `Compressing (${activeModeLabel})...`}
                   </span>
                 </span>
               ) : hasCompleteAnalysis ? (
@@ -997,7 +1097,7 @@ export function CompressTool() {
               <button
                 type="button"
                 disabled={unlockedFiles.length === 0 || saving}
-                onClick={handleStartCompress}
+                onClick={() => void handleStartCompress()}
                 className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 text-white shadow-xs transition-colors"
               >
                 <FileDown className="w-4 h-4" />
@@ -1007,46 +1107,60 @@ export function CompressTool() {
                     : 'Compress PDF'}
                 </span>
               </button>
-            ) : files.length === 1 ? (
-              <div className="flex items-center gap-2.5">
-                {!files[0].info.isEncrypted &&
-                  findAnalysis(files[0].path) &&
-                  !findAnalysis(files[0].path)?.alreadyOptimal && (
-                    <button
-                      type="button"
-                      disabled={saving}
-                      onClick={() => setConfirmReplaceOpen(true)}
-                      className="px-3.5 py-2.5 rounded-xl text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 disabled:opacity-45 transition-colors"
-                    >
-                      Replace Original
-                    </button>
-                  )}
+            ) : (
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  disabled={saving || !findAnalysis(files[0].path)}
-                  onClick={() => handleSaveSingleCopy(files[0])}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 disabled:opacity-45 text-white shadow-xs transition-colors"
+                  disabled={saving}
+                  onClick={() => void handleStartCompress()}
+                  title="Run compression again"
+                  className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 disabled:opacity-45 transition-colors"
                 >
-                  <Save className="w-4 h-4" />
-                  <span>
-                    {saving ? 'Saving...' : 'Save Compressed Copy...'}
-                  </span>
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Re-compress</span>
                 </button>
+                {files.length === 1 ? (
+                  <>
+                    {!files[0].info.isEncrypted &&
+                      findAnalysis(files[0].path) &&
+                      !findAnalysis(files[0].path)?.alreadyOptimal && (
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => setConfirmReplaceOpen(true)}
+                          className="px-3.5 py-2.5 rounded-xl text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 disabled:opacity-45 transition-colors"
+                        >
+                          Replace Original
+                        </button>
+                      )}
+                    <button
+                      type="button"
+                      disabled={saving || !findAnalysis(files[0].path)}
+                      onClick={() => handleSaveSingleCopy(files[0])}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 disabled:opacity-45 text-white shadow-xs transition-colors"
+                    >
+                      <Save className="w-4 h-4" />
+                      <span>
+                        {saving ? 'Saving...' : 'Save Compressed Copy...'}
+                      </span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={saving || Object.keys(analyses).length === 0}
+                    onClick={handleSaveBatchToFolder}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 disabled:opacity-45 text-white shadow-xs transition-colors"
+                  >
+                    <FolderOutput className="w-4 h-4" />
+                    <span>
+                      {saving
+                        ? 'Saving Batch...'
+                        : `Save All (${Object.keys(analyses).length}) Copies to Folder...`}
+                    </span>
+                  </button>
+                )}
               </div>
-            ) : (
-              <button
-                type="button"
-                disabled={saving || Object.keys(analyses).length === 0}
-                onClick={handleSaveBatchToFolder}
-                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 disabled:opacity-45 text-white shadow-xs transition-colors"
-              >
-                <FolderOutput className="w-4 h-4" />
-                <span>
-                  {saving
-                    ? 'Saving Batch...'
-                    : `Save All (${Object.keys(analyses).length}) Copies to Folder...`}
-                </span>
-              </button>
             )}
           </div>
         </>

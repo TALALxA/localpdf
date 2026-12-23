@@ -116,6 +116,35 @@ pub fn save_signature_png(
     })
 }
 
+pub fn rename_saved_signature(
+    signatures_dir: &Path,
+    id: &str,
+    new_label: &str,
+) -> Result<String, String> {
+    let trimmed = new_label.trim();
+    let clean = if trimmed.is_empty() {
+        "Signature".to_string()
+    } else {
+        trimmed.chars().take(60).collect()
+    };
+    let manifest_path = signatures_dir.join("manifest.json");
+    if !manifest_path.is_file() {
+        return Err("Signatures manifest not found.".to_string());
+    }
+    let raw = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("Failed reading signatures manifest: {e}"))?;
+    let mut metas: Vec<SavedSignatureMeta> = serde_json::from_str(&raw).unwrap_or_default();
+    let Some(entry) = metas.iter_mut().find(|m| m.id == id) else {
+        return Err("Saved signature not found.".to_string());
+    };
+    entry.label = clean.clone();
+    let json = serde_json::to_string_pretty(&metas)
+        .map_err(|e| format!("Serialize manifest failed: {e}"))?;
+    atomic_write_file(&manifest_path, json.as_bytes())
+        .map_err(|e| format!("Write manifest failed: {e}"))?;
+    Ok(clean)
+}
+
 pub fn delete_saved_signature(signatures_dir: &Path, id: &str) -> Result<(), String> {
     let manifest_path = signatures_dir.join("manifest.json");
     if manifest_path.is_file() {

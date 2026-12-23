@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowLeft, FilePlus2, FolderOutput, Scissors } from 'lucide-react';
+import { ArrowLeft, Check, FilePlus2, FolderOutput, Scissors } from 'lucide-react';
 import {
   getPdfDocumentInfo,
   normalizeSaveError,
@@ -46,10 +46,12 @@ export function SplitTool() {
   const [rangeExpr, setRangeExpr] = useState('1');
   const [mergeRangesIntoOne, setMergeRangesIntoOne] = useState(false);
   const [intervalN, setIntervalN] = useState(2);
+  const [intervalInput, setIntervalInput] = useState('2');
   const [burstMode, setBurstMode] = useState<'all' | 'selected'>('all');
   const [selectedPages1Based, setSelectedPages1Based] = useState<Set<number>>(
     new Set()
   );
+  const [lastClickedPage1, setLastClickedPage1] = useState<number | null>(null);
   const [createSubfolder, setCreateSubfolder] = useState(true);
 
   const [saving, setSaving] = useState(false);
@@ -70,6 +72,7 @@ export function SplitTool() {
     setMultiSummary(null);
     setSaveError(null);
     setSelectedPages1Based(new Set());
+    setLastClickedPage1(null);
 
     if (!info.needsPassword && info.pages.length > 1) {
       const mid = Math.max(1, Math.floor(info.pages.length / 2));
@@ -95,12 +98,30 @@ export function SplitTool() {
 
   const totalPages = docInfo?.pages.length ?? 0;
 
-  // Compute planned output slices & per-page visual part assignment
+  const applyRangePreset = (preset: 'half' | 'odd' | 'even') => {
+    if (totalPages <= 1) return;
+    if (preset === 'half') {
+      const mid = Math.max(1, Math.floor(totalPages / 2));
+      setRangeExpr(`1-${mid}, ${mid + 1}-${totalPages}`);
+      setMergeRangesIntoOne(false);
+    } else if (preset === 'odd') {
+      const odds: number[] = [];
+      for (let p = 1; p <= totalPages; p += 2) odds.push(p);
+      setRangeExpr(odds.join(', '));
+      setMergeRangesIntoOne(true);
+    } else {
+      const evens: number[] = [];
+      for (let p = 2; p <= totalPages; p += 2) evens.push(p);
+      setRangeExpr(evens.join(', '));
+      setMergeRangesIntoOne(true);
+    }
+  };
+
   const splitPlan = useMemo((): {
     valid: boolean;
     error: string | null;
     fileCount: number;
-    pagePartMap: Map<number, number[]>; // 0-based page -> list of 1-based output file indices
+    pagePartMap: Map<number, number[]>;
     spec: SplitModeSpec | null;
   } => {
     const emptyMap = new Map<number, number[]>();
@@ -188,7 +209,6 @@ export function SplitTool() {
       };
     }
 
-    // Burst / Extract Pages
     if (burstMode === 'all') {
       for (let p0 = 0; p0 < totalPages; p0++) addPart(p0, p0 + 1);
       return {
@@ -207,7 +227,7 @@ export function SplitTool() {
     if (sortedSelected.length === 0) {
       return {
         valid: false,
-        error: 'Click one or more pages below to extract.',
+        error: 'Click one or more pages on the right to extract.',
         fileCount: 0,
         pagePartMap: emptyMap,
         spec: null,
@@ -235,10 +255,31 @@ export function SplitTool() {
     selectedPages1Based,
   ]);
 
-  // Default subfolder hygiene toggle to true whenever >3 files are produced
   useEffect(() => {
     setCreateSubfolder(splitPlan.fileCount > 3);
   }, [splitPlan.fileCount]);
+
+  const handleToggleBurstPage = (e: React.MouseEvent, p1: number) => {
+    if (e.shiftKey && lastClickedPage1 !== null) {
+      const start = Math.min(lastClickedPage1, p1);
+      const end = Math.max(lastClickedPage1, p1);
+      setSelectedPages1Based((prev) => {
+        const next = new Set(prev);
+        for (let p = start; p <= end; p++) next.add(p);
+        return next;
+      });
+      setLastClickedPage1(p1);
+      return;
+    }
+
+    setSelectedPages1Based((prev) => {
+      const next = new Set(prev);
+      if (next.has(p1)) next.delete(p1);
+      else next.add(p1);
+      return next;
+    });
+    setLastClickedPage1(p1);
+  };
 
   const handleExecuteSplit = async () => {
     if (!docInfo || !splitPlan.valid || !splitPlan.spec) return;
@@ -327,6 +368,7 @@ export function SplitTool() {
       <SaveSuccessBanner
         outcome={singleOutcome}
         multiSummary={multiSummary}
+        currentTool="split"
         onDismiss={() => {
           setSingleOutcome(null);
           setMultiSummary(null);
@@ -339,8 +381,16 @@ export function SplitTool() {
 
       {!docInfo ? (
         <div
+          role="button"
+          tabIndex={0}
           onClick={handlePickPdf}
-          className="p-14 rounded-2xl border-2 border-dashed border-slate-300 dark:border-zinc-800 bg-white/60 dark:bg-zinc-900/40 hover:border-orange-500/60 text-center cursor-pointer transition-colors"
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              void handlePickPdf();
+            }
+          }}
+          className="p-14 rounded-2xl border-2 border-dashed border-slate-300 dark:border-zinc-800 bg-white/60 dark:bg-zinc-900/40 hover:border-orange-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500/60 text-center cursor-pointer transition-colors"
         >
           <Scissors className="w-9 h-9 text-orange-500 mx-auto mb-3" />
           <p className="text-sm font-semibold text-slate-800 dark:text-zinc-200">
@@ -356,203 +406,316 @@ export function SplitTool() {
       ) : (
         <>
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
-            {/* Left Configuration Card (pinned on desktop while scrolling page previews) */}
+            {/* Left Configuration Card */}
             <div className="lg:sticky lg:top-6 p-5 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 space-y-4">
-            <div>
-              <p className="text-xs font-semibold text-slate-900 dark:text-zinc-100 truncate">
-                {docInfo.fileName}
-              </p>
-              <p className="text-[11px] text-slate-500 dark:text-zinc-400">
-                {totalPages} page{totalPages === 1 ? '' : 's'}
-              </p>
-            </div>
+              <div>
+                <p className="text-xs font-semibold text-slate-900 dark:text-zinc-100 truncate">
+                  {docInfo.fileName}
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                  {totalPages} page{totalPages === 1 ? '' : 's'}
+                </p>
+              </div>
 
-            {/* Split Mode Tabs */}
-            <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-slate-100 dark:bg-zinc-950 text-xs">
-              {(
-                [
-                  ['customRanges', 'Ranges'],
-                  ['fixedInterval', 'Every N Pages'],
-                  ['burstPages', 'Separate Pages'],
-                ] as const
-              ).map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setTab(id)}
-                  className={`py-1.5 rounded-md font-medium transition-colors ${
-                    tab === id
-                      ? 'bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-2xs'
-                      : 'text-slate-500 dark:text-zinc-400'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+              {/* Split Mode Tabs */}
+              <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-slate-100 dark:bg-zinc-950 text-xs">
+                {(
+                  [
+                    ['customRanges', 'Ranges'],
+                    ['fixedInterval', 'Every N Pages'],
+                    ['burstPages', 'Separate Pages'],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setTab(id)}
+                    className={`py-1.5 rounded-md font-medium transition-colors ${
+                      tab === id
+                        ? 'bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-2xs'
+                        : 'text-slate-500 dark:text-zinc-400'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
 
-            {tab === 'customRanges' && (
-              <div className="space-y-3 text-xs">
-                <div>
-                  <label className="block font-medium text-slate-700 dark:text-zinc-300 mb-1">
-                    Page Ranges (1–{totalPages})
+              {tab === 'customRanges' && (
+                <div className="space-y-3 text-xs">
+                  <div>
+                    <label className="block font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                      Page Ranges (1–{totalPages})
+                    </label>
+                    <input
+                      type="text"
+                      value={rangeExpr}
+                      onChange={(e) => setRangeExpr(e.target.value)}
+                      placeholder="e.g. 1-3, 5, 8-12"
+                      className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 focus:outline-none focus:border-rose-500"
+                    />
+                  </div>
+                  {totalPages > 1 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => applyRangePreset('half')}
+                        className="px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-orange-500/15 hover:text-orange-700 dark:hover:text-orange-300 text-slate-600 dark:text-zinc-300"
+                      >
+                        Split in half
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyRangePreset('odd')}
+                        className="px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-orange-500/15 hover:text-orange-700 dark:hover:text-orange-300 text-slate-600 dark:text-zinc-300"
+                      >
+                        Odd pages
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyRangePreset('even')}
+                        className="px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-orange-500/15 hover:text-orange-700 dark:hover:text-orange-300 text-slate-600 dark:text-zinc-300"
+                      >
+                        Even pages
+                      </button>
+                    </div>
+                  )}
+                  <label className="flex items-center gap-2 text-slate-600 dark:text-zinc-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={mergeRangesIntoOne}
+                      onChange={(e) => setMergeRangesIntoOne(e.target.checked)}
+                      className="rounded accent-rose-600"
+                    />
+                    <span>Merge all selected ranges into 1 PDF file</span>
+                  </label>
+                </div>
+              )}
+
+              {tab === 'fixedInterval' && (
+                <div className="space-y-2 text-xs">
+                  <label className="block font-medium text-slate-700 dark:text-zinc-300">
+                    Split every N pages
                   </label>
                   <input
-                    type="text"
-                    value={rangeExpr}
-                    onChange={(e) => setRangeExpr(e.target.value)}
-                    placeholder="e.g. 1-3, 5, 8-12"
+                    type="number"
+                    min={1}
+                    max={Math.max(1, totalPages)}
+                    value={intervalInput}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setIntervalInput(raw);
+                      const parsed = parseInt(raw, 10);
+                      if (Number.isInteger(parsed) && parsed >= 1) {
+                        setIntervalN(Math.min(Math.max(1, totalPages), parsed));
+                      }
+                    }}
+                    onBlur={() => {
+                      const parsed = parseInt(intervalInput, 10);
+                      const clamped =
+                        Number.isInteger(parsed) && parsed >= 1
+                          ? Math.min(Math.max(1, totalPages), parsed)
+                          : intervalN;
+                      setIntervalN(clamped);
+                      setIntervalInput(String(clamped));
+                    }}
                     className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 focus:outline-none focus:border-rose-500"
                   />
                 </div>
-                <label className="flex items-center gap-2 text-slate-600 dark:text-zinc-300 cursor-pointer">
+              )}
+
+              {tab === 'burstPages' && (
+                <div className="space-y-2.5 text-xs">
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="radio"
+                      checked={burstMode === 'all'}
+                      onChange={() => setBurstMode('all')}
+                      className="accent-rose-600"
+                    />
+                    <span>Extract every page into separate 1-page PDFs</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="radio"
+                      checked={burstMode === 'selected'}
+                      onChange={() => setBurstMode('selected')}
+                      className="accent-rose-600"
+                    />
+                    <span>Select individual pages on the right (Shift+Click for ranges)</span>
+                  </label>
+
+                  {burstMode === 'selected' && totalPages > 0 && (
+                    <div className="pt-1 flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedPages1Based(
+                            new Set(
+                              Array.from({ length: totalPages }, (_, i) => i + 1)
+                            )
+                          )
+                        }
+                        className="px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200"
+                      >
+                        Select All
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedPages1Based((prev) => {
+                            const next = new Set<number>();
+                            for (let p = 1; p <= totalPages; p++) {
+                              if (!prev.has(p)) next.add(p);
+                            }
+                            return next;
+                          })
+                        }
+                        className="px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200"
+                      >
+                        Invert
+                      </button>
+                      <button
+                        type="button"
+                        disabled={selectedPages1Based.size === 0}
+                        onClick={() => {
+                          setSelectedPages1Based(new Set());
+                          setLastClickedPage1(null);
+                        }}
+                        className="px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 disabled:opacity-40"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {splitPlan.fileCount > 1 && (
+                <label className="pt-2 border-t border-slate-200 dark:border-zinc-800 flex items-start gap-2 text-xs text-slate-600 dark:text-zinc-300 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={mergeRangesIntoOne}
-                    onChange={(e) => setMergeRangesIntoOne(e.target.checked)}
-                    className="rounded accent-rose-600"
+                    checked={createSubfolder}
+                    onChange={(e) => setCreateSubfolder(e.target.checked)}
+                    className="mt-0.5 rounded accent-rose-600"
                   />
-                  <span>Merge all selected ranges into 1 PDF file</span>
+                  <span>
+                    Place files in a dedicated{' '}
+                    <code className="text-[11px] px-1 rounded bg-slate-100 dark:bg-zinc-800">
+                      {docInfo.fileName.replace(/\.pdf$/i, '')}_split
+                    </code>{' '}
+                    subfolder
+                  </span>
                 </label>
-              </div>
-            )}
+              )}
 
-            {tab === 'fixedInterval' && (
-              <div className="space-y-2 text-xs">
-                <label className="block font-medium text-slate-700 dark:text-zinc-300">
-                  Split every N pages
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={Math.max(1, totalPages)}
-                  value={intervalN}
-                  onChange={(e) => setIntervalN(Number(e.target.value))}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 focus:outline-none focus:border-rose-500"
-                />
-              </div>
-            )}
+              {splitPlan.error && (
+                <p className="text-xs text-rose-600 dark:text-rose-400">
+                  {splitPlan.error}
+                </p>
+              )}
 
-            {tab === 'burstPages' && (
-              <div className="space-y-2 text-xs">
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="radio"
-                    checked={burstMode === 'all'}
-                    onChange={() => setBurstMode('all')}
-                    className="accent-rose-600"
-                  />
-                  <span>Extract every page into separate 1-page PDFs</span>
-                </label>
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="radio"
-                    checked={burstMode === 'selected'}
-                    onChange={() => setBurstMode('selected')}
-                    className="accent-rose-600"
-                  />
-                  <span>Click pages on the right to extract individually</span>
-                </label>
-              </div>
-            )}
-
-            {splitPlan.fileCount > 1 && (
-              <label className="pt-2 border-t border-slate-200 dark:border-zinc-800 flex items-start gap-2 text-xs text-slate-600 dark:text-zinc-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={createSubfolder}
-                  onChange={(e) => setCreateSubfolder(e.target.checked)}
-                  className="mt-0.5 rounded accent-rose-600"
-                />
+              <button
+                type="button"
+                disabled={!splitPlan.valid || saving}
+                onClick={handleExecuteSplit}
+                className="w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 disabled:opacity-45 text-white shadow-xs transition-colors"
+              >
+                <FolderOutput className="w-4 h-4" />
                 <span>
-                  Place files in a dedicated{' '}
-                  <code className="text-[11px] px-1 rounded bg-slate-100 dark:bg-zinc-800">
-                    {docInfo.fileName.replace(/\.pdf$/i, '')}_split
-                  </code>{' '}
-                  subfolder
+                  {saving
+                    ? 'Splitting...'
+                    : splitPlan.fileCount <= 1
+                      ? 'Extract & Save PDF...'
+                      : `Split into ${splitPlan.fileCount} PDFs...`}
                 </span>
-              </label>
-            )}
+              </button>
+            </div>
 
-            {splitPlan.error && (
-              <p className="text-xs text-rose-600 dark:text-rose-400">
-                {splitPlan.error}
-              </p>
-            )}
+            {/* Right Live Page Slice Preview Grid */}
+            <div className="lg:col-span-2 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
+              {docInfo.pages.map((p) => {
+                const p1 = p.pageIndex + 1;
+                const parts = splitPlan.pagePartMap.get(p.pageIndex) ?? [];
+                const included = parts.length > 0;
+                const clickable =
+                  tab === 'burstPages' && burstMode === 'selected';
+                const isSelectedTile = selectedPages1Based.has(p1);
 
-            <button
-              type="button"
-              disabled={!splitPlan.valid || saving}
-              onClick={handleExecuteSplit}
-              className="w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 disabled:opacity-45 text-white shadow-xs transition-colors"
-            >
-              <FolderOutput className="w-4 h-4" />
-              <span>
-                {saving
-                  ? 'Splitting...'
-                  : splitPlan.fileCount <= 1
-                    ? 'Extract & Save PDF...'
-                    : `Split into ${splitPlan.fileCount} PDFs...`}
-              </span>
-            </button>
-          </div>
-
-          {/* Right Live Page Slice Preview Grid */}
-          <div className="lg:col-span-2 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
-            {docInfo.pages.map((p) => {
-              const p1 = p.pageIndex + 1;
-              const parts = splitPlan.pagePartMap.get(p.pageIndex) ?? [];
-              const included = parts.length > 0;
-              const clickable = tab === 'burstPages' && burstMode === 'selected';
-
-              return (
-                <div
-                  key={p.pageIndex}
-                  onClick={() => {
-                    if (!clickable) return;
-                    setSelectedPages1Based((prev) => {
-                      const next = new Set(prev);
-                      if (next.has(p1)) next.delete(p1);
-                      else next.add(p1);
-                      return next;
-                    });
-                  }}
-                  className={`p-2.5 rounded-xl border transition-all ${
-                    clickable ? 'cursor-pointer' : ''
-                  } ${
-                    included
-                      ? 'bg-white dark:bg-zinc-900 border-orange-500/60 shadow-2xs'
-                      : 'bg-slate-100/60 dark:bg-zinc-900/40 border-slate-200 dark:border-zinc-800 opacity-55'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-1 mb-1.5">
-                    <span className="text-[11px] font-semibold text-slate-700 dark:text-zinc-300 tabular-nums">
-                      Page {p1}
-                    </span>
-                    {parts.length > 0 && (
-                      <span
-                        className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                          PART_COLORS[(parts[0] - 1) % PART_COLORS.length]
-                        }`}
-                      >
-                        {parts.length === 1
-                          ? `File ${parts[0]}`
-                          : `${parts.length} files`}
+                return (
+                  <div
+                    key={p.pageIndex}
+                    role={clickable ? 'checkbox' : undefined}
+                    aria-checked={clickable ? isSelectedTile : undefined}
+                    tabIndex={clickable ? 0 : undefined}
+                    onClick={(e) => {
+                      if (!clickable) return;
+                      handleToggleBurstPage(e, p1);
+                    }}
+                    onKeyDown={(e) => {
+                      if (!clickable) return;
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setSelectedPages1Based((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(p1)) next.delete(p1);
+                          else next.add(p1);
+                          return next;
+                        });
+                      }
+                    }}
+                    className={`p-2.5 rounded-xl border transition-all select-none ${
+                      clickable
+                        ? 'cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500/60'
+                        : ''
+                    } ${
+                      included
+                        ? 'bg-white dark:bg-zinc-900 border-orange-500/60 shadow-2xs'
+                        : 'bg-slate-100/60 dark:bg-zinc-900/40 border-slate-200 dark:border-zinc-800 opacity-55'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1 mb-1.5">
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-zinc-300 tabular-nums">
+                        {clickable && (
+                          <span
+                            aria-hidden="true"
+                            className={`w-4 h-4 rounded flex items-center justify-center border transition-colors ${
+                              isSelectedTile
+                                ? 'bg-orange-500 border-orange-500 text-white'
+                                : 'bg-white dark:bg-zinc-900 border-slate-300 dark:border-zinc-600'
+                            }`}
+                          >
+                            {isSelectedTile && (
+                              <Check className="w-2.5 h-2.5 stroke-[3]" />
+                            )}
+                          </span>
+                        )}
+                        Page {p1}
                       </span>
-                    )}
+                      {parts.length > 0 && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                            PART_COLORS[(parts[0] - 1) % PART_COLORS.length]
+                          }`}
+                        >
+                          {parts.length === 1
+                            ? `File ${parts[0]}`
+                            : `${parts.length} files`}
+                        </span>
+                      )}
+                    </div>
+                    <LazyPageThumbnail
+                      docPath={docInfo.path}
+                      password={password}
+                      pageIndex={p.pageIndex}
+                    />
                   </div>
-                  <LazyPageThumbnail
-                    docPath={docInfo.path}
-                    password={password}
-                    pageIndex={p.pageIndex}
-                  />
-                </div>
-              );
-            })}
+                );
+              })}
             </div>
           </div>
 
-          {/* Sticky bottom action bar on narrower windows where the left panel stacks above the grid */}
+          {/* Sticky bottom action bar on narrower windows */}
           <div className="lg:hidden sticky bottom-4 z-20 mt-6 p-4 rounded-xl bg-white/95 dark:bg-zinc-900/95 backdrop-blur-sm border border-slate-200 dark:border-zinc-800 shadow-lg flex items-center justify-between gap-3">
             <div className="text-xs text-slate-600 dark:text-zinc-300 truncate">
               <span className="font-semibold text-slate-900 dark:text-zinc-100">

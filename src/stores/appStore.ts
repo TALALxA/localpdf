@@ -36,6 +36,16 @@ function isSameOrChildPath(candidate: string, root: string): boolean {
 
 let viewerOpenSeq = 0;
 
+export interface UnsavedWorkState {
+  source: 'edit' | 'organize' | 'viewer';
+  summary: string;
+}
+
+export interface PendingUnsavedAction {
+  confirmLabel: string;
+  run: () => void;
+}
+
 interface AppState {
   initialized: boolean;
   theme: ThemePreference;
@@ -48,6 +58,10 @@ interface AppState {
   linkedFolders: string[];
   searchQuery: string;
   libraryRefreshTick: number;
+
+  // Unsaved-changes guard shared across Edit PDF, Organize Pages, and Viewer forms
+  unsavedWork: UnsavedWorkState | null;
+  pendingUnsavedAction: PendingUnsavedAction | null;
 
   // Viewer state (session password stays strictly in memory and resets on document change)
   viewerDoc: PdfDocumentInfo | null;
@@ -63,6 +77,11 @@ interface AppState {
   initialize: () => Promise<void>;
   setTheme: (theme: ThemePreference) => Promise<void>;
   toggleSidebar: () => void;
+  setSidebarCollapsed: (collapsed: boolean) => void;
+  setUnsavedWork: (work: UnsavedWorkState | null) => void;
+  requestGuardedAction: (action: () => void, confirmLabel?: string) => void;
+  confirmPendingUnsavedAction: () => void;
+  cancelPendingUnsavedAction: () => void;
   navigate: (view: NavView, folder?: string | null) => void;
   openTool: (tool: ToolId, paths?: string[], password?: string) => void;
   setSearchQuery: (q: string) => void;
@@ -89,6 +108,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   linkedFolders: [],
   searchQuery: '',
   libraryRefreshTick: 0,
+
+  unsavedWork: null,
+  pendingUnsavedAction: null,
 
   viewerDoc: null,
   viewerLoading: false,
@@ -129,36 +151,98 @@ export const useAppStore = create<AppState>((set, get) => ({
   toggleSidebar: () =>
     set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
 
-  navigate: (view, folder = null) =>
-    set((state) => ({
-      activeView: view,
-      previousNonSearchView:
-        view !== 'search' ? view : state.previousNonSearchView,
-      selectedFolder: folder ?? (view === 'folder' ? state.selectedFolder : null),
-      activeTool: view === 'tool' ? state.activeTool : null,
-      ...(view !== 'search' ? { searchQuery: '' } : {}),
-      ...(view !== 'viewer' ? { viewerPasswordMemory: undefined } : {}),
-      ...(view !== 'tool' ? { queuedToolPassword: undefined } : {}),
-    })),
+  setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
 
-  openTool: (tool, paths, password) =>
-    set(() => ({
-      activeView: 'tool',
-      previousNonSearchView: 'tool',
-      activeTool: tool,
-      viewerPasswordMemory: undefined,
-      queuedToolPaths: paths && paths.length > 0 ? paths : [],
-      queuedToolPassword: paths && paths.length > 0 ? password : undefined,
-    })),
+  setUnsavedWork: (unsavedWork) => set({ unsavedWork }),
 
-  setSearchQuery: (q) =>
-    set((state) => {
-      const trimmed = q.trim();
+  requestGuardedAction: (action, confirmLabel = 'Discard & Leave') => {
+    if (get().unsavedWork) {
+      set({ pendingUnsavedAction: { confirmLabel, run: action } });
+    } else {
+      action();
+    }
+  },
+
+  confirmPendingUnsavedAction: () => {
+    const pending = get().pendingUnsavedAction;
+    set({ unsavedWork: null, pendingUnsavedAction: null });
+    pending?.run();
+  },
+
+  cancelPendingUnsavedAction: () => set({ pendingUnsavedAction: null }),
+
+  navigate: (view, folder = null) => {
+    const state = get();
+    const isSameView =
+      state.activeView === view &&
+      (view !== 'folder' || folder === null || state.selectedFolder === folder);
+    const execute = () =>
+      set((cur) => ({
+        unsavedWork: null,
+        activeView: view,
+        previousNonSearchView:
+          view !== 'search' ? view : cur.previousNonSearchView,
+        selectedFolder: folder ?? (view === 'folder' ? cur.selectedFolder : null),
+        activeTool: view === 'tool' ? cur.activeTool : null,
+        ...(view !== 'search' ? { searchQuery: '' } : {}),
+        ...(view !== 'viewer' ? { viewerPasswordMemory: undefined } : {}),
+        ...(view !== 'tool' ? { queuedToolPassword: undefined } : {}),
+      }));
+
+    if (!isSameView && state.unsavedWork) {
+      set({
+        pendingUnsavedAction: {
+          confirmLabel: 'Discard & Leave',
+          run: execute,
+        },
+      });
+      return;
+    }
+    execute();
+  },
+
+  openTool: (tool, paths, password) => {
+    const execute = () =>
+      set(() => ({
+        unsavedWork: null,
+        activeView: 'tool',
+        previousNonSearchView: 'tool',
+        activeTool: tool,
+        viewerPasswordMemory: undefined,
+        queuedToolPaths: paths && paths.length > 0 ? paths : [],
+        queuedToolPassword: paths && paths.length > 0 ? password : undefined,
+      }));
+
+    if (get().unsavedWork) {
+      set({
+        pendingUnsavedAction: {
+          confirmLabel: 'Discard & Switch',
+          run: execute,
+        },
+      });
+      return;
+    }
+    execute();
+  },
+
+  setSearchQuery: (q) => {
+    const state = get();
+    const trimmed = q.trim();
+    if (trimmed.length > 0 && state.unsavedWork && state.activeView !== 'search') {
+      set({
+        pendingUnsavedAction: {
+          confirmLabel: 'Discard & Search',
+          run: () => get().setSearchQuery(q),
+        },
+      });
+      return;
+    }
+    set((cur) => {
       if (trimmed.length > 0) {
         const prev =
-          state.activeView === 'search'
-            ? state.previousNonSearchView
-            : state.activeView;
+          cur.activeView === 'search'
+            ? cur.previousNonSearchView
+            : cur.activeView;
         return {
           searchQuery: q,
           activeView: 'search',
@@ -168,11 +252,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       return {
         searchQuery: q,
         activeView:
-          state.activeView === 'search'
-            ? state.previousNonSearchView
-            : state.activeView,
+          cur.activeView === 'search'
+            ? cur.previousNonSearchView
+            : cur.activeView,
       };
-    }),
+    });
+  },
 
   bumpLibraryRefresh: () =>
     set((state) => ({ libraryRefreshTick: state.libraryRefreshTick + 1 })),
@@ -202,18 +287,37 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   openPdfInViewer: async (path, opts) => {
+    const state = get();
+    const isSameViewerUnlock =
+      state.activeView === 'viewer' &&
+      state.viewerDoc?.path.toLowerCase() === path.toLowerCase() &&
+      state.viewerDoc?.needsPassword;
+
+    if (state.unsavedWork && !isSameViewerUnlock) {
+      set({
+        pendingUnsavedAction: {
+          confirmLabel: 'Discard & Open PDF',
+          run: () => {
+            void get().openPdfInViewer(path, opts);
+          },
+        },
+      });
+      return;
+    }
+
     const seq = ++viewerOpenSeq;
     const targetPage = Math.max(0, opts?.initialPage ?? 0);
     const targetSearch = opts?.initialSearch ?? '';
-    set((state) => {
+    set((cur) => {
       const nextPreViewer =
-        state.activeView !== 'viewer' && state.activeView !== 'search'
-          ? state.activeView
-          : state.activeView === 'search' &&
-              state.previousNonSearchView !== 'viewer'
-            ? state.previousNonSearchView
-            : state.preViewerView;
+        cur.activeView !== 'viewer' && cur.activeView !== 'search'
+          ? cur.activeView
+          : cur.activeView === 'search' &&
+              cur.previousNonSearchView !== 'viewer'
+            ? cur.previousNonSearchView
+            : cur.preViewerView;
       return {
+        unsavedWork: null,
         viewerLoading: true,
         activeView: 'viewer',
         preViewerView: nextPreViewer,
@@ -256,17 +360,29 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   handleDroppedPdfs: async (paths) => {
     if (paths.length === 0) return;
-    const { activeView, activeTool } = get();
+    const { activeView, activeTool, unsavedWork } = get();
     if (activeView === 'tool' && activeTool) {
       if (
         activeTool === 'split' ||
         activeTool === 'organize' ||
         activeTool === 'edit'
       ) {
-        set({
-          queuedToolPaths: [paths[0]],
-          queuedToolPassword: undefined,
-        });
+        const replaceTarget = () =>
+          set({
+            unsavedWork: null,
+            queuedToolPaths: [paths[0]],
+            queuedToolPassword: undefined,
+          });
+        if (unsavedWork) {
+          set({
+            pendingUnsavedAction: {
+              confirmLabel: 'Discard & Switch PDF',
+              run: replaceTarget,
+            },
+          });
+        } else {
+          replaceTarget();
+        }
       } else {
         set((state) => ({
           queuedToolPaths: Array.from(
@@ -278,12 +394,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       return;
     }
     if (paths.length > 1) {
-      set({
-        activeView: 'tool',
-        activeTool: 'merge',
-        queuedToolPaths: paths,
-        queuedToolPassword: undefined,
-      });
+      get().openTool('merge', paths);
       return;
     }
     await get().openPdfInViewer(paths[0]);

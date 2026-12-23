@@ -135,6 +135,7 @@ pub fn run() {
             commands::list_saved_signatures_cmd,
             commands::save_signature_data_url_cmd,
             commands::import_and_clean_signature_image_cmd,
+            commands::rename_saved_signature_cmd,
             commands::delete_saved_signature_cmd,
             commands::read_local_image_data_url_cmd,
             commands::commit_pdf_edits_cmd,

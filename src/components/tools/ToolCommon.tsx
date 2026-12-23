@@ -3,16 +3,20 @@ import {
   CheckCircle2,
   ExternalLink,
   Eye,
+  FileDown,
+  FilePenLine,
   KeyRound,
+  LayoutPanelTop,
   Lock,
   ShieldAlert,
   X,
 } from 'lucide-react';
 import { formatFileSize } from '../../lib/format';
 import { revealInExplorer } from '../../lib/ipc';
-import type { SafeSaveError, SafeSaveOutcome } from '../../lib/types';
+import type { SafeSaveError, SafeSaveOutcome, ToolId } from '../../lib/types';
 import { useAppStore } from '../../stores/appStore';
 import { LazyPdfThumbnail } from '../common/LazyPdfThumbnail';
+import { ConfirmModal } from '../common/Modal';
 
 /**
  * Client-side 1-based page range validator/parser mirroring Rust's `parse_page_ranges`.
@@ -186,6 +190,7 @@ export function InlinePasswordCard({
           <button
             type="button"
             onClick={onRemove}
+            aria-label="Remove file"
             className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200"
             title="Remove file"
           >
@@ -203,13 +208,16 @@ export function InlinePasswordCard({
 export function SaveSuccessBanner({
   outcome,
   multiSummary,
+  currentTool,
   onDismiss,
 }: {
   outcome?: SafeSaveOutcome | null;
   multiSummary?: { outputDir: string; count: number } | null;
+  currentTool?: ToolId;
   onDismiss: () => void;
 }) {
   const openPdfInViewer = useAppStore((s) => s.openPdfInViewer);
+  const openTool = useAppStore((s) => s.openTool);
 
   if (!outcome && !multiSummary) return null;
 
@@ -244,7 +252,7 @@ export function SaveSuccessBanner({
         </div>
       </div>
 
-      <div className="flex items-center gap-2 shrink-0">
+      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
         {outcome && (
           <button
             type="button"
@@ -255,6 +263,39 @@ export function SaveSuccessBanner({
             <span>Open in Viewer</span>
           </button>
         )}
+        {outcome && currentTool !== 'edit' && (
+          <button
+            type="button"
+            onClick={() => openTool('edit', [outcome.savedPath])}
+            title="Edit saved PDF"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 hover:border-violet-500/60 text-violet-600 dark:text-violet-400"
+          >
+            <FilePenLine className="w-3.5 h-3.5" />
+            <span>Edit</span>
+          </button>
+        )}
+        {outcome && currentTool !== 'organize' && (
+          <button
+            type="button"
+            onClick={() => openTool('organize', [outcome.savedPath])}
+            title="Organize saved PDF pages"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 hover:border-sky-500/60 text-sky-600 dark:text-sky-400"
+          >
+            <LayoutPanelTop className="w-3.5 h-3.5" />
+            <span>Organize</span>
+          </button>
+        )}
+        {outcome && currentTool !== 'compress' && (
+          <button
+            type="button"
+            onClick={() => openTool('compress', [outcome.savedPath])}
+            title="Compress saved PDF"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 hover:border-emerald-500/60 text-emerald-600 dark:text-emerald-400"
+          >
+            <FileDown className="w-3.5 h-3.5" />
+            <span>Compress</span>
+          </button>
+        )}
         <button
           type="button"
           onClick={() =>
@@ -262,7 +303,7 @@ export function SaveSuccessBanner({
               outcome ? outcome.savedPath : (multiSummary?.outputDir ?? '')
             )
           }
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-200"
+          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-200"
         >
           <ExternalLink className="w-3.5 h-3.5" />
           <span>Show in Explorer</span>
@@ -270,6 +311,7 @@ export function SaveSuccessBanner({
         <button
           type="button"
           onClick={onDismiss}
+          aria-label="Dismiss save banner"
           className="p-1 text-slate-400 hover:text-slate-700"
         >
           <X className="w-4 h-4" />
@@ -332,6 +374,7 @@ export function SaveErrorBanner({
         <button
           type="button"
           onClick={onDismiss}
+          aria-label="Dismiss error banner"
           className="p-1 text-slate-400 hover:text-slate-700"
         >
           <X className="w-4 h-4" />
@@ -354,34 +397,19 @@ export function ReplaceOriginalConfirmModal({
   onCancel: () => void;
 }) {
   return (
-    <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[1px] flex items-center justify-center p-4">
-      <div className="w-full max-w-md p-6 rounded-2xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 shadow-xl">
-        <h3 className="text-base font-bold text-slate-900 dark:text-zinc-100">
-          Replace Original PDF?
-        </h3>
-        <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-zinc-300">
+    <ConfirmModal
+      title="Replace Original PDF?"
+      message={
+        <>
           This will replace <span className="font-semibold">{fileName}</span>{' '}
           with your updated version. The previous file will be moved to the{' '}
           <span className="font-semibold">Recycle Bin</span> so you can restore
           it if needed.
-        </p>
-        <div className="mt-5 flex items-center justify-end gap-2">
-          <button
-            type="button"
-            onClick={onCancel}
-            className="px-3.5 py-2 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-200"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            onClick={onConfirm}
-            className="px-4 py-2 rounded-lg text-xs font-medium bg-rose-600 hover:bg-rose-700 text-white"
-          >
-            Replace Original
-          </button>
-        </div>
-      </div>
-    </div>
+        </>
+      }
+      confirmLabel="Replace Original"
+      onConfirm={onConfirm}
+      onCancel={onCancel}
+    />
   );
 }

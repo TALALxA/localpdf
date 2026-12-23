@@ -214,6 +214,7 @@ export interface AddedTextBoxOp {
   colorHex: string;
   bold: boolean;
   italic: boolean;
+  align?: 'left' | 'center' | 'right' | null;
   coverBackgroundHex?: string | null;
 }
 

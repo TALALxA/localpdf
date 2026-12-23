@@ -4,7 +4,7 @@ import type { AnnotationItem, ResizeCorner } from './types';
 interface EditVectorOverlayProps {
   activePage: number;
   currentPageAnnotations: AnnotationItem[];
-  selectedItemId: string | null;
+  selectedIds: Set<string>;
   selectedAnnotationItem: AnnotationItem | undefined;
   draftInkPoints: [number, number][] | null;
   markupColor: string;
@@ -44,7 +44,7 @@ interface EditVectorOverlayProps {
 export function EditVectorOverlay({
   activePage,
   currentPageAnnotations,
-  selectedItemId,
+  selectedIds,
   selectedAnnotationItem,
   draftInkPoints,
   markupColor,
@@ -53,6 +53,7 @@ export function EditVectorOverlay({
   beginShapeGesture,
   beginItemGesture,
 }: EditVectorOverlayProps) {
+  const isSingleSelected = selectedIds.size === 1;
   return (
     <>
       {/* 1. Vector SVG Layer for Freehand Ink & Shapes */}
@@ -63,7 +64,7 @@ export function EditVectorOverlay({
         className="absolute inset-0 z-10 w-full h-full"
       >
         {currentPageAnnotations.map((ann) => {
-          const isSel = ann.id === selectedItemId;
+          const isSel = selectedIds.has(ann.id);
           if (ann.kind === 'freehandInk') {
             const d = ann.points
               .map(
@@ -288,8 +289,55 @@ export function EditVectorOverlay({
         )}
       </svg>
 
-      {/* Selection & Resize/Endpoint Handles for Selected Vector Shapes & Freehand Ink */}
-      {selectedAnnotationItem &&
+      {/* Multi-select outlines for selected shapes & ink when >1 item is selected */}
+      {selectedIds.size > 1 &&
+        currentPageAnnotations
+          .filter((ann) => selectedIds.has(ann.id) && ann.kind !== 'textMarkup')
+          .map((ann) => {
+            if (ann.kind === 'freehandInk') {
+              const { minX, minY, maxX, maxY } = getInkBounds(ann.points);
+              const pad = 0.008;
+              const left = Math.max(0, minX - pad);
+              const top = Math.max(0, minY - pad);
+              const width = Math.min(1 - left, maxX - minX + pad * 2);
+              const height = Math.min(1 - top, maxY - minY + pad * 2);
+              return (
+                <div
+                  key={`sel-${ann.id}`}
+                  style={{
+                    left: `${left * 100}%`,
+                    top: `${top * 100}%`,
+                    width: `${Math.max(0.02, width) * 100}%`,
+                    height: `${Math.max(0.02, height) * 100}%`,
+                  }}
+                  className="absolute z-20 border border-dashed border-rose-500 rounded pointer-events-none"
+                />
+              );
+            }
+            if (ann.kind === 'shape') {
+              const minX = Math.min(ann.startX, ann.endX);
+              const minY = Math.min(ann.startY, ann.endY);
+              const w = Math.max(0.015, Math.abs(ann.endX - ann.startX));
+              const h = Math.max(0.015, Math.abs(ann.endY - ann.startY));
+              return (
+                <div
+                  key={`sel-${ann.id}`}
+                  style={{
+                    left: `${minX * 100}%`,
+                    top: `${minY * 100}%`,
+                    width: `${w * 100}%`,
+                    height: `${h * 100}%`,
+                  }}
+                  className="absolute z-20 border border-dashed border-rose-500 pointer-events-none"
+                />
+              );
+            }
+            return null;
+          })}
+
+      {/* Selection & Resize/Endpoint Handles for Single Selected Vector Shapes & Freehand Ink */}
+      {isSingleSelected &&
+        selectedAnnotationItem &&
         selectedAnnotationItem.pageIndex === activePage &&
         selectedAnnotationItem.kind === 'freehandInk' &&
         (() => {
@@ -321,7 +369,8 @@ export function EditVectorOverlay({
           );
         })()}
 
-      {selectedAnnotationItem &&
+      {isSingleSelected &&
+        selectedAnnotationItem &&
         selectedAnnotationItem.pageIndex === activePage &&
         selectedAnnotationItem.kind === 'shape' &&
         (selectedAnnotationItem.shapeType === 'line' ||
@@ -413,7 +462,7 @@ export function EditVectorOverlay({
 
       {/* 2. Text Markup Annotations (Highlight, Underline, Strikethrough) */}
       {currentPageAnnotations.map((ann) => {
-        const isSel = ann.id === selectedItemId;
+        const isSel = selectedIds.has(ann.id);
         if (ann.kind === 'textMarkup') {
           return (
             <div
@@ -456,7 +505,7 @@ export function EditVectorOverlay({
                   className="w-full h-[2.5px] absolute top-1/2 -translate-y-1/2 pointer-events-none"
                 />
               )}
-              {isSel && (
+              {isSel && isSingleSelected && (
                 <CornerResizeHandles
                   small
                   onStartResize={(e, corner) =>

@@ -1,9 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
   ArrowLeft,
   Bold,
   CheckSquare,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
   Eraser,
   FilePenLine,
   FilePlus2,
@@ -12,6 +18,7 @@ import {
   ImagePlus,
   Italic,
   LayoutPanelLeft,
+  Maximize2,
   Minus,
   MousePointer,
   PenTool,
@@ -22,6 +29,7 @@ import {
   Trash2,
   Type,
   Undo2,
+  X,
 } from 'lucide-react';
 import {
   clearRecoveryDraft,
@@ -62,11 +70,18 @@ import { EditorThumbButton } from './edit/EditorThumbButton';
 import {
   computeCornerResize,
   CornerResizeHandles,
-  getInkBounds,
   makeId,
   measureImageDimensions,
   rotateDataUrl90Cw,
 } from './edit/geometry';
+import {
+  cloneClipboardOntoPage,
+  extractClipboardPayload,
+  findOverlaysInMarquee,
+  getFontCss,
+  translateSnapshotSelection,
+  type OverlayClipboardPayload,
+} from './edit/selectionOps';
 import {
   ALL_MARKUP_TOOLS,
   COLOR_PRESETS,
@@ -101,15 +116,12 @@ const INITIAL_HISTORY: EditorHistoryState = {
   savedRevision: 0,
 };
 
-// ============================================================================
-// Main EditTool Component
-// ============================================================================
-
 export function EditTool() {
   const queuedToolPaths = useAppStore((s) => s.queuedToolPaths);
   const queuedToolPassword = useAppStore((s) => s.queuedToolPassword);
   const navigate = useAppStore((s) => s.navigate);
   const openTool = useAppStore((s) => s.openTool);
+  const setUnsavedWork = useAppStore((s) => s.setUnsavedWork);
 
   const sourcePath = queuedToolPaths[0] ?? null;
 
@@ -132,6 +144,8 @@ export function EditTool() {
   // Page view & rendering state
   const [activePage, setActivePage] = useState(0);
   const [zoom, setZoom] = useState(1.15);
+  const [fitMode, setFitMode] = useState<'custom' | 'width' | 'page'>('custom');
+  const [canvasViewport, setCanvasViewport] = useState({ width: 820, height: 680 });
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [pageBitmapUrl, setPageBitmapUrl] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -153,17 +167,50 @@ export function EditTool() {
   const [strokeWidthPts, setStrokeWidthPts] = useState(2.2);
   const [defaultFontFamily, setDefaultFontFamily] = useState('sans');
   const [defaultFontSize, setDefaultFontSize] = useState(12);
+  const [defaultFontSizeInput, setDefaultFontSizeInput] = useState('12');
+  const [selectedFontSizeInput, setSelectedFontSizeInput] = useState('12');
 
-  // Selection & modals
-  const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
+  // Selection (single + multi-select), active text-edit target & modals
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [editingTextId, setEditingTextId] = useState<string | null>(null);
+  const [autoFocusTextId, setAutoFocusTextId] = useState<string | null>(null);
   const [sigModalOpen, setSigModalOpen] = useState(false);
   const [confirmReplaceOpen, setConfirmReplaceOpen] = useState(false);
 
-  // Undo / Redo snapshot stack with O(1) revision tracking (avoids 60Hz JSON.stringify during drag)
+  const blurActiveEditable = useCallback(() => {
+    const active = document.activeElement as HTMLElement | null;
+    if (
+      active &&
+      (active.tagName === 'INPUT' ||
+        active.tagName === 'TEXTAREA' ||
+        active.tagName === 'SELECT' ||
+        active.isContentEditable)
+    ) {
+      active.blur();
+    }
+  }, []);
+
+  const selectedItemId = useMemo(
+    () => (selectedIds.size === 1 ? Array.from(selectedIds)[0] : null),
+    [selectedIds]
+  );
+
+  const selectSingle = useCallback((id: string | null) => {
+    setSelectedIds(id ? new Set([id]) : new Set());
+  }, []);
+
+  // Clipboard ref for Ctrl+C / Ctrl+V / Ctrl+D
+  const clipboardRef = useRef<{
+    payload: OverlayClipboardPayload;
+    pasteCount: number;
+  } | null>(null);
+
+  // Undo / Redo snapshot stack with O(1) revision tracking
   const [history, setHistory] = useState<EditorHistoryState>(INITIAL_HISTORY);
   const { past, present, future } = history;
   const canvasScrollRef = useRef<HTMLDivElement | null>(null);
   const pageBitmapUrlRef = useRef<string | null>(null);
+  const textareaRefs = useRef<Map<string, HTMLTextAreaElement>>(new Map());
 
   // Crash recovery banner
   const [pendingRecovery, setPendingRecovery] =
@@ -174,9 +221,16 @@ export function EditTool() {
   const [saveOutcome, setSaveOutcome] = useState<SafeSaveOutcome | null>(null);
   const [saveError, setSaveError] = useState<SafeSaveError | null>(null);
 
-  // Interactive gesture tracking (drawing / dragging / resizing on page overlay)
+  // Interactive gesture tracking (drawing / marquee / dragging / resizing)
   const pageSurfaceRef = useRef<HTMLDivElement | null>(null);
+  const lastTextClickRef = useRef<{
+    id: string;
+    at: number;
+    x: number;
+    y: number;
+  } | null>(null);
   const [draftDragBox, setDraftDragBox] = useState<{
+    kind: 'create' | 'marquee';
     startX: number;
     startY: number;
     curX: number;
@@ -195,6 +249,9 @@ export function EditTool() {
       | 'shape'
       | 'freehandInk';
     itemId: string;
+    moveIds: Set<string>;
+    pointerId: number;
+    captured: boolean;
     startClientX: number;
     startClientY: number;
     origLeft: number;
@@ -205,12 +262,27 @@ export function EditTool() {
     origStartY?: number;
     origEndX?: number;
     origEndY?: number;
-    origPoints?: [number, number][];
     pushedUndo: boolean;
     preGestureSnapshot: EditorSnapshot;
   } | null>(null);
 
-  // Close Markup dropdown on outside click or Escape
+  // Measure canvas scroll container for Fit Width / Fit Page
+  useEffect(() => {
+    const el = canvasScrollRef.current;
+    if (!el) return;
+    const measure = () => {
+      setCanvasViewport({
+        width: Math.max(300, el.clientWidth - 48),
+        height: Math.max(300, el.clientHeight - 44),
+      });
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [sidebarOpen, sourcePath]);
+
+  // Close Markup dropdown on outside click
   useEffect(() => {
     if (!markupMenuOpen) return;
     const handlePointerDown = (e: MouseEvent) => {
@@ -221,18 +293,21 @@ export function EditTool() {
         setMarkupMenuOpen(false);
       }
     };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setMarkupMenuOpen(false);
-      }
-    };
     window.addEventListener('mousedown', handlePointerDown);
-    window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      window.removeEventListener('mousedown', handlePointerDown);
-      window.removeEventListener('keydown', handleKeyDown);
-    };
+    return () => window.removeEventListener('mousedown', handlePointerDown);
   }, [markupMenuOpen]);
+
+  // Auto-focus newly created or double-clicked Add Text / Cover & Text boxes
+  useEffect(() => {
+    if (!autoFocusTextId) return;
+    const ta = textareaRefs.current.get(autoFocusTextId);
+    if (ta) {
+      ta.focus();
+      const end = ta.value.length;
+      ta.setSelectionRange(end, end);
+      setAutoFocusTextId(null);
+    }
+  }, [autoFocusTextId, editingTextId, present.addedTexts]);
 
   // Commit a discrete state transition onto the Undo stack
   const lastCoalesceRef = useRef<{ key: string; at: number } | null>(null);
@@ -254,7 +329,7 @@ export function EditTool() {
     []
   );
 
-  // Coalesce rapid keystrokes in the same input field into a single Undo checkpoint
+  // Coalesce rapid edits (typing / arrow nudging) into a single Undo checkpoint
   const commitCoalescedSnapshot = useCallback(
     (groupKey: string, updater: (prev: EditorSnapshot) => EditorSnapshot) => {
       const now = performance.now();
@@ -311,29 +386,65 @@ export function EditTool() {
     });
   }, []);
 
-  // Bind non-passive wheel listener so Ctrl+Wheel zooms only the editor canvas, not WebView2 chrome
+  // Compute display dimensions of active page (accounting for Fit Width / Fit Page / Custom)
+  const activePageMeta = docInfo?.pages[activePage] ?? {
+    pageIndex: activePage,
+    widthPts: 595,
+    heightPts: 842,
+  };
+
+  const effectiveZoom = useMemo(() => {
+    if (fitMode === 'width') {
+      return Math.max(
+        0.4,
+        Math.min(2.6, canvasViewport.width / Math.max(1, activePageMeta.widthPts))
+      );
+    }
+    if (fitMode === 'page') {
+      return Math.max(
+        0.4,
+        Math.min(
+          2.6,
+          Math.min(
+            canvasViewport.width / Math.max(1, activePageMeta.widthPts),
+            canvasViewport.height / Math.max(1, activePageMeta.heightPts)
+          )
+        )
+      );
+    }
+    return zoom;
+  }, [fitMode, zoom, canvasViewport, activePageMeta.widthPts, activePageMeta.heightPts]);
+
+  const effectiveZoomRef = useRef(effectiveZoom);
+  effectiveZoomRef.current = effectiveZoom;
+
+  const adjustEditorZoom = useCallback((delta: number) => {
+    const next = Math.max(
+      0.5,
+      Math.min(2.6, Number((effectiveZoomRef.current + delta).toFixed(2)))
+    );
+    setFitMode('custom');
+    setZoom(next);
+  }, []);
+
+  const displayWidthPx = Math.round(activePageMeta.widthPts * effectiveZoom);
+  const displayHeightPx = Math.round(activePageMeta.heightPts * effectiveZoom);
+
+  // Bind non-passive wheel listener so Ctrl+Wheel zooms only the editor canvas
   useEffect(() => {
     const el = canvasScrollRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
       if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
-        setZoom((z) =>
-          Math.max(
-            0.55,
-            Math.min(
-              2.6,
-              Number((z + (e.deltaY < 0 ? 0.12 : -0.12)).toFixed(2))
-            )
-          )
-        );
+        adjustEditorZoom(e.deltaY < 0 ? 0.12 : -0.12);
       }
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [sourcePath]);
+  }, [sourcePath, adjustEditorZoom]);
 
-  // Clear in-progress drag/ink gestures if window loses focus or pointer capture is cancelled
+  // Clear in-progress gestures on blur or pointer cancel
   const cancelActivePointerGesture = useCallback(() => {
     itemGestureRef.current = null;
     setDraftDragBox(null);
@@ -345,13 +456,14 @@ export function EditTool() {
     return () => window.removeEventListener('blur', cancelActivePointerGesture);
   }, [cancelActivePointerGesture]);
 
-  // Load PDF metadata, form fields, and check for crash-recovery draft when sourcePath changes
+  // Load PDF metadata, form fields, overlays & crash-recovery draft
   useEffect(() => {
     if (!sourcePath) {
       setDocInfo(null);
       setFormFields([]);
       setHistory(INITIAL_HISTORY);
       setPendingRecovery(null);
+      setSelectedIds(new Set());
       return;
     }
 
@@ -409,7 +521,7 @@ export function EditTool() {
             formValues: initMap,
           };
 
-          setSelectedItemId(null);
+          setSelectedIds(new Set());
           setHistory({
             past: [],
             present: hydratedSnapshot,
@@ -419,7 +531,6 @@ export function EditTool() {
           });
           setMode('select');
 
-          // Check crash-recovery draft (never stored for encrypted PDFs)
           if (!info.isEncrypted) {
             const draft = await loadRecoveryDraft(sourcePath);
             if (!cancelled && draft) {
@@ -442,15 +553,6 @@ export function EditTool() {
       cancelled = true;
     };
   }, [sourcePath, passwordMemory, reloadNonce]);
-
-  // Compute display dimensions of active page
-  const activePageMeta = docInfo?.pages[activePage] ?? {
-    pageIndex: activePage,
-    widthPts: 595,
-    heightPts: 842,
-  };
-  const displayWidthPx = Math.round(activePageMeta.widthPts * zoom);
-  const displayHeightPx = Math.round(activePageMeta.heightPts * zoom);
 
   // Render crisp high-DPI bitmap of active page
   useEffect(() => {
@@ -505,7 +607,6 @@ export function EditTool() {
     reloadNonce,
   ]);
 
-  // Cleanup bitmap blob URL on unmount without mutating state
   useEffect(() => {
     return () => {
       if (pageBitmapUrlRef.current) {
@@ -516,6 +617,22 @@ export function EditTool() {
   }, []);
 
   const hasUnsavedChanges = history.revision !== history.savedRevision;
+
+  // Register unsaved edits with app-wide close/navigation guard
+  useEffect(() => {
+    if (hasUnsavedChanges && docInfo) {
+      setUnsavedWork({
+        source: 'edit',
+        summary: `You have unsaved edits in "${docInfo.fileName}". Leaving now will discard them.`,
+      });
+    } else {
+      setUnsavedWork(null);
+    }
+  }, [hasUnsavedChanges, docInfo, setUnsavedWork]);
+
+  useEffect(() => {
+    return () => setUnsavedWork(null);
+  }, [setUnsavedWork]);
 
   // Debounced crash-recovery auto-save (skipped automatically for encrypted PDFs)
   useEffect(() => {
@@ -534,11 +651,94 @@ export function EditTool() {
     return () => clearTimeout(timer);
   }, [sourcePath, docInfo, present, hasUnsavedChanges]);
 
-  // Global keyboard shortcuts: Ctrl+S (Save Copy), Ctrl+Z (Undo), Ctrl+Y / Ctrl+Shift+Z (Redo), Delete selected item
+  // Auto-remove empty transparent Add Text boxes once deselected (keep Cover & Text masks)
+  useEffect(() => {
+    const emptyUnselectedIds = present.addedTexts
+      .filter(
+        (t) =>
+          !t.coverBackgroundHex &&
+          t.text.trim().length === 0 &&
+          !selectedIds.has(t.id) &&
+          editingTextId !== t.id
+      )
+      .map((t) => t.id);
+
+    if (emptyUnselectedIds.length === 0) return;
+    const dropSet = new Set(emptyUnselectedIds);
+    setHistory((h) => ({
+      ...h,
+      present: {
+        ...h.present,
+        addedTexts: h.present.addedTexts.filter((t) => !dropSet.has(t.id)),
+      },
+    }));
+  }, [selectedIds, editingTextId, present.addedTexts]);
+
+  // Selected item lookups
+  const selectedTextItem = useMemo(
+    () =>
+      selectedItemId
+        ? present.addedTexts.find((t) => t.id === selectedItemId)
+        : undefined,
+    [present.addedTexts, selectedItemId]
+  );
+  const selectedImageItem = useMemo(
+    () =>
+      selectedItemId
+        ? present.addedImages.find((i) => i.id === selectedItemId)
+        : undefined,
+    [present.addedImages, selectedItemId]
+  );
+  const selectedAnnotationItem = useMemo(
+    () =>
+      selectedItemId
+        ? present.annotations.find((a) => a.id === selectedItemId)
+        : undefined,
+    [present.annotations, selectedItemId]
+  );
+
+  // Sync font-size draft string whenever selected text item changes
+  useEffect(() => {
+    if (selectedTextItem) {
+      setSelectedFontSizeInput(String(Math.round(selectedTextItem.fontSizePts)));
+    }
+  }, [selectedTextItem?.id, selectedTextItem?.fontSizePts]);
+
+  const deleteSelectedOverlays = useCallback(() => {
+    if (selectedIds.size === 0) return;
+    const toDelete = new Set(selectedIds);
+    setSelectedIds(new Set());
+    setEditingTextId(null);
+    commitSnapshot((prev) => ({
+      ...prev,
+      addedTexts: prev.addedTexts.filter((t) => !toDelete.has(t.id)),
+      addedImages: prev.addedImages.filter((i) => !toDelete.has(i.id)),
+      annotations: prev.annotations.filter((a) => !toDelete.has(a.id)),
+    }));
+  }, [selectedIds, commitSnapshot]);
+
+  const duplicateSelectedOverlays = useCallback(() => {
+    const payload = extractClipboardPayload(present, selectedIds);
+    if (!payload) return;
+    const dx = 14 / Math.max(1, activePageMeta.widthPts);
+    const dy = 14 / Math.max(1, activePageMeta.heightPts);
+    const cloned = cloneClipboardOntoPage(payload, activePage, dx, dy);
+    commitSnapshot((prev) => ({
+      ...prev,
+      addedTexts: [...prev.addedTexts, ...cloned.addedTexts],
+      addedImages: [...prev.addedImages, ...cloned.addedImages],
+      annotations: [...prev.annotations, ...cloned.annotations],
+    }));
+    setSelectedIds(cloned.newIds);
+  }, [present, selectedIds, activePage, activePageMeta.widthPts, activePageMeta.heightPts, commitSnapshot]);
+
+  // Global keyboard shortcuts inside Editor
   const saveAsCopyRef = useRef<() => Promise<void>>(async () => {});
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (sigModalOpen || confirmReplaceOpen) return;
+
       const target = e.target as HTMLElement | null;
       const inEditableField =
         target &&
@@ -553,41 +753,144 @@ export function EditTool() {
         return;
       }
 
-      if ((e.ctrlKey || e.metaKey) && !inEditableField) {
-        if (e.key.toLowerCase() === 'z' && !e.shiftKey) {
+      if (e.key === 'Escape') {
+        if (markupMenuOpen) {
           e.preventDefault();
-          handleUndo();
+          setMarkupMenuOpen(false);
           return;
         }
-        if (
-          e.key.toLowerCase() === 'y' ||
-          (e.key.toLowerCase() === 'z' && e.shiftKey)
-        ) {
+        if (inEditableField && target) {
           e.preventDefault();
-          handleRedo();
+          setEditingTextId(null);
+          target.blur();
+          return;
+        }
+        if (selectedIds.size > 0) {
+          e.preventDefault();
+          setEditingTextId(null);
+          setSelectedIds(new Set());
+          return;
+        }
+        if (mode !== 'select') {
+          e.preventDefault();
+          setMode('select');
           return;
         }
       }
 
+      if (inEditableField) return;
+
+      // Press Enter on a selected text box to start typing inside it
+      if (e.key === 'Enter' && selectedTextItem && !editingTextId) {
+        e.preventDefault();
+        setEditingTextId(selectedTextItem.id);
+        setAutoFocusTextId(selectedTextItem.id);
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey) {
+        const k = e.key.toLowerCase();
+        if (k === 'z' && !e.shiftKey) {
+          e.preventDefault();
+          handleUndo();
+          return;
+        }
+        if (k === 'y' || (k === 'z' && e.shiftKey)) {
+          e.preventDefault();
+          handleRedo();
+          return;
+        }
+        if (k === 'c' && selectedIds.size > 0) {
+          const payload = extractClipboardPayload(present, selectedIds);
+          if (payload) {
+            e.preventDefault();
+            clipboardRef.current = { payload, pasteCount: 0 };
+          }
+          return;
+        }
+        if (k === 'v' && clipboardRef.current) {
+          e.preventDefault();
+          clipboardRef.current.pasteCount += 1;
+          const mult = clipboardRef.current.pasteCount;
+          const dx = (14 * mult) / Math.max(1, activePageMeta.widthPts);
+          const dy = (14 * mult) / Math.max(1, activePageMeta.heightPts);
+          const cloned = cloneClipboardOntoPage(
+            clipboardRef.current.payload,
+            activePage,
+            dx,
+            dy
+          );
+          commitSnapshot((prev) => ({
+            ...prev,
+            addedTexts: [...prev.addedTexts, ...cloned.addedTexts],
+            addedImages: [...prev.addedImages, ...cloned.addedImages],
+            annotations: [...prev.annotations, ...cloned.annotations],
+          }));
+          setSelectedIds(cloned.newIds);
+          return;
+        }
+        if (k === 'd' && selectedIds.size > 0) {
+          e.preventDefault();
+          duplicateSelectedOverlays();
+          return;
+        }
+      }
+
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedIds.size > 0) {
+        e.preventDefault();
+        deleteSelectedOverlays();
+        return;
+      }
+
+      // Arrow-key nudging (1pt default, 10pt with Shift)
       if (
-        (e.key === 'Delete' || e.key === 'Backspace') &&
-        !inEditableField &&
-        selectedItemId
+        selectedIds.size > 0 &&
+        (e.key === 'ArrowUp' ||
+          e.key === 'ArrowDown' ||
+          e.key === 'ArrowLeft' ||
+          e.key === 'ArrowRight')
       ) {
         e.preventDefault();
-        const idToDelete = selectedItemId;
-        setSelectedItemId(null);
-        commitSnapshot((prev) => ({
-          ...prev,
-          addedTexts: prev.addedTexts.filter((t) => t.id !== idToDelete),
-          addedImages: prev.addedImages.filter((i) => i.id !== idToDelete),
-          annotations: prev.annotations.filter((a) => a.id !== idToDelete),
-        }));
+        const stepPts = e.shiftKey ? 10 : 1;
+        const dx =
+          e.key === 'ArrowLeft'
+            ? -stepPts / Math.max(1, activePageMeta.widthPts)
+            : e.key === 'ArrowRight'
+              ? stepPts / Math.max(1, activePageMeta.widthPts)
+              : 0;
+        const dy =
+          e.key === 'ArrowUp'
+            ? -stepPts / Math.max(1, activePageMeta.heightPts)
+            : e.key === 'ArrowDown'
+              ? stepPts / Math.max(1, activePageMeta.heightPts)
+              : 0;
+        const idsSnapshot = new Set(selectedIds);
+        commitCoalescedSnapshot(`nudge_${Array.from(idsSnapshot).sort().join(',')}`, (prev) =>
+          translateSnapshotSelection(prev, idsSnapshot, dx, dy)
+        );
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleUndo, handleRedo, selectedItemId, commitSnapshot]);
+  }, [
+    sigModalOpen,
+    confirmReplaceOpen,
+    markupMenuOpen,
+    selectedIds,
+    selectedTextItem,
+    editingTextId,
+    mode,
+    present,
+    activePage,
+    activePageMeta.widthPts,
+    activePageMeta.heightPts,
+    handleUndo,
+    handleRedo,
+    commitSnapshot,
+    commitCoalescedSnapshot,
+    deleteSelectedOverlays,
+    duplicateSelectedOverlays,
+  ]);
 
   // Per-page edit counts for thumbnail badges
   const pageEditCounts = useMemo(() => {
@@ -612,7 +915,6 @@ export function EditTool() {
     return counts;
   }, [present, formFields, initialFormMap]);
 
-  // Restore or discard crash-recovery draft
   const handleRestoreRecoveryDraft = () => {
     if (!pendingRecovery) return;
     try {
@@ -639,7 +941,6 @@ export function EditTool() {
     }
   };
 
-  // Convert client pointer event to normalized `[0..1]` page coordinates
   const getNormalizedPoint = (
     clientX: number,
     clientY: number
@@ -654,22 +955,32 @@ export function EditTool() {
     };
   };
 
-  // Surface pointer handlers for creating new text boxes, cover-and-text masks, shapes, highlights, and ink
   const handleSurfacePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
-    // Only act on direct clicks on the page surface background (not child controls)
     if (e.target !== e.currentTarget) return;
-
-    setSelectedItemId(null);
 
     const pt = getNormalizedPoint(e.clientX, e.clientY);
     if (!pt) return;
 
-    if (mode === 'select') {
-      return;
+    blurActiveEditable();
+    setEditingTextId(null);
+
+    if (!e.shiftKey) {
+      setSelectedIds(new Set());
     }
 
     e.currentTarget.setPointerCapture(e.pointerId);
+
+    if (mode === 'select') {
+      setDraftDragBox({
+        kind: 'marquee',
+        startX: pt.x,
+        startY: pt.y,
+        curX: pt.x,
+        curY: pt.y,
+      });
+      return;
+    }
 
     if (mode === 'markup' && markupTool === 'pen') {
       setDraftInkPoints([[pt.x, pt.y]]);
@@ -677,6 +988,7 @@ export function EditTool() {
     }
 
     setDraftDragBox({
+      kind: 'create',
       startX: pt.x,
       startY: pt.y,
       curX: pt.x,
@@ -685,7 +997,6 @@ export function EditTool() {
   };
 
   const handleSurfacePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    // Active move/resize gesture on an existing object
     if (itemGestureRef.current) {
       const g = itemGestureRef.current;
       const el = pageSurfaceRef.current;
@@ -698,14 +1009,34 @@ export function EditTool() {
         return;
       }
 
+      if (!g.captured) {
+        g.captured = true;
+        try {
+          el.setPointerCapture(g.pointerId);
+        } catch {
+          // Ignore if pointer already released
+        }
+      }
+
       const shouldPushUndo = !g.pushedUndo;
       if (shouldPushUndo) {
         g.pushedUndo = true;
       }
 
       setHistory((h) => {
-        const prev = h.present;
         const nextPresent: EditorSnapshot = (() => {
+          // Group move (single or multi-select)
+          if (g.kind === 'move') {
+            return translateSnapshotSelection(
+              g.preGestureSnapshot,
+              g.moveIds,
+              dx,
+              dy
+            );
+          }
+
+          const prev = g.preGestureSnapshot;
+
           if (g.targetType === 'shape') {
             const sx = g.origStartX ?? 0;
             const sy = g.origStartY ?? 0;
@@ -715,36 +1046,20 @@ export function EditTool() {
               ...prev,
               annotations: prev.annotations.map((ann) => {
                 if (ann.id !== g.itemId || ann.kind !== 'shape') return ann;
-                if (g.kind === 'move') {
-                  const minX = Math.min(sx, ex);
-                  const maxX = Math.max(sx, ex);
-                  const minY = Math.min(sy, ey);
-                  const maxY = Math.max(sy, ey);
-                  const cdx = Math.max(-minX, Math.min(1 - maxX, dx));
-                const cdy = Math.max(-minY, Math.min(1 - maxY, dy));
-                return {
-                  ...ann,
-                  startX: sx + cdx,
-                  startY: sy + cdy,
-                  endX: ex + cdx,
-                  endY: ey + cdy,
-                };
-              }
-              if (g.kind === 'shapeStart') {
-                return {
-                  ...ann,
-                  startX: Math.max(0, Math.min(1, sx + dx)),
-                  startY: Math.max(0, Math.min(1, sy + dy)),
-                };
-              }
-              if (g.kind === 'shapeEnd') {
-                return {
-                  ...ann,
-                  endX: Math.max(0, Math.min(1, ex + dx)),
-                  endY: Math.max(0, Math.min(1, ey + dy)),
-                };
-              }
-              if (g.kind === 'resize') {
+                if (g.kind === 'shapeStart') {
+                  return {
+                    ...ann,
+                    startX: Math.max(0, Math.min(1, sx + dx)),
+                    startY: Math.max(0, Math.min(1, sy + dy)),
+                  };
+                }
+                if (g.kind === 'shapeEnd') {
+                  return {
+                    ...ann,
+                    endX: Math.max(0, Math.min(1, ex + dx)),
+                    endY: Math.max(0, Math.min(1, ey + dy)),
+                  };
+                }
                 const resized = computeCornerResize(
                   g.corner ?? 'se',
                   g.origLeft,
@@ -764,109 +1079,71 @@ export function EditTool() {
                   endX: resized.left + resized.width,
                   endY: resized.top + resized.height,
                 };
-              }
-              return ann;
-            }),
-          };
-        }
+              }),
+            };
+          }
 
-        if (g.targetType === 'freehandInk' && g.origPoints) {
-          const { minX, minY, maxX, maxY } = getInkBounds(g.origPoints);
-          const cdx = Math.max(-minX, Math.min(1 - maxX, dx));
-          const cdy = Math.max(-minY, Math.min(1 - maxY, dy));
+          const minW = g.targetType === 'textMarkup' ? 0.015 : 0.03;
+          const minH = g.targetType === 'textMarkup' ? 0.01 : 0.02;
+          const box = computeCornerResize(
+            g.corner ?? 'se',
+            g.origLeft,
+            g.origTop,
+            g.origWidth,
+            g.origHeight,
+            dx,
+            dy,
+            minW,
+            minH,
+            g.targetType === 'image' && !e.shiftKey
+          );
+
+          if (g.targetType === 'text') {
+            return {
+              ...prev,
+              addedTexts: prev.addedTexts.map((t) =>
+                t.id === g.itemId
+                  ? {
+                      ...t,
+                      left: box.left,
+                      top: box.top,
+                      width: box.width,
+                      height: box.height,
+                    }
+                  : t
+              ),
+            };
+          }
+          if (g.targetType === 'image') {
+            return {
+              ...prev,
+              addedImages: prev.addedImages.map((img) =>
+                img.id === g.itemId
+                  ? {
+                      ...img,
+                      left: box.left,
+                      top: box.top,
+                      width: box.width,
+                      height: box.height,
+                    }
+                  : img
+              ),
+            };
+          }
           return {
             ...prev,
             annotations: prev.annotations.map((ann) =>
-              ann.id === g.itemId && ann.kind === 'freehandInk'
+              ann.id === g.itemId && ann.kind === 'textMarkup'
                 ? {
                     ...ann,
-                    points: g.origPoints!.map(([px, py]) => [
-                      px + cdx,
-                      py + cdy,
-                    ]),
+                    left: box.left,
+                    top: box.top,
+                    width: box.width,
+                    height: box.height,
                   }
                 : ann
             ),
           };
-        }
-
-        const minW = g.targetType === 'textMarkup' ? 0.015 : 0.03;
-        const minH = g.targetType === 'textMarkup' ? 0.01 : 0.02;
-        const box =
-          g.kind === 'resize'
-            ? computeCornerResize(
-                g.corner ?? 'se',
-                g.origLeft,
-                g.origTop,
-                g.origWidth,
-                g.origHeight,
-                dx,
-                dy,
-                minW,
-                minH,
-                g.targetType === 'image' && !e.shiftKey
-              )
-            : {
-                left: Math.max(0, Math.min(1 - g.origWidth, g.origLeft + dx)),
-                top: Math.max(0, Math.min(1 - g.origHeight, g.origTop + dy)),
-                width: g.origWidth,
-                height: g.origHeight,
-              };
-        const {
-          left: nextLeft,
-          top: nextTop,
-          width: nextWidth,
-          height: nextHeight,
-        } = box;
-
-        if (g.targetType === 'text') {
-          return {
-            ...prev,
-            addedTexts: prev.addedTexts.map((t) =>
-              t.id === g.itemId
-                ? {
-                    ...t,
-                    left: nextLeft,
-                    top: nextTop,
-                    width: nextWidth,
-                    height: nextHeight,
-                  }
-                : t
-            ),
-          };
-        }
-        if (g.targetType === 'image') {
-          return {
-            ...prev,
-            addedImages: prev.addedImages.map((img) =>
-              img.id === g.itemId
-                ? {
-                    ...img,
-                    left: nextLeft,
-                    top: nextTop,
-                    width: nextWidth,
-                    height: nextHeight,
-                  }
-                : img
-            ),
-          };
-        }
-        return {
-          ...prev,
-          annotations: prev.annotations.map((ann) => {
-            if (ann.id !== g.itemId) return ann;
-            if (ann.kind === 'textMarkup') {
-              return {
-                ...ann,
-                left: nextLeft,
-                top: nextTop,
-                width: nextWidth,
-                height: nextHeight,
-              };
-            }
-            return ann;
-          }),
-        };
         })();
 
         return {
@@ -938,6 +1215,19 @@ export function EditTool() {
     const rawW = Math.abs(box.curX - box.startX);
     const rawH = Math.abs(box.curY - box.startY);
 
+    if (box.kind === 'marquee') {
+      if (rawW > 0.008 || rawH > 0.008) {
+        const hits = findOverlaysInMarquee(present, activePage, {
+          left,
+          top,
+          right: left + rawW,
+          bottom: top + rawH,
+        });
+        setSelectedIds(hits);
+      }
+      return;
+    }
+
     if (mode === 'addText') {
       const width = rawW < 0.03 ? Math.min(0.32, 1 - left) : rawW;
       const height = rawH < 0.02 ? Math.min(0.055, 1 - top) : rawH;
@@ -953,17 +1243,20 @@ export function EditTool() {
             top,
             width,
             height,
-            text: 'New text',
+            text: '',
             fontFamily: defaultFontFamily,
             fontSizePts: defaultFontSize,
             colorHex: activeColor,
             bold: false,
             italic: false,
+            align: null,
             coverBackgroundHex: null,
           },
         ],
       }));
-      setSelectedItemId(id);
+      selectSingle(id);
+      setEditingTextId(id);
+      setAutoFocusTextId(id);
       setMode('select');
       return;
     }
@@ -1002,11 +1295,14 @@ export function EditTool() {
             colorHex: activeColor,
             bold: false,
             italic: false,
+            align: null,
             coverBackgroundHex: sampledBg,
           },
         ],
       }));
-      setSelectedItemId(id);
+      selectSingle(id);
+      setEditingTextId(id);
+      setAutoFocusTextId(id);
       setMode('select');
       return;
     }
@@ -1036,7 +1332,7 @@ export function EditTool() {
             },
           ],
         }));
-        setSelectedItemId(id);
+        selectSingle(id);
         return;
       }
 
@@ -1067,12 +1363,38 @@ export function EditTool() {
             },
           ],
         }));
-        setSelectedItemId(id);
+        selectSingle(id);
       }
     }
   };
 
-  // Start move or corner-resize gesture on a box overlay item
+  const resolveSelectionForPointerDown = (
+    e: React.PointerEvent,
+    itemId: string,
+    kind: 'move' | 'resize' | 'shapeStart' | 'shapeEnd'
+  ): { nextSelected: Set<string>; cancelledByShiftToggle: boolean } => {
+    blurActiveEditable();
+    setEditingTextId(null);
+
+    if (kind === 'move' && e.shiftKey) {
+      const next = new Set(selectedIds);
+      if (next.has(itemId)) {
+        next.delete(itemId);
+        setSelectedIds(next);
+        return { nextSelected: next, cancelledByShiftToggle: true };
+      }
+      next.add(itemId);
+      setSelectedIds(next);
+      return { nextSelected: next, cancelledByShiftToggle: false };
+    }
+    if (kind === 'move' && selectedIds.has(itemId)) {
+      return { nextSelected: new Set(selectedIds), cancelledByShiftToggle: false };
+    }
+    const single = new Set([itemId]);
+    setSelectedIds(single);
+    return { nextSelected: single, cancelledByShiftToggle: false };
+  };
+
   const beginItemGesture = (
     e: React.PointerEvent,
     kind: 'move' | 'resize',
@@ -1085,13 +1407,17 @@ export function EditTool() {
     corner?: ResizeCorner
   ) => {
     e.stopPropagation();
-    setSelectedItemId(itemId);
-    pageSurfaceRef.current?.setPointerCapture(e.pointerId);
+    const { nextSelected, cancelledByShiftToggle } =
+      resolveSelectionForPointerDown(e, itemId, kind);
+    if (cancelledByShiftToggle) return;
     itemGestureRef.current = {
       kind,
       corner,
       targetType,
       itemId,
+      moveIds: nextSelected,
+      pointerId: e.pointerId,
+      captured: false,
       startClientX: e.clientX,
       startClientY: e.clientY,
       origLeft,
@@ -1103,7 +1429,6 @@ export function EditTool() {
     };
   };
 
-  // Start move or endpoint/corner resize gesture on a vector shape
   const beginShapeGesture = (
     e: React.PointerEvent,
     kind: 'move' | 'resize' | 'shapeStart' | 'shapeEnd',
@@ -1115,8 +1440,9 @@ export function EditTool() {
     corner?: ResizeCorner
   ) => {
     e.stopPropagation();
-    setSelectedItemId(itemId);
-    pageSurfaceRef.current?.setPointerCapture(e.pointerId);
+    const { nextSelected, cancelledByShiftToggle } =
+      resolveSelectionForPointerDown(e, itemId, kind);
+    if (cancelledByShiftToggle) return;
     const minX = Math.min(origStartX, origEndX);
     const minY = Math.min(origStartY, origEndY);
     itemGestureRef.current = {
@@ -1124,6 +1450,9 @@ export function EditTool() {
       corner,
       targetType: 'shape',
       itemId,
+      moveIds: nextSelected,
+      pointerId: e.pointerId,
+      captured: false,
       startClientX: e.clientX,
       startClientY: e.clientY,
       origLeft: minX,
@@ -1139,32 +1468,33 @@ export function EditTool() {
     };
   };
 
-  // Start move gesture on a freehand ink stroke
   const beginInkGesture = (
     e: React.PointerEvent,
     itemId: string,
-    origPoints: [number, number][]
+    _origPoints: [number, number][]
   ) => {
     e.stopPropagation();
-    setSelectedItemId(itemId);
-    pageSurfaceRef.current?.setPointerCapture(e.pointerId);
+    const { nextSelected, cancelledByShiftToggle } =
+      resolveSelectionForPointerDown(e, itemId, 'move');
+    if (cancelledByShiftToggle) return;
     itemGestureRef.current = {
       kind: 'move',
       targetType: 'freehandInk',
       itemId,
+      moveIds: nextSelected,
+      pointerId: e.pointerId,
+      captured: false,
       startClientX: e.clientX,
       startClientY: e.clientY,
       origLeft: 0,
       origTop: 0,
       origWidth: 0,
       origHeight: 0,
-      origPoints: origPoints.map(([x, y]) => [x, y]),
       pushedUndo: false,
       preGestureSnapshot: present,
     };
   };
 
-  // Insert signature PNG data URL onto current page with exact natural aspect ratio
   const handlePlaceSignature = async (pngDataUrl: string) => {
     setSigModalOpen(false);
     const dims = await measureImageDimensions(pngDataUrl);
@@ -1196,11 +1526,10 @@ export function EditTool() {
         },
       ],
     }));
-    setSelectedItemId(id);
+    selectSingle(id);
     setMode('select');
   };
 
-  // Insert local image stamp onto current page with exact natural aspect ratio
   const handleInsertLocalImage = async () => {
     const picked = await pickImageFile('Insert Local Image');
     if (!picked) return;
@@ -1235,14 +1564,13 @@ export function EditTool() {
           },
         ],
       }));
-      setSelectedItemId(id);
+      selectSingle(id);
       setMode('select');
     } catch (err) {
       setSaveError(normalizeSaveError(err));
     }
   };
 
-  // Build final PdfEditCommitRequest from current snapshot
   const buildCommitRequest = () => {
     if (!sourcePath) return null;
 
@@ -1322,7 +1650,6 @@ export function EditTool() {
       setSaveOutcome(outcome);
       setHistory((h) => ({ ...h, savedRevision: h.revision }));
       await clearRecoveryDraft(sourcePath);
-      // Reload freshly replaced PDF so all committed edits become native PDF objects
       setReloadNonce((n) => n + 1);
     } catch (err) {
       setSaveError(normalizeSaveError(err));
@@ -1331,7 +1658,6 @@ export function EditTool() {
     }
   };
 
-  // Pick a PDF if none loaded yet
   const handlePickPdf = async () => {
     const picked = await pickPdfFiles(false);
     if (picked[0]) {
@@ -1339,7 +1665,6 @@ export function EditTool() {
     }
   };
 
-  // Active page items & selected item lookups
   const currentPageTexts = present.addedTexts.filter(
     (t) => t.pageIndex === activePage
   );
@@ -1350,18 +1675,8 @@ export function EditTool() {
     (a) => a.pageIndex === activePage
   );
   const currentPageForms = formFields.filter((f) => f.pageIndex === activePage);
+  const totalPages = docInfo?.pages.length ?? 0;
 
-  const selectedTextItem = present.addedTexts.find(
-    (t) => t.id === selectedItemId
-  );
-  const selectedImageItem = present.addedImages.find(
-    (i) => i.id === selectedItemId
-  );
-  const selectedAnnotationItem = present.annotations.find(
-    (a) => a.id === selectedItemId
-  );
-
-  // Empty file state
   if (!sourcePath) {
     return (
       <div className="max-w-3xl mx-auto px-6 py-8">
@@ -1401,8 +1716,8 @@ export function EditTool() {
   return (
     <div className="h-full flex flex-col overflow-hidden bg-slate-100 dark:bg-zinc-950">
       {/* Top Primary Editor Bar */}
-      <div className="px-4 py-2 bg-white dark:bg-zinc-900 border-b border-slate-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2 shrink-0">
-        {/* Left: Back, Sidebar toggle, Filename, Undo/Redo */}
+      <div className="px-3.5 py-2 bg-white dark:bg-zinc-900 border-b border-slate-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        {/* Left: Back, Sidebar toggle, Filename, Page stepper, Undo/Redo */}
         <div className="flex items-center gap-1.5 min-w-0">
           <button
             type="button"
@@ -1417,6 +1732,8 @@ export function EditTool() {
           <button
             type="button"
             onClick={() => setSidebarOpen((v) => !v)}
+            aria-label="Toggle page thumbnails"
+            aria-expanded={sidebarOpen}
             className={`p-1.5 rounded-lg transition-colors ${
               sidebarOpen
                 ? 'bg-slate-200/80 dark:bg-zinc-800 text-slate-900 dark:text-zinc-100'
@@ -1427,9 +1744,46 @@ export function EditTool() {
             <LayoutPanelLeft className="w-4 h-4" />
           </button>
 
-          <span className="text-xs font-semibold text-slate-800 dark:text-zinc-100 truncate max-w-[160px] md:max-w-[220px] px-1">
+          <span
+            className="text-xs font-semibold text-slate-800 dark:text-zinc-100 truncate max-w-[130px] lg:max-w-[200px] px-1"
+            title={docInfo?.fileName}
+          >
             {docInfo?.fileName ?? 'Loading...'}
           </span>
+
+          {totalPages > 1 && (
+            <div className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-lg bg-slate-100 dark:bg-zinc-800 text-[11px] shrink-0">
+              <button
+                type="button"
+                disabled={activePage <= 0}
+                onClick={() => {
+                  setActivePage((p) => Math.max(0, p - 1));
+                  setSelectedIds(new Set());
+                }}
+                aria-label="Previous page"
+                title="Previous page"
+                className="p-0.5 rounded hover:text-rose-600 disabled:opacity-35"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <span className="tabular-nums font-medium px-0.5 text-slate-700 dark:text-zinc-200">
+                {activePage + 1}/{totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={activePage >= totalPages - 1}
+                onClick={() => {
+                  setActivePage((p) => Math.min(totalPages - 1, p + 1));
+                  setSelectedIds(new Set());
+                }}
+                aria-label="Next page"
+                title="Next page"
+                className="p-0.5 rounded hover:text-rose-600 disabled:opacity-35"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           <div className="h-4 w-px bg-slate-200 dark:bg-zinc-800 mx-0.5" />
 
@@ -1437,6 +1791,7 @@ export function EditTool() {
             type="button"
             disabled={past.length === 0}
             onClick={handleUndo}
+            aria-label="Undo"
             title="Undo (Ctrl+Z)"
             className="p-1.5 rounded-lg text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-35"
           >
@@ -1446,6 +1801,7 @@ export function EditTool() {
             type="button"
             disabled={future.length === 0}
             onClick={handleRedo}
+            aria-label="Redo"
             title="Redo (Ctrl+Y)"
             className="p-1.5 rounded-lg text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-35"
           >
@@ -1468,7 +1824,8 @@ export function EditTool() {
             >
               <MousePointer className="w-3.5 h-3.5" />
               <span>
-                Select{formFields.length > 0 ? ` / Forms (${formFields.length})` : ''}
+                Select
+                {formFields.length > 0 ? ` / Forms (${formFields.length})` : ''}
               </span>
             </button>
 
@@ -1476,7 +1833,7 @@ export function EditTool() {
               type="button"
               onClick={() => {
                 setMode('addText');
-                setSelectedItemId(null);
+                setSelectedIds(new Set());
               }}
               className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-medium transition-colors ${
                 mode === 'addText'
@@ -1493,7 +1850,7 @@ export function EditTool() {
               type="button"
               onClick={() => {
                 setMode('coverText');
-                setSelectedItemId(null);
+                setSelectedIds(new Set());
               }}
               className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-medium transition-colors ${
                 mode === 'coverText'
@@ -1519,6 +1876,7 @@ export function EditTool() {
             <button
               type="button"
               onClick={handleInsertLocalImage}
+              aria-label="Insert local image"
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-medium text-slate-600 dark:text-zinc-300 hover:bg-white/60 dark:hover:bg-zinc-900/60"
               title="Insert local image or stamp"
             >
@@ -1536,6 +1894,8 @@ export function EditTool() {
                 return (
                   <button
                     type="button"
+                    aria-haspopup="menu"
+                    aria-expanded={markupMenuOpen}
                     onClick={() => setMarkupMenuOpen((open) => !open)}
                     className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-medium transition-colors ${
                       mode === 'markup' || markupMenuOpen
@@ -1558,7 +1918,11 @@ export function EditTool() {
               })()}
 
               {markupMenuOpen && (
-                <div className="absolute right-0 top-full mt-1.5 w-48 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 shadow-xl py-1.5 z-50">
+                <div
+                  role="menu"
+                  aria-label="Markup tools"
+                  className="absolute right-0 top-full mt-1.5 w-48 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 shadow-xl py-1.5 z-50"
+                >
                   {MARKUP_GROUPS.map((group, groupIdx) => (
                     <div
                       key={group.label}
@@ -1579,10 +1943,11 @@ export function EditTool() {
                           <button
                             key={item.id}
                             type="button"
+                            role="menuitem"
                             onClick={() => {
                               setMode('markup');
                               setMarkupTool(item.id);
-                              setSelectedItemId(null);
+                              setSelectedIds(new Set());
                               setMarkupMenuOpen(false);
                             }}
                             className={`w-full px-3 py-1.5 text-left text-xs flex items-center gap-2 transition-colors ${
@@ -1604,27 +1969,39 @@ export function EditTool() {
           </div>
         )}
 
-        {/* Right: Zoom + Save as Copy + Replace Original */}
+        {/* Right: Always-visible Zoom + Fit + Replace + Save as Copy */}
         <div className="flex items-center gap-1.5">
-          <div className="hidden md:flex items-center gap-0.5 bg-slate-100 dark:bg-zinc-800 rounded-lg px-1 py-0.5 text-xs">
+          <div className="flex items-center gap-0.5 bg-slate-100 dark:bg-zinc-800 rounded-lg px-1 py-0.5 text-xs">
             <button
               type="button"
-              onClick={() =>
-                setZoom((z) => Math.max(0.55, Number((z - 0.15).toFixed(2))))
-              }
+              onClick={() => adjustEditorZoom(-0.15)}
+              aria-label="Zoom out"
               className="p-1 rounded hover:bg-white dark:hover:bg-zinc-700"
               title="Zoom out"
             >
               <Minus className="w-3.5 h-3.5" />
             </button>
-            <span className="px-1.5 tabular-nums text-[11px] font-medium text-slate-700 dark:text-zinc-200">
-              {Math.round(zoom * 100)}%
-            </span>
             <button
               type="button"
               onClick={() =>
-                setZoom((z) => Math.min(2.6, Number((z + 0.15).toFixed(2))))
+                setFitMode((m) => (m === 'width' ? 'page' : 'width'))
               }
+              title="Toggle Fit Width / Fit Page"
+              className="px-1.5 py-0.5 rounded hover:bg-white dark:hover:bg-zinc-700 tabular-nums text-[11px] font-medium text-slate-700 dark:text-zinc-200 inline-flex items-center gap-1"
+            >
+              <Maximize2 className="w-3 h-3" />
+              <span>
+                {fitMode === 'width'
+                  ? 'Fit W'
+                  : fitMode === 'page'
+                    ? 'Fit P'
+                    : `${Math.round(effectiveZoom * 100)}%`}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => adjustEditorZoom(0.15)}
+              aria-label="Zoom in"
               className="p-1 rounded hover:bg-white dark:hover:bg-zinc-700"
               title="Zoom in"
             >
@@ -1665,14 +2042,42 @@ export function EditTool() {
         </div>
       </div>
 
-      {/* Fixed-Height Single-Row Contextual Sub-Toolbar (prevents layout shift / PDF jumping) */}
+      {/* Fixed-Height Single-Row Contextual Sub-Toolbar */}
       {docInfo && !docInfo.needsPassword && !docInfo.errorMessage && (
         <div className="h-10 px-4 bg-slate-50 dark:bg-zinc-900/75 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between gap-3 text-xs shrink-0 overflow-x-auto">
           <div className="flex items-center gap-2 whitespace-nowrap min-w-0">
-            {selectedTextItem ? (
+            {selectedIds.size > 1 ? (
+              /* Multi-Selection Inspector */
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-slate-800 dark:text-zinc-100">
+                  {selectedIds.size} items selected
+                </span>
+                <span className="text-[11px] text-slate-500 dark:text-zinc-400">
+                  Drag or use arrow keys to move together
+                </span>
+                <button
+                  type="button"
+                  onClick={duplicateSelectedOverlays}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-200"
+                  title="Duplicate selected items (Ctrl+D)"
+                >
+                  <Copy className="w-3 h-3" />
+                  <span>Duplicate</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={deleteSelectedOverlays}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-500/10 text-rose-600 hover:bg-rose-500/20"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>Delete ({selectedIds.size})</span>
+                </button>
+              </div>
+            ) : selectedTextItem ? (
               /* Selected Text Box Inspector */
               <div className="flex items-center gap-1.5">
                 <select
+                  aria-label="Font family"
                   value={selectedTextItem.fontFamily}
                   onChange={(e) => {
                     const val = e.target.value;
@@ -1696,28 +2101,52 @@ export function EditTool() {
 
                 <input
                   type="number"
+                  aria-label="Font size in points"
                   min={6}
                   max={96}
-                  value={Math.round(selectedTextItem.fontSizePts)}
+                  value={selectedFontSizeInput}
                   onChange={(e) => {
-                    const sz = Math.max(
-                      6,
-                      Math.min(96, Number(e.target.value) || 12)
-                    );
-                    commitSnapshot((prev) => ({
-                      ...prev,
-                      addedTexts: prev.addedTexts.map((t) =>
-                        t.id === selectedTextItem.id
-                          ? { ...t, fontSizePts: sz }
-                          : t
-                      ),
-                    }));
+                    const raw = e.target.value;
+                    setSelectedFontSizeInput(raw);
+                    const parsed = Number(raw);
+                    if (Number.isFinite(parsed) && parsed >= 6 && parsed <= 96) {
+                      commitCoalescedSnapshot(
+                        `fs_${selectedTextItem.id}`,
+                        (prev) => ({
+                          ...prev,
+                          addedTexts: prev.addedTexts.map((t) =>
+                            t.id === selectedTextItem.id
+                              ? { ...t, fontSizePts: parsed }
+                              : t
+                          ),
+                        })
+                      );
+                    }
+                  }}
+                  onBlur={() => {
+                    const parsed = Number(selectedFontSizeInput);
+                    const clamped = Number.isFinite(parsed) && parsed > 0
+                      ? Math.max(6, Math.min(96, Math.round(parsed)))
+                      : Math.round(selectedTextItem.fontSizePts);
+                    setSelectedFontSizeInput(String(clamped));
+                    if (clamped !== selectedTextItem.fontSizePts) {
+                      commitSnapshot((prev) => ({
+                        ...prev,
+                        addedTexts: prev.addedTexts.map((t) =>
+                          t.id === selectedTextItem.id
+                            ? { ...t, fontSizePts: clamped }
+                            : t
+                        ),
+                      }));
+                    }
                   }}
                   className="w-14 px-1.5 py-0.5 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700"
                 />
 
                 <button
                   type="button"
+                  aria-label="Bold"
+                  aria-pressed={selectedTextItem.bold}
                   onClick={() =>
                     commitSnapshot((prev) => ({
                       ...prev,
@@ -1740,6 +2169,8 @@ export function EditTool() {
 
                 <button
                   type="button"
+                  aria-label="Italic"
+                  aria-pressed={selectedTextItem.italic}
                   onClick={() =>
                     commitSnapshot((prev) => ({
                       ...prev,
@@ -1760,8 +2191,48 @@ export function EditTool() {
                   <Italic className="w-3.5 h-3.5" />
                 </button>
 
+                {/* Left / Center / Right Text Alignment */}
+                <div className="inline-flex items-center rounded border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 overflow-hidden">
+                  {(
+                    [
+                      ['left', 'Align left', AlignLeft],
+                      ['center', 'Align center', AlignCenter],
+                      ['right', 'Align right', AlignRight],
+                    ] as const
+                  ).map(([alignVal, label, Icon]) => {
+                    const active = selectedTextItem.align === alignVal;
+                    return (
+                      <button
+                        key={alignVal}
+                        type="button"
+                        aria-label={label}
+                        aria-pressed={active}
+                        title={label}
+                        onClick={() =>
+                          commitSnapshot((prev) => ({
+                            ...prev,
+                            addedTexts: prev.addedTexts.map((t) =>
+                              t.id === selectedTextItem.id
+                                ? { ...t, align: active ? null : alignVal }
+                                : t
+                            ),
+                          }))
+                        }
+                        className={`p-1 ${
+                          active
+                            ? 'bg-rose-600 text-white'
+                            : 'text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-700'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5" />
+                      </button>
+                    );
+                  })}
+                </div>
+
                 <input
                   type="color"
+                  aria-label="Text color"
                   value={selectedTextItem.colorHex}
                   onChange={(e) => {
                     const hex = e.target.value;
@@ -1783,6 +2254,7 @@ export function EditTool() {
                     <span>Cover:</span>
                     <input
                       type="color"
+                      aria-label="Cover background color"
                       value={selectedTextItem.coverBackgroundHex}
                       onChange={(e) => {
                         const hex = e.target.value;
@@ -1803,14 +2275,17 @@ export function EditTool() {
 
                 <button
                   type="button"
-                  onClick={() => {
-                    const id = selectedTextItem.id;
-                    setSelectedItemId(null);
-                    commitSnapshot((prev) => ({
-                      ...prev,
-                      addedTexts: prev.addedTexts.filter((t) => t.id !== id),
-                    }));
-                  }}
+                  onClick={duplicateSelectedOverlays}
+                  aria-label="Duplicate text box"
+                  title="Duplicate (Ctrl+D)"
+                  className="p-1 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-300"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={deleteSelectedOverlays}
                   className="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-500/10 text-rose-600 hover:bg-rose-500/20"
                 >
                   <Trash2 className="w-3 h-3" />
@@ -1870,14 +2345,16 @@ export function EditTool() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    const id = selectedImageItem.id;
-                    setSelectedItemId(null);
-                    commitSnapshot((prev) => ({
-                      ...prev,
-                      addedImages: prev.addedImages.filter((i) => i.id !== id),
-                    }));
-                  }}
+                  onClick={duplicateSelectedOverlays}
+                  title="Duplicate (Ctrl+D)"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700"
+                >
+                  <Copy className="w-3 h-3" />
+                  <span>Duplicate</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={deleteSelectedOverlays}
                   className="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-500/10 text-rose-600 hover:bg-rose-500/20"
                 >
                   <Trash2 className="w-3 h-3" />
@@ -1897,6 +2374,7 @@ export function EditTool() {
                       <button
                         key={hex}
                         type="button"
+                        aria-label={`Set color ${hex}`}
                         onClick={() => {
                           const id = selectedAnnotationItem.id;
                           commitSnapshot((prev) => ({
@@ -1921,11 +2399,80 @@ export function EditTool() {
                   })}
                 </div>
 
+                {/* Shape Fill Color Toggle for Boxes & Circles */}
+                {selectedAnnotationItem.kind === 'shape' &&
+                  (selectedAnnotationItem.shapeType === 'rectangle' ||
+                    selectedAnnotationItem.shapeType === 'ellipse') && (
+                    <div className="inline-flex items-center gap-1 pl-2 border-l border-slate-200 dark:border-zinc-700 text-[11px] text-slate-600 dark:text-zinc-300">
+                      <span>Fill:</span>
+                      {selectedAnnotationItem.fillColorHex ? (
+                        <>
+                          <input
+                            type="color"
+                            aria-label="Shape fill color"
+                            value={selectedAnnotationItem.fillColorHex}
+                            onChange={(e) => {
+                              const hex = e.target.value;
+                              const id = selectedAnnotationItem.id;
+                              commitSnapshot((prev) => ({
+                                ...prev,
+                                annotations: prev.annotations.map((a) =>
+                                  a.id === id && a.kind === 'shape'
+                                    ? { ...a, fillColorHex: hex }
+                                    : a
+                                ),
+                              }));
+                            }}
+                            className="w-5 h-5 rounded cursor-pointer border-0 bg-transparent"
+                          />
+                          <button
+                            type="button"
+                            aria-label="Clear shape fill"
+                            title="Remove fill"
+                            onClick={() => {
+                              const id = selectedAnnotationItem.id;
+                              commitSnapshot((prev) => ({
+                                ...prev,
+                                annotations: prev.annotations.map((a) =>
+                                  a.id === id && a.kind === 'shape'
+                                    ? { ...a, fillColorHex: null }
+                                    : a
+                                ),
+                              }));
+                            }}
+                            className="p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const id = selectedAnnotationItem.id;
+                            commitSnapshot((prev) => ({
+                              ...prev,
+                              annotations: prev.annotations.map((a) =>
+                                a.id === id && a.kind === 'shape'
+                                  ? { ...a, fillColorHex: '#FEF08A' }
+                                  : a
+                              ),
+                            }));
+                          }}
+                          className="px-1.5 py-0.5 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-[11px] hover:border-rose-500/60"
+                        >
+                          Add fill
+                        </button>
+                      )}
+                    </div>
+                  )}
+
                 {(selectedAnnotationItem.kind === 'freehandInk' ||
                   selectedAnnotationItem.kind === 'shape') && (
                   <label className="inline-flex items-center gap-1 text-[11px] text-slate-500">
                     <span>Width:</span>
                     <select
+                      aria-label="Stroke width"
                       value={selectedAnnotationItem.strokeWidthPts}
                       onChange={(e) => {
                         const width = Number(e.target.value);
@@ -1951,14 +2498,17 @@ export function EditTool() {
 
                 <button
                   type="button"
-                  onClick={() => {
-                    const id = selectedAnnotationItem.id;
-                    setSelectedItemId(null);
-                    commitSnapshot((prev) => ({
-                      ...prev,
-                      annotations: prev.annotations.filter((a) => a.id !== id),
-                    }));
-                  }}
+                  onClick={duplicateSelectedOverlays}
+                  aria-label="Duplicate item"
+                  title="Duplicate (Ctrl+D)"
+                  className="p-1 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-300"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={deleteSelectedOverlays}
                   className="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-500/10 text-rose-600 hover:bg-rose-500/20"
                 >
                   <Trash2 className="w-3 h-3" />
@@ -1968,8 +2518,8 @@ export function EditTool() {
             ) : mode === 'select' ? (
               <span className="text-[11px] text-slate-600 dark:text-zinc-300">
                 {formFields.length > 0
-                  ? 'Click any inserted item to move or edit it, or click a form field to fill it.'
-                  : 'Click any inserted item to move, resize, or edit it.'}
+                  ? 'Click or drag to select items, or click a form field to fill it.'
+                  : 'Click or drag to select inserted items. Shift+Click selects multiple.'}
               </span>
             ) : mode === 'addText' || mode === 'coverText' ? (
               <div className="flex items-center gap-2">
@@ -1979,6 +2529,7 @@ export function EditTool() {
                     : 'Click or drag on page to add text:'}
                 </span>
                 <select
+                  aria-label="Default font family"
                   value={defaultFontFamily}
                   onChange={(e) => setDefaultFontFamily(e.target.value)}
                   className="px-2 py-0.5 rounded-md bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-xs"
@@ -1991,14 +2542,27 @@ export function EditTool() {
                 </select>
                 <input
                   type="number"
+                  aria-label="Default font size in points"
                   min={6}
                   max={96}
-                  value={defaultFontSize}
-                  onChange={(e) =>
-                    setDefaultFontSize(
-                      Math.max(6, Math.min(96, Number(e.target.value) || 12))
-                    )
-                  }
+                  value={defaultFontSizeInput}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setDefaultFontSizeInput(raw);
+                    const parsed = Number(raw);
+                    if (Number.isFinite(parsed) && parsed >= 6 && parsed <= 96) {
+                      setDefaultFontSize(parsed);
+                    }
+                  }}
+                  onBlur={() => {
+                    const parsed = Number(defaultFontSizeInput);
+                    const clamped =
+                      Number.isFinite(parsed) && parsed > 0
+                        ? Math.max(6, Math.min(96, Math.round(parsed)))
+                        : defaultFontSize;
+                    setDefaultFontSize(clamped);
+                    setDefaultFontSizeInput(String(clamped));
+                  }}
                   className="w-14 px-2 py-0.5 rounded-md bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-xs"
                   title="Font size (pt)"
                 />
@@ -2007,6 +2571,7 @@ export function EditTool() {
                     <button
                       key={hex}
                       type="button"
+                      aria-label={`Select text color ${hex}`}
                       onClick={() => setActiveColor(hex)}
                       style={{ backgroundColor: hex }}
                       className={`w-4 h-4 rounded-full ${
@@ -2028,6 +2593,7 @@ export function EditTool() {
                     <button
                       key={hex}
                       type="button"
+                      aria-label={`Select markup color ${hex}`}
                       onClick={() => setMarkupColor(hex)}
                       style={{ backgroundColor: hex }}
                       className={`w-4 h-4 rounded-full ${
@@ -2047,6 +2613,7 @@ export function EditTool() {
                   <label className="inline-flex items-center gap-1 text-[11px] text-slate-500">
                     <span>Width:</span>
                     <select
+                      aria-label="Default stroke width"
                       value={strokeWidthPts}
                       onChange={(e) => setStrokeWidthPts(Number(e.target.value))}
                       className="px-1.5 py-0.5 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700"
@@ -2061,7 +2628,6 @@ export function EditTool() {
             )}
           </div>
 
-          {/* Right side of Sub-Toolbar: Form Flatten Toggle */}
           {formFields.length > 0 && (
             <label className="inline-flex items-center gap-1.5 cursor-pointer select-none whitespace-nowrap shrink-0 text-[11px] font-medium text-slate-700 dark:text-zinc-200">
               <input
@@ -2094,7 +2660,7 @@ export function EditTool() {
                   editBadgeCount={pageEditCounts[p.pageIndex] ?? 0}
                   onClick={() => {
                     setActivePage(p.pageIndex);
-                    setSelectedItemId(null);
+                    setSelectedIds(new Set());
                   }}
                 />
               ))}
@@ -2102,12 +2668,8 @@ export function EditTool() {
           )}
 
         {/* Scrollable Canvas Area */}
-        <div
-          ref={canvasScrollRef}
-          className="flex-1 overflow-auto p-5"
-        >
+        <div ref={canvasScrollRef} className="flex-1 overflow-auto p-5">
           <div className="max-w-5xl mx-auto">
-            {/* Crash-Recovery Restore Banner */}
             {pendingRecovery && (
               <div className="mb-4 p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5">
@@ -2141,9 +2703,9 @@ export function EditTool() {
               </div>
             )}
 
-            {/* Save Banners */}
             <SaveSuccessBanner
               outcome={saveOutcome}
+              currentTool="edit"
               onDismiss={() => setSaveOutcome(null)}
             />
             <SaveErrorBanner
@@ -2153,7 +2715,6 @@ export function EditTool() {
               onDismiss={() => setSaveError(null)}
             />
 
-            {/* Encrypted PDF Unlock Card */}
             {docInfo?.needsPassword ? (
               <InlinePasswordCard
                 fileName={docInfo.fileName}
@@ -2169,7 +2730,6 @@ export function EditTool() {
                 Loading PDF...
               </div>
             ) : (
-              /* Interactive Page Surface */
               <div
                 ref={pageSurfaceRef}
                 onDragStart={(e) => e.preventDefault()}
@@ -2189,7 +2749,6 @@ export function EditTool() {
                     : 'cursor-default'
                 }`}
               >
-                {/* Base Rendered PDF Page Bitmap */}
                 {pageBitmapUrl ? (
                   <img
                     src={pageBitmapUrl}
@@ -2203,11 +2762,10 @@ export function EditTool() {
                   </div>
                 )}
 
-                {/* 1-3. Vector SVG Annotations, Handles & Text Markups */}
                 <EditVectorOverlay
                   activePage={activePage}
                   currentPageAnnotations={currentPageAnnotations}
-                  selectedItemId={selectedItemId}
+                  selectedIds={selectedIds}
                   selectedAnnotationItem={selectedAnnotationItem}
                   draftInkPoints={draftInkPoints}
                   markupColor={markupColor}
@@ -2217,15 +2775,12 @@ export function EditTool() {
                   beginItemGesture={beginItemGesture}
                 />
 
-                {/* 4. Added Text & Cover-and-Text Boxes */}
+                {/* Added Text & Cover-and-Text Boxes */}
                 {currentPageTexts.map((tb) => {
-                  const isSel = tb.id === selectedItemId;
-                  const fontCss =
-                    tb.fontFamily === 'serif'
-                      ? 'Georgia, "Times New Roman", serif'
-                      : tb.fontFamily === 'mono'
-                        ? 'Consolas, "Courier New", monospace'
-                        : 'Calibri, Arial, sans-serif';
+                  const isSel = selectedIds.has(tb.id);
+                  const isSingleSel = isSel && selectedIds.size === 1;
+                  const isEditingThis = editingTextId === tb.id;
+                  const fontCss = getFontCss(tb.fontFamily);
                   return (
                     <div
                       key={tb.id}
@@ -2237,7 +2792,34 @@ export function EditTool() {
                         backgroundColor:
                           tb.coverBackgroundHex ?? 'transparent',
                       }}
-                      onPointerDown={(e) =>
+                      onPointerDown={(e) => {
+                        if (isEditingThis) return;
+                        if (e.button === 0 && !e.shiftKey) {
+                          const now = performance.now();
+                          const prev = lastTextClickRef.current;
+                          if (
+                            prev &&
+                            prev.id === tb.id &&
+                            now - prev.at < 420 &&
+                            Math.hypot(e.clientX - prev.x, e.clientY - prev.y) <
+                              8
+                          ) {
+                            e.stopPropagation();
+                            e.preventDefault();
+                            lastTextClickRef.current = null;
+                            itemGestureRef.current = null;
+                            selectSingle(tb.id);
+                            setEditingTextId(tb.id);
+                            setAutoFocusTextId(tb.id);
+                            return;
+                          }
+                          lastTextClickRef.current = {
+                            id: tb.id,
+                            at: now,
+                            x: e.clientX,
+                            y: e.clientY,
+                          };
+                        }
                         beginItemGesture(
                           e,
                           'move',
@@ -2247,29 +2829,48 @@ export function EditTool() {
                           tb.top,
                           tb.width,
                           tb.height
-                        )
-                      }
-                      className={`absolute z-20 group ${
+                        );
+                      }}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        itemGestureRef.current = null;
+                        selectSingle(tb.id);
+                        setEditingTextId(tb.id);
+                        setAutoFocusTextId(tb.id);
+                      }}
+                      className={`absolute group ${
+                        isSel || isEditingThis ? 'z-30' : 'z-20'
+                      } ${
+                        isEditingThis ? 'cursor-text' : 'cursor-move'
+                      } ${
                         isSel
                           ? 'ring-2 ring-rose-500'
                           : 'ring-1 ring-dashed ring-slate-400/60 hover:ring-rose-400'
                       }`}
                     >
                       <textarea
+                        ref={(el) => {
+                          if (el) textareaRefs.current.set(tb.id, el);
+                          else textareaRefs.current.delete(tb.id);
+                        }}
                         dir="auto"
+                        readOnly={!isEditingThis}
+                        tabIndex={isEditingThis ? 0 : -1}
                         value={tb.text}
                         placeholder={
-                          isSel
+                          isEditingThis
                             ? tb.coverBackgroundHex
                               ? 'Type over covered area...'
                               : 'Type text...'
                             : ''
                         }
                         onPointerDown={(e) => {
-                          setSelectedItemId(tb.id);
-                          if (isSel) {
+                          if (isEditingThis) {
                             e.stopPropagation();
                           }
+                        }}
+                        onBlur={() => {
+                          setEditingTextId((cur) => (cur === tb.id ? null : cur));
                         }}
                         onChange={(e) => {
                           const val = e.target.value;
@@ -2282,16 +2883,20 @@ export function EditTool() {
                         }}
                         style={{
                           fontFamily: fontCss,
-                          fontSize: `${Math.max(8, tb.fontSizePts * zoom)}px`,
+                          fontSize: `${Math.max(8, tb.fontSizePts * effectiveZoom)}px`,
                           lineHeight: 1.22,
                           color: tb.colorHex,
                           fontWeight: tb.bold ? 700 : 400,
                           fontStyle: tb.italic ? 'italic' : 'normal',
+                          textAlign: tb.align ?? undefined,
                         }}
-                        className="w-full h-full p-0.5 bg-transparent resize-none focus:outline-none overflow-hidden"
+                        className={`w-full h-full p-0.5 bg-transparent resize-none focus:outline-none overflow-hidden ${
+                          isEditingThis
+                            ? 'pointer-events-auto cursor-text select-text'
+                            : 'pointer-events-none select-none'
+                        }`}
                       />
-                      {/* Move handle pill along top center + 4 corner resize handles when selected */}
-                      {isSel && (
+                      {isSingleSel && (
                         <>
                           <div
                             onPointerDown={(e) =>
@@ -2331,9 +2936,10 @@ export function EditTool() {
                   );
                 })}
 
-                {/* 5. Added Images & Transparent Visual E-Signatures */}
+                {/* Added Images & Transparent Visual E-Signatures */}
                 {currentPageImages.map((img) => {
-                  const isSel = img.id === selectedItemId;
+                  const isSel = selectedIds.has(img.id);
+                  const isSingleSel = isSel && selectedIds.size === 1;
                   return (
                     <div
                       key={img.id}
@@ -2367,7 +2973,7 @@ export function EditTool() {
                         draggable={false}
                         className="w-full h-full object-fill pointer-events-none"
                       />
-                      {isSel && (
+                      {isSingleSel && (
                         <CornerResizeHandles
                           onStartResize={(e, corner) =>
                             beginItemGesture(
@@ -2388,13 +2994,13 @@ export function EditTool() {
                   );
                 })}
 
-                {/* 6. Interactive Form Widget Overlays (`select` mode) */}
+                {/* Interactive Form Widget Overlays (`select` mode) */}
                 {mode === 'select' && (
                   <FormWidgetsOverlay
                     fields={currentPageForms}
                     formValues={present.formValues}
                     radioNamePrefix="pdf_radio"
-                    fontSizePx={Math.max(10, 10.5 * zoom)}
+                    fontSizePx={Math.max(10, 10.5 * effectiveZoom)}
                     stopPointerPropagation
                     onUpdateField={(field, next, coalesce) => {
                       if (field.fieldKind === 'radio') {
@@ -2437,7 +3043,7 @@ export function EditTool() {
                   />
                 )}
 
-                {/* Live Rubber-Band Drag Selection Preview */}
+                {/* Live Rubber-Band Drag Creation or Multi-Select Marquee Preview */}
                 {draftDragBox && (
                   <div
                     style={{
@@ -2446,7 +3052,11 @@ export function EditTool() {
                       width: `${Math.abs(draftDragBox.curX - draftDragBox.startX) * 100}%`,
                       height: `${Math.abs(draftDragBox.curY - draftDragBox.startY) * 100}%`,
                     }}
-                    className="absolute border-2 border-dashed border-rose-500 bg-rose-500/10 pointer-events-none"
+                    className={`absolute border-2 pointer-events-none z-30 ${
+                      draftDragBox.kind === 'marquee'
+                        ? 'border-sky-500 bg-sky-500/15'
+                        : 'border-dashed border-rose-500 bg-rose-500/10'
+                    }`}
                   />
                 )}
               </div>
@@ -2455,7 +3065,6 @@ export function EditTool() {
         </div>
       </div>
 
-      {/* Visual E-Signature Modal */}
       {sigModalOpen && (
         <SignatureModal
           onSelectSignature={handlePlaceSignature}
@@ -2463,7 +3072,6 @@ export function EditTool() {
         />
       )}
 
-      {/* Safe Recycle-Bin Replace Original Modal */}
       {confirmReplaceOpen && docInfo && (
         <ReplaceOriginalConfirmModal
           fileName={docInfo.fileName}

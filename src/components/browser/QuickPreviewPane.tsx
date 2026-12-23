@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ChevronLeft,
@@ -25,19 +25,26 @@ export function QuickPreviewPane({ file, onClose }: QuickPreviewPaneProps) {
   const [pageIdx, setPageIdx] = useState(0);
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const blobUrlRef = useRef<string | null>(null);
 
   useEffect(() => {
     setPageIdx(0);
   }, [file.path]);
 
   useEffect(() => {
+    // Clear previous file/page image immediately so stale previews never flash
+    if (blobUrlRef.current) {
+      URL.revokeObjectURL(blobUrlRef.current);
+      blobUrlRef.current = null;
+    }
+    setBlobUrl(null);
+
     if (file.isEncrypted || !file.isValid || !file.pageCount) {
-      setBlobUrl(null);
+      setLoading(false);
       return;
     }
 
     let cancelled = false;
-    let currentUrl: string | null = null;
     setLoading(true);
 
     renderPdfPageBlobUrl(file.path, pageIdx, 360)
@@ -46,7 +53,7 @@ export function QuickPreviewPane({ file, onClose }: QuickPreviewPaneProps) {
           URL.revokeObjectURL(url);
           return;
         }
-        currentUrl = url;
+        blobUrlRef.current = url;
         setBlobUrl(url);
         setLoading(false);
       })
@@ -59,14 +66,51 @@ export function QuickPreviewPane({ file, onClose }: QuickPreviewPaneProps) {
 
     return () => {
       cancelled = true;
-      if (currentUrl) URL.revokeObjectURL(currentUrl);
     };
-  }, [file.path, file.mtimeSecs, file.isEncrypted, file.isValid, file.pageCount, pageIdx]);
+  }, [
+    file.path,
+    file.mtimeSecs,
+    file.isEncrypted,
+    file.isValid,
+    file.pageCount,
+    pageIdx,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = null;
+      }
+    };
+  }, []);
 
   const totalPages = file.pageCount ?? 0;
+  const modifiedLabel =
+    file.mtimeSecs > 0
+      ? new Date(file.mtimeSecs * 1000).toLocaleDateString(undefined, {
+          year: 'numeric',
+          month: 'short',
+          day: 'numeric',
+        })
+      : null;
 
   return (
-    <aside className="w-80 shrink-0 border-l border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 flex flex-col overflow-hidden">
+    <aside
+      aria-label="Quick Preview"
+      tabIndex={-1}
+      onKeyDown={(e) => {
+        if (totalPages <= 1 || file.isEncrypted || !file.isValid) return;
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          setPageIdx((p) => Math.max(0, p - 1));
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          setPageIdx((p) => Math.min(totalPages - 1, p + 1));
+        }
+      }}
+      className="w-80 max-w-[85vw] h-full shrink-0 border-l border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 flex flex-col overflow-hidden focus:outline-none"
+    >
       <div className="h-11 px-3.5 flex items-center justify-between border-b border-slate-200 dark:border-zinc-800">
         <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-zinc-400">
           Quick Preview
@@ -74,6 +118,7 @@ export function QuickPreviewPane({ file, onClose }: QuickPreviewPaneProps) {
         <button
           type="button"
           onClick={onClose}
+          aria-label="Close preview pane"
           className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200"
           title="Close preview pane"
         >
@@ -119,6 +164,8 @@ export function QuickPreviewPane({ file, onClose }: QuickPreviewPaneProps) {
           <div className="mt-2.5 inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-slate-100 dark:bg-zinc-800 text-xs text-slate-700 dark:text-zinc-300">
             <button
               type="button"
+              aria-label="Previous preview page"
+              title="Previous page"
               disabled={pageIdx <= 0}
               onClick={() => setPageIdx((p) => Math.max(0, p - 1))}
               className="disabled:opacity-35 hover:text-rose-600"
@@ -130,6 +177,8 @@ export function QuickPreviewPane({ file, onClose }: QuickPreviewPaneProps) {
             </span>
             <button
               type="button"
+              aria-label="Next preview page"
+              title="Next page"
               disabled={pageIdx >= totalPages - 1}
               onClick={() => setPageIdx((p) => Math.min(totalPages - 1, p + 1))}
               className="disabled:opacity-35 hover:text-rose-600"
@@ -152,7 +201,12 @@ export function QuickPreviewPane({ file, onClose }: QuickPreviewPaneProps) {
               Title: {file.title}
             </p>
           )}
-          <div className="flex items-center gap-2 text-slate-500 dark:text-zinc-400">
+          {file.author && (
+            <p className="text-slate-500 dark:text-zinc-400 truncate">
+              Author: {file.author}
+            </p>
+          )}
+          <div className="flex flex-wrap items-center gap-1.5 text-slate-500 dark:text-zinc-400">
             <span>{formatFileSize(file.fileSize)}</span>
             {file.pageCount !== null && (
               <>
@@ -160,6 +214,12 @@ export function QuickPreviewPane({ file, onClose }: QuickPreviewPaneProps) {
                 <span>
                   {file.pageCount} page{file.pageCount === 1 ? '' : 's'}
                 </span>
+              </>
+            )}
+            {modifiedLabel && (
+              <>
+                <span>•</span>
+                <span>{modifiedLabel}</span>
               </>
             )}
           </div>
@@ -172,7 +232,7 @@ export function QuickPreviewPane({ file, onClose }: QuickPreviewPaneProps) {
         </div>
       </div>
 
-      {/* Quick Launch Footer */}
+      {/* Quick Launch Footer (kept minimal: Open in Viewer + Edit PDF) */}
       <div className="p-3 border-t border-slate-200 dark:border-zinc-800 space-y-2">
         <button
           type="button"

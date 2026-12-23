@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   DndContext,
+  KeyboardSensor,
   PointerSensor,
   closestCenter,
   useSensor,
@@ -11,16 +12,21 @@ import {
   SortableContext,
   arrayMove,
   rectSortingStrategy,
+  sortableKeyboardCoordinates,
   useSortable,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import {
   ArrowLeft,
   Check,
+  Copy,
+  FileOutput,
   FilePlus,
   FilePlus2,
   GripVertical,
   LayoutPanelTop,
+  Redo2,
+  RotateCcw,
   RotateCw,
   Save,
   Trash2,
@@ -77,17 +83,18 @@ type OrganizeCard =
       extraRotationDegrees: number;
     };
 
-interface UndoSnapshot {
+interface OrganizeSnapshot {
   sources: SourceEntry[];
   cards: OrganizeCard[];
-  selectedIds: Set<string>;
 }
 
 interface FeedbackToast {
   id: number;
   message: string;
-  undoSnapshot: UndoSnapshot;
+  canUndo: boolean;
 }
+
+const MAX_UNDO_STEPS = 40;
 
 function SortableOrganizeTile({
   card,
@@ -109,7 +116,7 @@ function SortableOrganizeTile({
   canDelete: boolean;
   onRegisterElement: (id: string, el: HTMLDivElement | null) => void;
   onSelect: (e: React.MouseEvent) => void;
-  onRotate: () => void;
+  onRotate: (delta: number) => void;
   onDelete: () => void;
 }) {
   const { attributes, listeners, setNodeRef, transform, transition } =
@@ -144,25 +151,28 @@ function SortableOrganizeTile({
       } ${highlighted ? 'animate-card-insert' : ''}`}
     >
       <div className="flex items-center justify-between gap-1 mb-1.5">
-        <span
+        <button
+          type="button"
           {...attributes}
           {...listeners}
+          aria-label={`Reorder page ${orderIndex + 1}`}
           onClick={(e) => e.stopPropagation()}
-          className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 dark:text-zinc-300 cursor-grab active:cursor-grabbing"
-          title="Drag to reorder"
+          className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 dark:text-zinc-300 cursor-grab active:cursor-grabbing rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/60"
+          title="Drag to reorder (or press Space + Arrows)"
         >
           <GripVertical className="w-3.5 h-3.5 text-slate-400" />
           {orderIndex + 1}
-        </span>
+        </button>
 
         <div
-          className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity"
+          className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity"
           onClick={(e) => e.stopPropagation()}
         >
           <button
             type="button"
-            onClick={onRotate}
-            title="Rotate 90°"
+            onClick={(e) => onRotate(e.shiftKey ? -90 : 90)}
+            aria-label={`Rotate page ${orderIndex + 1}`}
+            title="Rotate 90° (Shift+Click for counter-clockwise)"
             className="p-1 rounded hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-500"
           >
             <RotateCw className="w-3 h-3" />
@@ -171,6 +181,7 @@ function SortableOrganizeTile({
             type="button"
             disabled={!canDelete}
             onClick={onDelete}
+            aria-label={`Delete page ${orderIndex + 1}`}
             title={
               canDelete ? 'Delete page' : 'At least 1 page must remain in PDF'
             }
@@ -226,13 +237,28 @@ export function OrganizeTool() {
   const queuedToolPaths = useAppStore((s) => s.queuedToolPaths);
   const queuedToolPassword = useAppStore((s) => s.queuedToolPassword);
   const navigate = useAppStore((s) => s.navigate);
+  const setUnsavedWork = useAppStore((s) => s.setUnsavedWork);
+  const requestGuardedAction = useAppStore((s) => s.requestGuardedAction);
 
-  const [sources, setSources] = useState<SourceEntry[]>([]);
-  const [cards, setCards] = useState<OrganizeCard[]>([]);
+  const [history, setHistory] = useState<{
+    past: OrganizeSnapshot[];
+    present: OrganizeSnapshot;
+    future: OrganizeSnapshot[];
+  }>({
+    past: [],
+    present: { sources: [], cards: [] },
+    future: [],
+  });
+  const { sources, cards } = history.present;
+
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [lastClickedIdx, setLastClickedIdx] = useState<number | null>(null);
   const [highlightedIds, setHighlightedIds] = useState<Set<string>>(new Set());
   const [toast, setToast] = useState<FeedbackToast | null>(null);
+  const [pendingInsertEncrypted, setPendingInsertEncrypted] = useState<{
+    path: string;
+    info: PdfDocumentInfo;
+  } | null>(null);
 
   const [confirmReplaceOpen, setConfirmReplaceOpen] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -245,16 +271,53 @@ export function OrganizeTool() {
   const highlightTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 5 } })
+    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
   );
+
+  const commitChange = useCallback(
+    (updater: (prev: OrganizeSnapshot) => OrganizeSnapshot) => {
+      setHistory((h) => ({
+        past: [...h.past.slice(-(MAX_UNDO_STEPS - 1)), h.present],
+        present: updater(h.present),
+        future: [],
+      }));
+    },
+    []
+  );
+
+  const handleUndo = useCallback(() => {
+    setHistory((h) => {
+      if (h.past.length === 0) return h;
+      const previous = h.past[h.past.length - 1];
+      return {
+        past: h.past.slice(0, -1),
+        present: previous,
+        future: [h.present, ...h.future],
+      };
+    });
+    setSelectedIds(new Set());
+    setLastClickedIdx(null);
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    setHistory((h) => {
+      if (h.future.length === 0) return h;
+      const next = h.future[0];
+      return {
+        past: [...h.past.slice(-(MAX_UNDO_STEPS - 1)), h.present],
+        present: next,
+        future: h.future.slice(1),
+      };
+    });
+    setSelectedIds(new Set());
+    setLastClickedIdx(null);
+  }, []);
 
   const registerCardElement = useCallback(
     (id: string, el: HTMLDivElement | null) => {
-      if (el) {
-        cardElementsRef.current.set(id, el);
-      } else {
-        cardElementsRef.current.delete(id);
-      }
+      if (el) cardElementsRef.current.set(id, el);
+      else cardElementsRef.current.delete(id);
     },
     []
   );
@@ -282,35 +345,24 @@ export function OrganizeTool() {
     targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }, [cards]);
 
-  const showToast = (message: string, undoSnapshot: UndoSnapshot) => {
+  const showToast = useCallback((message: string, canUndo = true) => {
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
     }
-    setToast({ id: Date.now(), message, undoSnapshot });
+    setToast({ id: Date.now(), message, canUndo });
     toastTimerRef.current = window.setTimeout(() => {
       setToast(null);
       toastTimerRef.current = null;
     }, 4000);
-  };
+  }, []);
 
-  const dismissToast = () => {
+  const dismissToast = useCallback(() => {
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
       toastTimerRef.current = null;
     }
     setToast(null);
-  };
-
-  const handleUndoToast = () => {
-    if (!toast) return;
-    const { sources: prevSources, cards: prevCards, selectedIds: prevSelected } =
-      toast.undoSnapshot;
-    setSources(prevSources);
-    setCards(prevCards);
-    setSelectedIds(new Set(prevSelected));
-    setLastClickedIdx(null);
-    dismissToast();
-  };
+  }, []);
 
   const buildInitialCards = (entry: SourceEntry): OrganizeCard[] =>
     entry.info.pages.map((p) => ({
@@ -327,28 +379,29 @@ export function OrganizeTool() {
 
   const loadPrimaryPdf = async (path: string, password?: string) => {
     const info = await getPdfDocumentInfo(path, password, false);
-    const srcId = 'primary';
     const entry: SourceEntry = {
-      sourceId: srcId,
+      sourceId: 'primary',
       path,
       password: info.needsPassword ? undefined : password,
       info,
     };
     clearFeedbackTimers();
     pendingScrollCardIdRef.current = null;
-    setSources([entry]);
+    setHistory({
+      past: [],
+      present: {
+        sources: [entry],
+        cards: info.needsPassword ? [] : buildInitialCards(entry),
+      },
+      future: [],
+    });
     setSelectedIds(new Set());
     setLastClickedIdx(null);
     setHighlightedIds(new Set());
+    setPendingInsertEncrypted(null);
     setToast(null);
     setSaveOutcome(null);
     setSaveError(null);
-
-    if (!info.needsPassword) {
-      setCards(buildInitialCards(entry));
-    } else {
-      setCards([]);
-    }
   };
 
   useEffect(() => {
@@ -360,11 +413,89 @@ export function OrganizeTool() {
 
   const primarySource = sources[0] ?? null;
 
-  const handlePickPrimary = async () => {
-    const picked = await pickPdfFiles(false);
-    if (picked[0]) {
-      await loadPrimaryPdf(picked[0]);
+  const hasChanges =
+    primarySource !== null &&
+    !primarySource.info.needsPassword &&
+    (cards.length !== primarySource.info.pages.length ||
+      cards.some(
+        (card, idx) =>
+          card.kind !== 'source' ||
+          card.sourceId !== primarySource.sourceId ||
+          card.pageIndex !== idx ||
+          ((card.extraRotationDegrees % 360) + 360) % 360 !== 0
+      ));
+
+  useEffect(() => {
+    if (hasChanges && primarySource) {
+      setUnsavedWork({
+        source: 'organize',
+        summary: `You have unsaved page changes in "${primarySource.info.fileName}".`,
+      });
+    } else {
+      setUnsavedWork(null);
     }
+  }, [hasChanges, primarySource, setUnsavedWork]);
+
+  useEffect(() => {
+    return () => setUnsavedWork(null);
+  }, [setUnsavedWork]);
+
+  const handlePickPrimary = () => {
+    const run = async () => {
+      const picked = await pickPdfFiles(false);
+      if (picked[0]) {
+        await loadPrimaryPdf(picked[0]);
+      }
+    };
+    if (hasChanges) {
+      requestGuardedAction(() => void run(), 'Discard & Switch PDF');
+    } else {
+      void run();
+    }
+  };
+
+  const triggerHighlight = (ids: string[]) => {
+    setHighlightedIds(new Set(ids));
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedIds(new Set());
+      highlightTimerRef.current = null;
+    }, 1700);
+  };
+
+  const insertCardsAfterSelection = (
+    toInsert: OrganizeCard[],
+    extraSource?: SourceEntry
+  ) => {
+    if (toInsert.length === 0) return;
+    dismissToast();
+    pendingScrollCardIdRef.current = toInsert[0].id;
+    commitChange((prev) => {
+      const nextSources = extraSource
+        ? [...prev.sources, extraSource]
+        : prev.sources;
+      let nextCards: OrganizeCard[];
+      if (selectedIds.size === 0) {
+        nextCards = [...prev.cards, ...toInsert];
+      } else {
+        let lastSelIdx = -1;
+        prev.cards.forEach((c, idx) => {
+          if (selectedIds.has(c.id)) lastSelIdx = idx;
+        });
+        nextCards =
+          lastSelIdx < 0
+            ? [...prev.cards, ...toInsert]
+            : [
+                ...prev.cards.slice(0, lastSelIdx + 1),
+                ...toInsert,
+                ...prev.cards.slice(lastSelIdx + 1),
+              ];
+      }
+      return { sources: nextSources, cards: nextCards };
+    });
+    triggerHighlight(toInsert.map((c) => c.id));
   };
 
   const handleInsertAnotherPdf = async () => {
@@ -372,10 +503,7 @@ export function OrganizeTool() {
     if (!picked[0]) return;
     const info = await getPdfDocumentInfo(picked[0], undefined, false);
     if (info.needsPassword) {
-      setSaveError({
-        code: 'IO_ERROR',
-        message: `'${info.fileName}' is password-protected. Use Merge PDF to unlock and combine encrypted documents.`,
-      });
+      setPendingInsertEncrypted({ path: picked[0], info });
       return;
     }
     const newEntry: SourceEntry = {
@@ -383,8 +511,28 @@ export function OrganizeTool() {
       path: picked[0],
       info,
     };
-    setSources((prev) => [...prev, newEntry]);
-    insertCardsAfterSelection(buildInitialCards(newEntry));
+    insertCardsAfterSelection(buildInitialCards(newEntry), newEntry);
+  };
+
+  const handleUnlockInsertPdf = async (pwd: string) => {
+    if (!pendingInsertEncrypted) return;
+    const info = await getPdfDocumentInfo(
+      pendingInsertEncrypted.path,
+      pwd,
+      false
+    );
+    if (info.needsPassword) {
+      setPendingInsertEncrypted({ path: pendingInsertEncrypted.path, info });
+      return;
+    }
+    const newEntry: SourceEntry = {
+      sourceId: `ins_${counterRef.current++}`,
+      path: pendingInsertEncrypted.path,
+      password: pwd,
+      info,
+    };
+    setPendingInsertEncrypted(null);
+    insertCardsAfterSelection(buildInitialCards(newEntry), newEntry);
   };
 
   const handleInsertBlankPage = () => {
@@ -404,45 +552,128 @@ export function OrganizeTool() {
     ]);
   };
 
-  const insertCardsAfterSelection = (toInsert: OrganizeCard[]) => {
-    if (toInsert.length === 0) return;
-
-    dismissToast();
-    pendingScrollCardIdRef.current = toInsert[0].id;
-    setCards((prev) => {
-      if (selectedIds.size === 0) return [...prev, ...toInsert];
-      let lastSelIdx = -1;
-      prev.forEach((c, idx) => {
-        if (selectedIds.has(c.id)) lastSelIdx = idx;
-      });
-      if (lastSelIdx < 0) return [...prev, ...toInsert];
-      return [
-        ...prev.slice(0, lastSelIdx + 1),
-        ...toInsert,
-        ...prev.slice(lastSelIdx + 1),
-      ];
-    });
-
-    setHighlightedIds(new Set(toInsert.map((c) => c.id)));
-    if (highlightTimerRef.current !== null) {
-      window.clearTimeout(highlightTimerRef.current);
-    }
-    highlightTimerRef.current = window.setTimeout(() => {
-      setHighlightedIds(new Set());
-      highlightTimerRef.current = null;
-    }, 1700);
+  const handleDuplicateSelected = () => {
+    if (selectedIds.size === 0) return;
+    const toDup = cards.filter((c) => selectedIds.has(c.id));
+    if (toDup.length === 0) return;
+    const copies: OrganizeCard[] = toDup.map((c) => ({
+      ...c,
+      id: `card_${counterRef.current++}`,
+    }));
+    insertCardsAfterSelection(copies);
   };
 
+  const rotateSelected = useCallback(
+    (delta: number) => {
+      if (selectedIds.size === 0) return;
+      dismissToast();
+      commitChange((prev) => ({
+        ...prev,
+        cards: prev.cards.map((c) =>
+          selectedIds.has(c.id)
+            ? { ...c, extraRotationDegrees: c.extraRotationDegrees + delta }
+            : c
+        ),
+      }));
+    },
+    [selectedIds, dismissToast, commitChange]
+  );
+
+  const deleteSelected = useCallback(() => {
+    if (selectedIds.size === 0 || selectedIds.size >= cards.length) return;
+    const count = selectedIds.size;
+    const singleIndex =
+      count === 1 ? cards.findIndex((c) => selectedIds.has(c.id)) : -1;
+
+    commitChange((prev) => ({
+      ...prev,
+      cards: prev.cards.filter((c) => !selectedIds.has(c.id)),
+    }));
+    setSelectedIds(new Set());
+    setLastClickedIdx(null);
+    showToast(
+      count === 1 && singleIndex >= 0
+        ? `Page ${singleIndex + 1} deleted`
+        : `${count} pages deleted`,
+      true
+    );
+  }, [selectedIds, cards, commitChange, showToast]);
+
+  const deleteSingleCard = (cardId: string, index: number) => {
+    if (cards.length <= 1) return;
+    commitChange((prev) => ({
+      ...prev,
+      cards: prev.cards.filter((c) => c.id !== cardId),
+    }));
+    setSelectedIds((prev) => {
+      const n = new Set(prev);
+      n.delete(cardId);
+      return n;
+    });
+    setLastClickedIdx(null);
+    showToast(`Page ${index + 1} deleted`, true);
+  };
+
+  // Keyboard shortcuts: Ctrl+Z, Ctrl+Y, Ctrl+A, Delete, Escape, R / Shift+R
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (confirmReplaceOpen) return;
+      const target = e.target as HTMLElement | null;
+      const inEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (inEditable) return;
+
       if (e.key === 'Escape' && selectedIds.size > 0) {
+        e.preventDefault();
         setSelectedIds(new Set());
         setLastClickedIdx(null);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+        return;
+      }
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey))
+      ) {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && cards.length > 0) {
+        e.preventDefault();
+        setSelectedIds(new Set(cards.map((c) => c.id)));
+        return;
+      }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedIds.size > 0) {
+        if (selectedIds.size < cards.length) {
+          e.preventDefault();
+          deleteSelected();
+        }
+        return;
+      }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'r' && selectedIds.size > 0) {
+        e.preventDefault();
+        rotateSelected(e.shiftKey ? -90 : 90);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedIds.size]);
+  }, [
+    confirmReplaceOpen,
+    selectedIds.size,
+    cards,
+    handleUndo,
+    handleRedo,
+    deleteSelected,
+    rotateSelected,
+  ]);
 
   const handleTileClick = (e: React.MouseEvent, cardId: string, index: number) => {
     if (e.shiftKey && lastClickedIdx !== null) {
@@ -468,104 +699,44 @@ export function OrganizeTool() {
     setLastClickedIdx(index);
   };
 
-  const rotateSelected = () => {
-    if (selectedIds.size === 0) return;
-    dismissToast();
-    setCards((prev) =>
-      prev.map((c) =>
-        selectedIds.has(c.id)
-          ? { ...c, extraRotationDegrees: c.extraRotationDegrees + 90 }
-          : c
-      )
-    );
-  };
-
-  const deleteSelected = () => {
-    if (selectedIds.size === 0 || selectedIds.size >= cards.length) return;
-    const snapshot = {
-      sources,
-      cards,
-      selectedIds: new Set(selectedIds),
-    };
-    const count = selectedIds.size;
-    const singleIndex =
-      count === 1 ? cards.findIndex((c) => selectedIds.has(c.id)) : -1;
-
-    setCards((prev) => prev.filter((c) => !selectedIds.has(c.id)));
-    setSelectedIds(new Set());
-    setLastClickedIdx(null);
-    showToast(
-      count === 1 && singleIndex >= 0
-        ? `Page ${singleIndex + 1} deleted`
-        : `${count} pages deleted`,
-      snapshot
-    );
-  };
-
-  const deleteSingleCard = (cardId: string, index: number) => {
-    if (cards.length <= 1) return;
-    const snapshot = {
-      sources,
-      cards,
-      selectedIds: new Set(selectedIds),
-    };
-    setCards((prev) => prev.filter((c) => c.id !== cardId));
-    setSelectedIds((prev) => {
-      const n = new Set(prev);
-      n.delete(cardId);
-      return n;
-    });
-    setLastClickedIdx(null);
-    showToast(`Page ${index + 1} deleted`, snapshot);
-  };
-
-  const hasChanges =
-    primarySource !== null &&
-    !primarySource.info.needsPassword &&
-    (cards.length !== primarySource.info.pages.length ||
-      cards.some(
-        (card, idx) =>
-          card.kind !== 'source' ||
-          card.sourceId !== primarySource.sourceId ||
-          card.pageIndex !== idx ||
-          ((card.extraRotationDegrees % 360) + 360) % 360 !== 0
-      ));
-
   const handleReset = () => {
     if (!primarySource || !hasChanges) return;
-    const snapshot = {
-      sources,
-      cards,
-      selectedIds: new Set(selectedIds),
-    };
     if (highlightTimerRef.current !== null) {
       window.clearTimeout(highlightTimerRef.current);
       highlightTimerRef.current = null;
     }
     pendingScrollCardIdRef.current = null;
-    setSources([primarySource]);
-    setCards(buildInitialCards(primarySource));
+    commitChange(() => ({
+      sources: [primarySource],
+      cards: buildInitialCards(primarySource),
+    }));
     setSelectedIds(new Set());
     setLastClickedIdx(null);
     setHighlightedIds(new Set());
     setSaveOutcome(null);
     setSaveError(null);
-    showToast('Reset to original pages', snapshot);
+    showToast('Reset to original pages', true);
   };
 
   const handleDragEnd = (event: DragEndEvent) => {
     const { active, over } = event;
     if (!over || active.id === over.id) return;
     dismissToast();
-    setCards((prev) => {
-      const oldIdx = prev.findIndex((c) => c.id === active.id);
-      const newIdx = prev.findIndex((c) => c.id === over.id);
-      return oldIdx >= 0 && newIdx >= 0 ? arrayMove(prev, oldIdx, newIdx) : prev;
+    commitChange((prev) => {
+      const oldIdx = prev.cards.findIndex((c) => c.id === active.id);
+      const newIdx = prev.cards.findIndex((c) => c.id === over.id);
+      return {
+        ...prev,
+        cards:
+          oldIdx >= 0 && newIdx >= 0
+            ? arrayMove(prev.cards, oldIdx, newIdx)
+            : prev.cards,
+      };
     });
   };
 
-  const buildRecipeItems = (): PageRecipeItem[] =>
-    cards.map((c) =>
+  const buildRecipeItems = (targetCards: OrganizeCard[]): PageRecipeItem[] =>
+    targetCards.map((c) =>
       c.kind === 'source'
         ? {
             kind: 'source',
@@ -580,6 +751,43 @@ export function OrganizeTool() {
             extraRotationDegrees: c.extraRotationDegrees,
           }
     );
+
+  const handleExtractSelected = async () => {
+    if (!primarySource || selectedIds.size === 0) return;
+    const selectedCards = cards.filter((c) => selectedIds.has(c.id));
+    if (selectedCards.length === 0) return;
+    dismissToast();
+    setSaveError(null);
+    setSaveOutcome(null);
+
+    const suggested = await suggestOutputCopyPath(
+      primarySource.path,
+      '_extracted'
+    );
+    const chosen = await pickSavePdfDestination(
+      suggested,
+      'Extract Selected Pages as PDF'
+    );
+    if (!chosen) return;
+
+    setSaving(true);
+    try {
+      const outcome = await assemblePdf({
+        sources: sources.map((s) => ({
+          sourceId: s.sourceId,
+          path: s.path,
+          password: s.password ?? null,
+        })),
+        items: buildRecipeItems(selectedCards),
+        destinationPath: chosen,
+      });
+      setSaveOutcome(outcome);
+    } catch (err) {
+      setSaveError(normalizeSaveError(err));
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const handleSaveAsCopy = async () => {
     if (!primarySource || cards.length === 0) return;
@@ -605,7 +813,7 @@ export function OrganizeTool() {
           path: s.path,
           password: s.password ?? null,
         })),
-        items: buildRecipeItems(),
+        items: buildRecipeItems(cards),
         destinationPath: chosen,
       });
       setSaveOutcome(outcome);
@@ -631,7 +839,7 @@ export function OrganizeTool() {
           path: s.path,
           password: s.password ?? null,
         })),
-        items: buildRecipeItems(),
+        items: buildRecipeItems(cards),
         replaceOriginalPath: primarySource.path,
       });
       await loadPrimaryPdf(primarySource.path);
@@ -661,7 +869,7 @@ export function OrganizeTool() {
             <span>Organize Pages</span>
           </h1>
           <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-            Drag pages to reorder, rotate, delete, or insert pages.
+            Drag pages to reorder, rotate, duplicate, extract, delete, or insert pages.
           </p>
         </div>
 
@@ -677,6 +885,7 @@ export function OrganizeTool() {
 
       <SaveSuccessBanner
         outcome={saveOutcome}
+        currentTool="organize"
         onDismiss={() => setSaveOutcome(null)}
       />
       <SaveErrorBanner
@@ -686,10 +895,29 @@ export function OrganizeTool() {
         onDismiss={() => setSaveError(null)}
       />
 
+      {pendingInsertEncrypted && (
+        <div className="mb-4">
+          <InlinePasswordCard
+            fileName={pendingInsertEncrypted.info.fileName}
+            errorMessage={pendingInsertEncrypted.info.errorMessage}
+            onUnlock={(pwd) => void handleUnlockInsertPdf(pwd)}
+            onRemove={() => setPendingInsertEncrypted(null)}
+          />
+        </div>
+      )}
+
       {!primarySource ? (
         <div
+          role="button"
+          tabIndex={0}
           onClick={handlePickPrimary}
-          className="p-14 rounded-2xl border-2 border-dashed border-slate-300 dark:border-zinc-800 bg-white/60 dark:bg-zinc-900/40 hover:border-sky-500/60 text-center cursor-pointer transition-colors"
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              handlePickPrimary();
+            }
+          }}
+          className="p-14 rounded-2xl border-2 border-dashed border-slate-300 dark:border-zinc-800 bg-white/60 dark:bg-zinc-900/40 hover:border-sky-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/60 text-center cursor-pointer transition-colors"
         >
           <LayoutPanelTop className="w-9 h-9 text-sky-500 mx-auto mb-3" />
           <p className="text-sm font-semibold text-slate-800 dark:text-zinc-200">
@@ -704,18 +932,61 @@ export function OrganizeTool() {
         />
       ) : (
         <>
-          {/* Action Toolbar (pinned while scrolling long documents) */}
+          {/* Action Toolbar */}
           <div className="sticky top-3 z-20 mb-4 p-3 rounded-xl bg-white/95 dark:bg-zinc-900/95 backdrop-blur-sm border border-slate-200 dark:border-zinc-800 shadow-sm flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
+                disabled={history.past.length === 0}
+                onClick={handleUndo}
+                aria-label="Undo"
+                title="Undo (Ctrl+Z)"
+                className="p-1.5 rounded-lg bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 disabled:opacity-35"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={history.future.length === 0}
+                onClick={handleRedo}
+                aria-label="Redo"
+                title="Redo (Ctrl+Y)"
+                className="p-1.5 rounded-lg bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 disabled:opacity-35"
+              >
+                <Redo2 className="w-3.5 h-3.5" />
+              </button>
+
+              <div className="h-4 w-px bg-slate-200 dark:bg-zinc-700 mx-0.5" />
+
+              <button
+                type="button"
                 disabled={selectedIds.size === 0}
-                onClick={rotateSelected}
-                title="Rotate selected pages 90°"
+                onClick={(e) => rotateSelected(e.shiftKey ? -90 : 90)}
+                title="Rotate selected pages 90° (Shift+Click or Shift+R for counter-clockwise)"
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 disabled:opacity-40"
               >
                 <RotateCw className="w-3.5 h-3.5" />
                 <span>Rotate</span>
+              </button>
+              <button
+                type="button"
+                disabled={selectedIds.size === 0}
+                onClick={handleDuplicateSelected}
+                title="Duplicate selected pages"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 disabled:opacity-40"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>Duplicate</span>
+              </button>
+              <button
+                type="button"
+                disabled={selectedIds.size === 0 || saving}
+                onClick={() => void handleExtractSelected()}
+                title="Save selected pages as a separate PDF"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-zinc-800 hover:bg-sky-500/15 hover:text-sky-700 dark:hover:text-sky-300 disabled:opacity-40"
+              >
+                <FileOutput className="w-3.5 h-3.5" />
+                <span>Extract</span>
               </button>
               <button
                 type="button"
@@ -726,7 +997,7 @@ export function OrganizeTool() {
                 title={
                   selectedIds.size >= cards.length
                     ? 'Cannot delete every page in the PDF'
-                    : 'Delete selected pages'
+                    : 'Delete selected pages (Delete key)'
                 }
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-zinc-800 hover:bg-rose-500/15 hover:text-rose-600 disabled:opacity-40"
               >
@@ -734,7 +1005,7 @@ export function OrganizeTool() {
                 <span>Delete ({selectedIds.size})</span>
               </button>
 
-              <div className="h-4 w-px bg-slate-200 dark:bg-zinc-700 mx-1" />
+              <div className="h-4 w-px bg-slate-200 dark:bg-zinc-700 mx-0.5" />
 
               <button
                 type="button"
@@ -742,11 +1013,11 @@ export function OrganizeTool() {
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700"
               >
                 <FilePlus className="w-3.5 h-3.5" />
-                <span>+ Blank Page</span>
+                <span>+ Blank</span>
               </button>
               <button
                 type="button"
-                onClick={handleInsertAnotherPdf}
+                onClick={() => void handleInsertAnotherPdf()}
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700"
               >
                 <FilePlus2 className="w-3.5 h-3.5" />
@@ -766,6 +1037,7 @@ export function OrganizeTool() {
                 <button
                   type="button"
                   onClick={() => setSelectedIds(new Set(cards.map((c) => c.id)))}
+                  title="Select all pages (Ctrl+A)"
                   className="px-2 py-1 text-slate-500 hover:text-slate-900 dark:hover:text-zinc-200"
                 >
                   Select All
@@ -788,13 +1060,11 @@ export function OrganizeTool() {
                 disabled={!hasChanges}
                 onClick={handleReset}
                 title={
-                  hasChanges
-                    ? 'Reset all page changes'
-                    : 'No changes to reset'
+                  hasChanges ? 'Reset all page changes' : 'No changes to reset'
                 }
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-40"
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-40"
               >
-                <Undo2 className="w-3.5 h-3.5" />
+                <RotateCcw className="w-3.5 h-3.5" />
                 <span>Reset</span>
               </button>
             </div>
@@ -822,19 +1092,20 @@ export function OrganizeTool() {
                     canDelete={cards.length > 1}
                     onRegisterElement={registerCardElement}
                     onSelect={(e) => handleTileClick(e, card.id, idx)}
-                    onRotate={() => {
+                    onRotate={(delta) => {
                       dismissToast();
-                      setCards((prev) =>
-                        prev.map((c) =>
+                      commitChange((prev) => ({
+                        ...prev,
+                        cards: prev.cards.map((c) =>
                           c.id === card.id
                             ? {
                                 ...c,
                                 extraRotationDegrees:
-                                  c.extraRotationDegrees + 90,
+                                  c.extraRotationDegrees + delta,
                               }
                             : c
-                        )
-                      );
+                        ),
+                      }));
                     }}
                     onDelete={() => deleteSingleCard(card.id, idx)}
                   />
@@ -843,7 +1114,7 @@ export function OrganizeTool() {
             </SortableContext>
           </DndContext>
 
-          {/* Safe Save Footer (pinned at bottom of viewport while scrolling) */}
+          {/* Safe Save Footer */}
           <div className="sticky bottom-4 z-20 mt-6 p-4 rounded-xl bg-white/95 dark:bg-zinc-900/95 backdrop-blur-sm border border-slate-200 dark:border-zinc-800 shadow-lg flex flex-wrap items-center justify-between gap-4">
             <div className="text-xs text-slate-600 dark:text-zinc-300">
               <span className="font-semibold text-slate-900 dark:text-zinc-100">
@@ -888,7 +1159,14 @@ export function OrganizeTool() {
       <ToastBanner
         message={toast?.message ?? null}
         onDismiss={dismissToast}
-        onUndo={toast ? handleUndoToast : undefined}
+        onUndo={
+          toast?.canUndo && history.past.length > 0
+            ? () => {
+                handleUndo();
+                dismissToast();
+              }
+            : undefined
+        }
       />
     </div>
   );

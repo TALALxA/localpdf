@@ -331,10 +331,14 @@ pub async fn search_in_pdf(
     path: String,
     query: String,
     password: Option<String>,
+    match_case: Option<bool>,
+    whole_word: Option<bool>,
 ) -> Result<Vec<InDocSearchMatch>, String> {
     let engine = Arc::clone(&state.pdf_engine);
+    let mc = match_case.unwrap_or(false);
+    let ww = whole_word.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        engine.search_in_document(Path::new(&path), &query, password)
+        engine.search_in_document_with_options(Path::new(&path), &query, password, mc, ww)
     })
     .await
     .map_err(|e| format!("In-document search worker error: {e}"))?
@@ -655,6 +659,20 @@ pub async fn import_and_clean_signature_image_cmd(
     })
     .await
     .map_err(|e| format!("Signature import worker error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn rename_saved_signature_cmd(
+    state: State<'_, AppState>,
+    id: String,
+    new_label: String,
+) -> Result<String, String> {
+    let sig_dir = state.signatures_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::pdf::editor::rename_saved_signature(&sig_dir, &id, &new_label)
+    })
+    .await
+    .map_err(|e| format!("Rename signature worker error: {e}"))?
 }
 
 #[tauri::command]

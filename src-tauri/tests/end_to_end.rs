@@ -459,6 +459,7 @@ fn encrypted_pdf_end_to_end_privacy_viewer_merge_split_compress_and_edit() {
                 color_hex: "#0F172A".to_string(),
                 bold: false,
                 italic: false,
+                align: None,
                 cover_background_hex: Some("#FFFFFF".to_string()),
             }],
             added_images: vec![],
@@ -534,6 +535,7 @@ fn unicode_cid_system_font_fallback_and_arabic_rtl_roundtrip() {
                     color_hex: "#1E293B".to_string(),
                     bold: false,
                     italic: false,
+                    align: None,
                     cover_background_hex: Some("#FFFFFF".to_string()),
                 },
                 AddedTextBoxOp {
@@ -548,6 +550,7 @@ fn unicode_cid_system_font_fallback_and_arabic_rtl_roundtrip() {
                     color_hex: "#0F172A".to_string(),
                     bold: true,
                     italic: false,
+                    align: None,
                     cover_background_hex: None,
                 },
                 AddedTextBoxOp {
@@ -562,6 +565,7 @@ fn unicode_cid_system_font_fallback_and_arabic_rtl_roundtrip() {
                     color_hex: "#0F172A".to_string(),
                     bold: false,
                     italic: false,
+                    align: None,
                     cover_background_hex: None,
                 },
             ],

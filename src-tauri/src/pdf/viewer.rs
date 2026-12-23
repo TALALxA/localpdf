@@ -375,6 +375,17 @@ impl PdfEngine {
         query: &str,
         password: Option<String>,
     ) -> Result<Vec<InDocSearchMatch>, String> {
+        self.search_in_document_with_options(pdf_path, query, password, false, false)
+    }
+
+    pub fn search_in_document_with_options(
+        &self,
+        pdf_path: &Path,
+        query: &str,
+        password: Option<String>,
+        match_case: bool,
+        whole_word: bool,
+    ) -> Result<Vec<InDocSearchMatch>, String> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return Ok(Vec::new());
@@ -393,8 +404,8 @@ impl PdfEngine {
 
             let mut matches = Vec::new();
             let search_opts = PdfSearchOptions::new()
-                .match_case(false)
-                .match_whole_word(false);
+                .match_case(match_case)
+                .match_whole_word(whole_word);
 
             for (page_idx, page) in doc.pages().iter().enumerate() {
                 let page_w = page.width().value.max(1.0);
@@ -565,5 +576,28 @@ mod tests {
         let r = &matches[0].rects[0];
         assert!(r.left > 0.05 && r.left < 0.9);
         assert!(r.top > 0.05 && r.top < 0.5);
+
+        // Verify case-sensitive and whole-word search options
+        assert_eq!(
+            engine
+                .search_in_document_with_options(&pdf_path, "high-dpi", None, true, false)
+                .expect("case-sensitive search")
+                .len(),
+            0
+        );
+        assert_eq!(
+            engine
+                .search_in_document_with_options(&pdf_path, "Local", None, false, true)
+                .expect("whole-word partial search")
+                .len(),
+            0
+        );
+        assert_eq!(
+            engine
+                .search_in_document_with_options(&pdf_path, "LocalPDF", None, true, true)
+                .expect("exact case+word search")
+                .len(),
+            1
+        );
     }
 }
