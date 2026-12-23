@@ -24,18 +24,44 @@ pub struct SafeSaveOutcome {
     pub replaced_original_to_recycle_bin: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SafeSaveErrorCode {
+    TargetLocked,
+    VerifyFailed,
+    Cancelled,
+    IoError,
+}
+
+impl SafeSaveErrorCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TargetLocked => "TARGET_LOCKED",
+            Self::VerifyFailed => "VERIFY_FAILED",
+            Self::Cancelled => "CANCELLED",
+            Self::IoError => "IO_ERROR",
+        }
+    }
+}
+
+impl PartialEq<&str> for SafeSaveErrorCode {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
 #[serde(rename_all = "camelCase")]
+#[error("{message}")]
 pub struct SafeSaveError {
-    /// `"TARGET_LOCKED"`, `"VERIFY_FAILED"`, `"CANCELLED"`, or `"IO_ERROR"`
-    pub code: String,
+    pub code: SafeSaveErrorCode,
     pub message: String,
 }
 
 impl SafeSaveError {
     pub fn cancelled() -> Self {
         Self {
-            code: "CANCELLED".to_string(),
+            code: SafeSaveErrorCode::Cancelled,
             message: "Operation cancelled.".to_string(),
         }
     }
@@ -46,7 +72,7 @@ impl SafeSaveError {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
         Self {
-            code: "TARGET_LOCKED".to_string(),
+            code: SafeSaveErrorCode::TargetLocked,
             message: format!(
                 "'{name}' is currently open in another program. Close it and click Retry, or use Save as Copy instead."
             ),
@@ -55,22 +81,16 @@ impl SafeSaveError {
 
     pub fn verify_failed(msg: impl Into<String>) -> Self {
         Self {
-            code: "VERIFY_FAILED".to_string(),
+            code: SafeSaveErrorCode::VerifyFailed,
             message: msg.into(),
         }
     }
 
     pub fn io_error(msg: impl Into<String>) -> Self {
         Self {
-            code: "IO_ERROR".to_string(),
+            code: SafeSaveErrorCode::IoError,
             message: msg.into(),
         }
-    }
-}
-
-impl std::fmt::Display for SafeSaveError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.message)
     }
 }
 

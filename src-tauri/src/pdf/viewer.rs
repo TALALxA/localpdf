@@ -1,14 +1,11 @@
-use crate::index::db::{compute_file_fingerprint, file_size_and_mtime, normalize_path_str};
-use crate::pdf::editable_overlay::strip_editable_overlay_from_path;
+use crate::index::db::{file_size_and_mtime, normalize_path_str};
+use crate::pdf::common::{encode_rgba_to_png_fast, zeroize_optional_password};
 use crate::pdf::engine::PdfEngine;
-use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::{ColorType, ImageEncoder};
 use pdfium_render::prelude::*;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Mutex;
-use zeroize::Zeroizing;
 
 /// Bounded in-memory PNG cache for small page thumbnails (`<= 380px`).
 /// Cleared automatically when the process exits; zero thumbnails are ever written to disk.
@@ -164,8 +161,7 @@ impl PdfEngine {
             };
         }
 
-        let zeroizing_pwd: Option<Zeroizing<String>> =
-            password.filter(|s| !s.is_empty()).map(Zeroizing::new);
+        let zeroizing_pwd = zeroize_optional_password(password);
         let supplied_password = zeroizing_pwd.is_some();
 
         let res = self.with_pdfium(|pdfium| {
@@ -207,7 +203,7 @@ impl PdfEngine {
                         file_name: file_name.clone(),
                         file_size_bytes,
                         is_encrypted: supplied_password
-                            || crate::pdf::annotations_forms::is_pdf_file_encrypted(pdf_path),
+                            || crate::pdf::editor::is_pdf_file_encrypted(pdf_path),
                         needs_password: false,
                         title,
                         author,
@@ -299,17 +295,15 @@ impl PdfEngine {
         }
 
         let clamped_width = target_width_px.clamp(64, 3840);
-        let zeroizing_pwd: Option<Zeroizing<String>> =
-            password.filter(|s| !s.is_empty()).map(Zeroizing::new);
+        let zeroizing_pwd = zeroize_optional_password(password);
         let is_unencrypted_thumb =
             !strip_overlay && zeroizing_pwd.is_none() && clamped_width <= 380;
 
         let cache_key = if is_unencrypted_thumb {
-            thumbnail_cache.and_then(|_| {
-                let (_, mtime) = file_size_and_mtime(pdf_path);
-                let fp = compute_file_fingerprint(pdf_path).ok()?;
-                let short_fp = &fp[..fp.len().min(20)];
-                Some(format!("{short_fp}_{mtime}_p{page_index}_w{clamped_width}"))
+            thumbnail_cache.map(|_| {
+                let (size, mtime) = file_size_and_mtime(pdf_path);
+                let norm = normalize_path_str(pdf_path).to_ascii_lowercase();
+                format!("{norm}|{size}|{mtime}|p{page_index}|w{clamped_width}")
             })
         } else {
             None
@@ -322,16 +316,17 @@ impl PdfEngine {
         }
 
         let stripped_bytes = if strip_overlay && zeroizing_pwd.is_none() {
-            strip_editable_overlay_from_path(pdf_path)
+            self.get_cached_stripped_overlay_bytes(pdf_path)
         } else {
             None
         };
 
-        let png_bytes = self.with_pdfium(|pdfium| {
+        // Keep PDFium lock strictly around rasterization; encode PNG off-lock!
+        let (rgba, w, h) = self.with_pdfium(|pdfium| {
             let pwd_ref = zeroizing_pwd.as_ref().map(|z| z.as_str());
             let doc = if let Some(ref clean_bytes) = stripped_bytes {
                 pdfium
-                    .load_pdf_from_byte_slice(clean_bytes, None)
+                    .load_pdf_from_byte_slice(clean_bytes.as_slice(), None)
                     .map_err(|e| format!("Failed to load stripped PDF for rendering: {e}"))?
             } else {
                 pdfium
@@ -360,20 +355,10 @@ impl PdfEngine {
 
             let w = bitmap.width() as u32;
             let h = bitmap.height() as u32;
-            let rgba = bitmap.as_rgba_bytes();
-
-            let mut png_buf = Vec::with_capacity((w * h) as usize / 2);
-            let encoder = PngEncoder::new_with_quality(
-                &mut png_buf,
-                CompressionType::Fast,
-                FilterType::Adaptive,
-            );
-            encoder
-                .write_image(&rgba, w, h, ColorType::Rgba8.into())
-                .map_err(|e| format!("PNG encoding failed: {e}"))?;
-
-            Ok(png_buf)
+            Ok((bitmap.as_rgba_bytes(), w, h))
         })?;
+
+        let png_bytes = encode_rgba_to_png_fast(&rgba, w, h)?;
 
         if let (Some(cache), Some(key)) = (thumbnail_cache, cache_key) {
             cache.insert(key, png_bytes.clone());
@@ -398,8 +383,7 @@ impl PdfEngine {
             return Err("PDF file does not exist.".to_string());
         }
 
-        let zeroizing_pwd: Option<Zeroizing<String>> =
-            password.filter(|s| !s.is_empty()).map(Zeroizing::new);
+        let zeroizing_pwd = zeroize_optional_password(password);
 
         self.with_pdfium(|pdfium| {
             let pwd_ref = zeroizing_pwd.as_ref().map(|z| z.as_str());

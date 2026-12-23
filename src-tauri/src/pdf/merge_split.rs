@@ -3,6 +3,7 @@ use crate::fs_safe::transaction::{
     SafeSaveError, SafeSaveOutcome, SaveMode,
 };
 use crate::index::db::normalize_path_str;
+use crate::pdf::common::{normalize_lopdf_for_save, zeroize_optional_password};
 use crate::pdf::engine::PdfEngine;
 use crate::pdf::viewer::PdfBookmarkNode;
 use lopdf::{dictionary, Document as LoDocument, Object, ObjectId, StringFormat};
@@ -11,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -148,6 +148,15 @@ pub fn build_assembled_pdf_bytes(
         ));
     }
 
+    let prepared_map = prepare_sources_for_assembly(pdf_engine, sources)?;
+    let source_order: Vec<String> = sources.iter().map(|s| s.source_id.clone()).collect();
+    build_assembled_pdf_bytes_from_prepared(pdf_engine, &prepared_map, &source_order, items)
+}
+
+fn prepare_sources_for_assembly(
+    pdf_engine: &PdfEngine,
+    sources: &[SourcePdfInput],
+) -> Result<HashMap<String, PreparedSource>, SafeSaveError> {
     // 1. Load & decrypt each referenced source PDF into clean normalized in-memory bytes,
     //    and capture its source bookmark hierarchy via our viewer extractor.
     let mut prepared_list: Vec<(String, PreparedSource)> = Vec::with_capacity(sources.len());
@@ -174,8 +183,7 @@ pub fn build_assembled_pdf_bytes(
             )));
         }
 
-        let zero_pwd: Option<Zeroizing<String>> =
-            src.password.clone().filter(|s| !s.is_empty()).map(Zeroizing::new);
+        let zero_pwd = zeroize_optional_password(src.password.clone());
 
         let normalized_bytes = pdf_engine
             .with_pdfium(|pdfium| {
@@ -217,7 +225,20 @@ pub fn build_assembled_pdf_bytes(
         namespace_colliding_acroform_fields(&mut prepared_list);
     }
 
-    let prepared_map: HashMap<String, PreparedSource> = prepared_list.into_iter().collect();
+    Ok(prepared_list.into_iter().collect())
+}
+
+fn build_assembled_pdf_bytes_from_prepared(
+    pdf_engine: &PdfEngine,
+    prepared_map: &HashMap<String, PreparedSource>,
+    source_order: &[String],
+    items: &[PageRecipeItem],
+) -> Result<(Vec<u8>, u32), SafeSaveError> {
+    if items.is_empty() {
+        return Err(SafeSaveError::verify_failed(
+            "Output PDF must contain at least 1 page.",
+        ));
+    }
 
     // Pre-validate every recipe item and build `(source_id, source_page_idx) -> first_dest_page_idx`
     // mapping for bookmark remapping.
@@ -267,7 +288,7 @@ pub fn build_assembled_pdf_bytes(
                 .map_err(|e| format!("Failed creating output PDF: {e}"))?;
 
             let mut loaded_sources: HashMap<&str, PdfDocument<'_>> = HashMap::new();
-            for (src_id, prep) in &prepared_map {
+            for (src_id, prep) in prepared_map {
                 let doc = pdfium
                     .load_pdf_from_byte_slice(&prep.normalized_bytes, None)
                     .map_err(|e| format!("Failed opening normalized source '{src_id}': {e}"))?;
@@ -342,9 +363,9 @@ pub fn build_assembled_pdf_bytes(
 
     // 4. Remap & attach surviving Bookmarks / Outlines across sources
     let mut remapped_bookmarks = Vec::new();
-    for src in sources {
-        if let Some(prep) = prepared_map.get(&src.source_id) {
-            let mapped = remap_bookmark_nodes(&prep.bookmarks, &src.source_id, &page_dest_map);
+    for src_id in source_order {
+        if let Some(prep) = prepared_map.get(src_id) {
+            let mapped = remap_bookmark_nodes(&prep.bookmarks, src_id, &page_dest_map);
             remapped_bookmarks.extend(mapped);
         }
     }
@@ -543,6 +564,9 @@ pub fn execute_split_pdf(
     };
 
     let virtual_stem_anchor = final_dir.join(format!("{stem}.pdf"));
+    // Load & normalize source PDF ONCE outside the slice loop (O(N) instead of O(N^2))
+    let prepared_map = prepare_sources_for_assembly(pdf_engine, sources_slice)?;
+    let source_order = vec![source.source_id.clone()];
     let mut outcomes = Vec::with_capacity(slices.len());
 
     for (suffix, page_indices) in slices {
@@ -556,13 +580,19 @@ pub fn execute_split_pdf(
             .collect();
 
         let target_path = suggest_non_colliding_copy_path(&virtual_stem_anchor, &suffix);
-        let outcome = execute_assemble_and_save(
+        let (pdf_bytes, page_count) = build_assembled_pdf_bytes_from_prepared(
             pdf_engine,
-            sources_slice,
+            &prepared_map,
+            &source_order,
             &items,
+        )?;
+        let outcome = commit_pdf_bytes_safely(
+            &pdf_bytes,
+            page_count,
             SaveMode::SaveAsCopy {
                 destination_path: target_path,
             },
+            pdf_engine,
         )?;
         outcomes.push(outcome);
     }
@@ -665,21 +695,6 @@ pub fn inject_bookmarks_with_lopdf(
         Ok(out_buf)
     } else {
         Ok(pdf_bytes.to_vec())
-    }
-}
-
-fn normalize_lopdf_for_save(doc: &mut LoDocument) {
-    doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
-    for stale_key in [
-        b"Type".as_slice(),
-        b"W".as_slice(),
-        b"Index".as_slice(),
-        b"Filter".as_slice(),
-        b"DecodeParms".as_slice(),
-        b"Length".as_slice(),
-        b"Prev".as_slice(),
-    ] {
-        doc.trailer.remove(stale_key);
     }
 }
 

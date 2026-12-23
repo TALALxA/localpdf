@@ -1,11 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
-  ArrowUpRight,
   Bold,
   CheckSquare,
   ChevronDown,
-  Circle,
   Eraser,
   FilePenLine,
   FilePlus2,
@@ -16,17 +14,13 @@ import {
   LayoutPanelLeft,
   Minus,
   MousePointer,
-  PenLine,
   PenTool,
   Plus,
   Redo2,
   RotateCw,
   Save,
-  Square,
-  Strikethrough,
   Trash2,
   Type,
-  Underline,
   Undo2,
 } from 'lucide-react';
 import {
@@ -47,9 +41,6 @@ import {
   suggestOutputCopyPath,
 } from '../../lib/ipc';
 import type {
-  AddedImageOp,
-  AddedTextBoxOp,
-  EditorAnnotationOp,
   FormFieldUpdateOp,
   PdfDocumentInfo,
   PdfFormFieldInfo,
@@ -58,6 +49,7 @@ import type {
   SafeSaveOutcome,
 } from '../../lib/types';
 import { useAppStore } from '../../stores/appStore';
+import { FormWidgetsOverlay } from '../common/FormWidgetsOverlay';
 import { SignatureModal } from './SignatureModal';
 import {
   InlinePasswordCard,
@@ -65,341 +57,49 @@ import {
   SaveErrorBanner,
   SaveSuccessBanner,
 } from './ToolCommon';
+import { EditVectorOverlay } from './edit/EditVectorOverlay';
+import { EditorThumbButton } from './edit/EditorThumbButton';
+import {
+  computeCornerResize,
+  CornerResizeHandles,
+  getInkBounds,
+  makeId,
+  measureImageDimensions,
+  rotateDataUrl90Cw,
+} from './edit/geometry';
+import {
+  ALL_MARKUP_TOOLS,
+  COLOR_PRESETS,
+  EMPTY_SNAPSHOT,
+  FONT_FAMILIES,
+  MARKUP_GROUPS,
+  MAX_HISTORY_STEPS,
+  type EditorPrimaryMode,
+  type EditorSnapshot,
+  type MarkupSubTool,
+  type ResizeCorner,
+} from './edit/types';
 
-// ============================================================================
-// Editor State & Undo/Redo Snapshot Types
-// ============================================================================
-
-type EditorPrimaryMode = 'select' | 'addText' | 'coverText' | 'markup';
-
-type MarkupSubTool =
-  | 'highlight'
-  | 'underline'
-  | 'strikeout'
-  | 'pen'
-  | 'rectangle'
-  | 'ellipse'
-  | 'line'
-  | 'arrow';
-
-interface AddedTextItem extends AddedTextBoxOp {
-  id: string;
+interface HistoryEntry {
+  snapshot: EditorSnapshot;
+  revision: number;
 }
 
-interface AddedImageItem extends AddedImageOp {
-  id: string;
-  isSignature: boolean;
+interface EditorHistoryState {
+  past: HistoryEntry[];
+  present: EditorSnapshot;
+  future: HistoryEntry[];
+  revision: number;
+  savedRevision: number;
 }
 
-type AnnotationItem = EditorAnnotationOp & {
-  id: string;
+const INITIAL_HISTORY: EditorHistoryState = {
+  past: [],
+  present: EMPTY_SNAPSHOT,
+  future: [],
+  revision: 0,
+  savedRevision: 0,
 };
-
-interface EditorSnapshot {
-  addedTexts: AddedTextItem[];
-  addedImages: AddedImageItem[];
-  annotations: AnnotationItem[];
-  /** Keyed by `widgetId` (`p{page}_a{annot}`) */
-  formValues: Record<string, { textValue: string; checked: boolean }>;
-}
-
-const EMPTY_SNAPSHOT: EditorSnapshot = {
-  addedTexts: [],
-  addedImages: [],
-  annotations: [],
-  formValues: {},
-};
-
-const MAX_HISTORY_STEPS = 60;
-
-const COLOR_PRESETS = [
-  '#0F172A',
-  '#1D4ED8',
-  '#047857',
-  '#DC2626',
-  '#D97706',
-  '#FACC15',
-  '#7C3AED',
-];
-
-const FONT_FAMILIES = [
-  { value: 'sans', label: 'Sans-serif' },
-  { value: 'calibri', label: 'Modern Sans' },
-  { value: 'serif', label: 'Serif' },
-  { value: 'mono', label: 'Monospace' },
-];
-
-interface MarkupToolOption {
-  id: MarkupSubTool;
-  label: string;
-  icon: typeof Highlighter;
-}
-
-const MARKUP_GROUPS: { label: string; items: MarkupToolOption[] }[] = [
-  {
-    label: 'Text Markup',
-    items: [
-      { id: 'highlight', label: 'Highlight', icon: Highlighter },
-      { id: 'underline', label: 'Underline', icon: Underline },
-      { id: 'strikeout', label: 'Strikethrough', icon: Strikethrough },
-    ],
-  },
-  {
-    label: 'Draw & Shapes',
-    items: [
-      { id: 'pen', label: 'Pen', icon: PenLine },
-      { id: 'rectangle', label: 'Box', icon: Square },
-      { id: 'ellipse', label: 'Circle', icon: Circle },
-      { id: 'line', label: 'Line', icon: Minus },
-      { id: 'arrow', label: 'Arrow', icon: ArrowUpRight },
-    ],
-  },
-];
-
-const ALL_MARKUP_TOOLS: MarkupToolOption[] = MARKUP_GROUPS.flatMap(
-  (g) => g.items
-);
-
-function getInkBounds(points: [number, number][]): {
-  minX: number;
-  minY: number;
-  maxX: number;
-  maxY: number;
-} {
-  let minX = 1;
-  let minY = 1;
-  let maxX = 0;
-  let maxY = 0;
-  for (const [x, y] of points) {
-    if (x < minX) minX = x;
-    if (y < minY) minY = y;
-    if (x > maxX) maxX = x;
-    if (y > maxY) maxY = y;
-  }
-  return { minX, minY, maxX, maxY };
-}
-
-type ResizeCorner = 'nw' | 'ne' | 'sw' | 'se';
-
-function computeCornerResize(
-  corner: ResizeCorner,
-  origLeft: number,
-  origTop: number,
-  origWidth: number,
-  origHeight: number,
-  dx: number,
-  dy: number,
-  minW: number,
-  minH: number,
-  lockAspect: boolean
-): { left: number; top: number; width: number; height: number } {
-  const origRight = origLeft + origWidth;
-  const origBottom = origTop + origHeight;
-  const moveLeft = corner === 'nw' || corner === 'sw';
-  const moveTop = corner === 'nw' || corner === 'ne';
-
-  let left = moveLeft
-    ? Math.max(0, Math.min(origRight - minW, origLeft + dx))
-    : origLeft;
-  const right = moveLeft
-    ? origRight
-    : Math.max(origLeft + minW, Math.min(1, origRight + dx));
-  let top = moveTop
-    ? Math.max(0, Math.min(origBottom - minH, origTop + dy))
-    : origTop;
-  const bottom = moveTop
-    ? origBottom
-    : Math.max(origTop + minH, Math.min(1, origBottom + dy));
-
-  let width = right - left;
-  let height = bottom - top;
-
-  if (lockAspect && origWidth > 0.0001 && origHeight > 0.0001) {
-    const ratio = origHeight / origWidth;
-    const maxAvailHeight = moveTop ? origBottom : 1 - origTop;
-    const maxAvailWidth = moveLeft ? origRight : 1 - origLeft;
-
-    let targetH = width * ratio;
-    if (targetH > maxAvailHeight) {
-      targetH = maxAvailHeight;
-      width = Math.max(minW, Math.min(maxAvailWidth, targetH / ratio));
-    }
-    if (targetH < minH) {
-      targetH = minH;
-      width = Math.max(minW, Math.min(maxAvailWidth, targetH / ratio));
-    }
-    height = targetH;
-
-    if (moveLeft) {
-      left = origRight - width;
-    }
-    if (moveTop) {
-      top = origBottom - height;
-    }
-  }
-
-  return { left, top, width, height };
-}
-
-const RESIZE_CORNERS: { id: ResizeCorner; pos: string; cursor: string }[] = [
-  { id: 'nw', pos: '-top-1.5 -left-1.5', cursor: 'cursor-nwse-resize' },
-  { id: 'ne', pos: '-top-1.5 -right-1.5', cursor: 'cursor-nesw-resize' },
-  { id: 'sw', pos: '-bottom-1.5 -left-1.5', cursor: 'cursor-nesw-resize' },
-  { id: 'se', pos: '-bottom-1.5 -right-1.5', cursor: 'cursor-nwse-resize' },
-];
-
-function CornerResizeHandles({
-  onStartResize,
-  small = false,
-}: {
-  onStartResize: (e: React.PointerEvent, corner: ResizeCorner) => void;
-  small?: boolean;
-}) {
-  const sizeClass = small ? 'w-3 h-3' : 'w-3.5 h-3.5';
-  return (
-    <>
-      {RESIZE_CORNERS.map((c) => (
-        <div
-          key={c.id}
-          onPointerDown={(e) => onStartResize(e, c.id)}
-          title="Drag to resize"
-          className={`pointer-events-auto absolute ${c.pos} ${sizeClass} rounded-full bg-rose-600 border-2 border-white shadow ${c.cursor}`}
-        />
-      ))}
-    </>
-  );
-}
-
-function makeId(prefix: string): string {
-  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-}
-
-function measureImageDimensions(
-  dataUrl: string
-): Promise<{ width: number; height: number }> {
-  return new Promise((resolve) => {
-    const img = new window.Image();
-    img.onload = () => {
-      resolve({
-        width: Math.max(1, img.naturalWidth),
-        height: Math.max(1, img.naturalHeight),
-      });
-    };
-    img.onerror = () => resolve({ width: 300, height: 120 });
-    img.src = dataUrl;
-  });
-}
-
-function rotateDataUrl90Cw(dataUrl: string): Promise<string> {
-  return new Promise((resolve) => {
-    const img = new window.Image();
-    img.onload = () => {
-      const c = document.createElement('canvas');
-      c.width = Math.max(1, img.naturalHeight);
-      c.height = Math.max(1, img.naturalWidth);
-      const ctx = c.getContext('2d');
-      if (!ctx) {
-        resolve(dataUrl);
-        return;
-      }
-      ctx.translate(c.width, 0);
-      ctx.rotate(Math.PI / 2);
-      ctx.drawImage(img, 0, 0);
-      resolve(c.toDataURL('image/png'));
-    };
-    img.onerror = () => resolve(dataUrl);
-    img.src = dataUrl;
-  });
-}
-
-function isSnapshotChanged(
-  snap: EditorSnapshot,
-  baseline: EditorSnapshot
-): boolean {
-  return JSON.stringify(snap) !== JSON.stringify(baseline);
-}
-
-// ============================================================================
-// Sidebar Page Thumbnail Button
-// ============================================================================
-
-function EditorThumbButton({
-  docPath,
-  password,
-  pageIndex,
-  active,
-  editBadgeCount,
-  onClick,
-}: {
-  docPath: string;
-  password?: string;
-  pageIndex: number;
-  active: boolean;
-  editBadgeCount: number;
-  onClick: () => void;
-}) {
-  const [url, setUrl] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    let created: string | null = null;
-    renderPdfPageBlobUrl(docPath, pageIndex, 160, password)
-      .then((u) => {
-        if (cancelled) {
-          URL.revokeObjectURL(u);
-          return;
-        }
-        created = u;
-        setUrl(u);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-      if (created) URL.revokeObjectURL(created);
-    };
-  }, [docPath, pageIndex, password]);
-
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={`relative w-full p-2 rounded-xl flex flex-col items-center gap-1 transition-colors ${
-        active
-          ? 'bg-rose-500/15 ring-1 ring-rose-500'
-          : 'hover:bg-slate-200/70 dark:hover:bg-zinc-800/80'
-      }`}
-    >
-      <div className="w-24 aspect-[1/1.38] bg-white rounded-md border border-slate-200 dark:border-zinc-700 overflow-hidden flex items-center justify-center shadow-2xs">
-        {url ? (
-          <img
-            src={url}
-            alt={`Page ${pageIndex + 1}`}
-            draggable={false}
-            className="max-w-full max-h-full object-contain"
-          />
-        ) : (
-          <span className="text-[10px] text-slate-400">p.{pageIndex + 1}</span>
-        )}
-      </div>
-      <div className="flex items-center gap-1.5">
-        <span
-          className={`text-[11px] font-medium ${
-            active
-              ? 'text-rose-600 dark:text-rose-400'
-              : 'text-slate-500 dark:text-zinc-400'
-          }`}
-        >
-          {pageIndex + 1}
-        </span>
-        {editBadgeCount > 0 && (
-          <span className="px-1.5 py-0.2 rounded-full text-[9px] font-semibold bg-rose-600 text-white">
-            {editBadgeCount}
-          </span>
-        )}
-      </div>
-    </button>
-  );
-}
 
 // ============================================================================
 // Main EditTool Component
@@ -459,20 +159,11 @@ export function EditTool() {
   const [sigModalOpen, setSigModalOpen] = useState(false);
   const [confirmReplaceOpen, setConfirmReplaceOpen] = useState(false);
 
-  // Undo / Redo snapshot stack & loaded document baseline (single atomic state for React StrictMode safety)
-  const [initialSnapshot, setInitialSnapshot] =
-    useState<EditorSnapshot>(EMPTY_SNAPSHOT);
-  const [history, setHistory] = useState<{
-    past: EditorSnapshot[];
-    present: EditorSnapshot;
-    future: EditorSnapshot[];
-  }>({
-    past: [],
-    present: EMPTY_SNAPSHOT,
-    future: [],
-  });
+  // Undo / Redo snapshot stack with O(1) revision tracking (avoids 60Hz JSON.stringify during drag)
+  const [history, setHistory] = useState<EditorHistoryState>(INITIAL_HISTORY);
   const { past, present, future } = history;
   const canvasScrollRef = useRef<HTMLDivElement | null>(null);
+  const pageBitmapUrlRef = useRef<string | null>(null);
 
   // Crash recovery banner
   const [pendingRecovery, setPendingRecovery] =
@@ -550,9 +241,14 @@ export function EditTool() {
     (updater: (prev: EditorSnapshot) => EditorSnapshot) => {
       lastCoalesceRef.current = null;
       setHistory((h) => ({
-        past: [...h.past.slice(-(MAX_HISTORY_STEPS - 1)), h.present],
+        past: [
+          ...h.past.slice(-(MAX_HISTORY_STEPS - 1)),
+          { snapshot: h.present, revision: h.revision },
+        ],
         present: updater(h.present),
         future: [],
+        revision: h.revision + 1,
+        savedRevision: h.savedRevision,
       }));
     },
     []
@@ -571,9 +267,14 @@ export function EditTool() {
       setHistory((h) => ({
         past: shouldCoalesce
           ? h.past
-          : [...h.past.slice(-(MAX_HISTORY_STEPS - 1)), h.present],
+          : [
+              ...h.past.slice(-(MAX_HISTORY_STEPS - 1)),
+              { snapshot: h.present, revision: h.revision },
+            ],
         present: updater(h.present),
         future: [],
+        revision: h.revision + 1,
+        savedRevision: h.savedRevision,
       }));
     },
     []
@@ -585,8 +286,10 @@ export function EditTool() {
       const previous = h.past[h.past.length - 1];
       return {
         past: h.past.slice(0, -1),
-        present: previous,
-        future: [h.present, ...h.future],
+        present: previous.snapshot,
+        future: [{ snapshot: h.present, revision: h.revision }, ...h.future],
+        revision: previous.revision,
+        savedRevision: h.savedRevision,
       };
     });
   }, []);
@@ -596,9 +299,14 @@ export function EditTool() {
       if (h.future.length === 0) return h;
       const next = h.future[0];
       return {
-        past: [...h.past.slice(-(MAX_HISTORY_STEPS - 1)), h.present],
-        present: next,
+        past: [
+          ...h.past.slice(-(MAX_HISTORY_STEPS - 1)),
+          { snapshot: h.present, revision: h.revision },
+        ],
+        present: next.snapshot,
         future: h.future.slice(1),
+        revision: next.revision,
+        savedRevision: h.savedRevision,
       };
     });
   }, []);
@@ -642,8 +350,7 @@ export function EditTool() {
     if (!sourcePath) {
       setDocInfo(null);
       setFormFields([]);
-      setInitialSnapshot(EMPTY_SNAPSHOT);
-      setHistory({ past: [], present: EMPTY_SNAPSHOT, future: [] });
+      setHistory(INITIAL_HISTORY);
       setPendingRecovery(null);
       return;
     }
@@ -703,8 +410,13 @@ export function EditTool() {
           };
 
           setSelectedItemId(null);
-          setInitialSnapshot(hydratedSnapshot);
-          setHistory({ past: [], present: hydratedSnapshot, future: [] });
+          setHistory({
+            past: [],
+            present: hydratedSnapshot,
+            future: [],
+            revision: 0,
+            savedRevision: 0,
+          });
           setMode('select');
 
           // Check crash-recovery draft (never stored for encrypted PDFs)
@@ -772,10 +484,10 @@ export function EditTool() {
             URL.revokeObjectURL(u);
             return;
           }
-          setPageBitmapUrl((prev) => {
-            if (prev) URL.revokeObjectURL(prev);
-            return u;
-          });
+          const prev = pageBitmapUrlRef.current;
+          pageBitmapUrlRef.current = u;
+          setPageBitmapUrl(u);
+          if (prev && prev !== u) URL.revokeObjectURL(prev);
         })
         .catch(() => {});
     }, 60);
@@ -793,20 +505,17 @@ export function EditTool() {
     reloadNonce,
   ]);
 
-  // Cleanup bitmap blob URL on unmount
+  // Cleanup bitmap blob URL on unmount without mutating state
   useEffect(() => {
     return () => {
-      setPageBitmapUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return null;
-      });
+      if (pageBitmapUrlRef.current) {
+        URL.revokeObjectURL(pageBitmapUrlRef.current);
+        pageBitmapUrlRef.current = null;
+      }
     };
   }, []);
 
-  const hasUnsavedChanges = useMemo(
-    () => isSnapshotChanged(present, initialSnapshot),
-    [present, initialSnapshot]
-  );
+  const hasUnsavedChanges = history.revision !== history.savedRevision;
 
   // Debounced crash-recovery auto-save (skipped automatically for encrypted PDFs)
   useEffect(() => {
@@ -1162,10 +871,15 @@ export function EditTool() {
 
         return {
           past: shouldPushUndo
-            ? [...h.past.slice(-(MAX_HISTORY_STEPS - 1)), g.preGestureSnapshot]
+            ? [
+                ...h.past.slice(-(MAX_HISTORY_STEPS - 1)),
+                { snapshot: g.preGestureSnapshot, revision: h.revision },
+              ]
             : h.past,
           present: nextPresent,
           future: shouldPushUndo ? [] : h.future,
+          revision: h.revision + 1,
+          savedRevision: h.savedRevision,
         };
       });
       return;
@@ -1581,6 +1295,7 @@ export function EditTool() {
         destinationPath: dest,
       });
       setSaveOutcome(outcome);
+      setHistory((h) => ({ ...h, savedRevision: h.revision }));
       await clearRecoveryDraft(sourcePath);
     } catch (err) {
       setSaveError(normalizeSaveError(err));
@@ -1605,6 +1320,7 @@ export function EditTool() {
         replaceOriginalPath: sourcePath,
       });
       setSaveOutcome(outcome);
+      setHistory((h) => ({ ...h, savedRevision: h.revision }));
       await clearRecoveryDraft(sourcePath);
       // Reload freshly replaced PDF so all committed edits become native PDF objects
       setReloadNonce((n) => n + 1);
@@ -2487,440 +2203,19 @@ export function EditTool() {
                   </div>
                 )}
 
-                {/* 1. Vector SVG Layer for Freehand Ink & Shapes (Rectangle, Ellipse, Line, Arrow) */}
-                <svg
-                  viewBox="0 0 1000 1000"
-                  preserveAspectRatio="none"
-                  style={{ pointerEvents: 'none' }}
-                  className="absolute inset-0 z-10 w-full h-full"
-                >
-                  {currentPageAnnotations.map((ann) => {
-                    const isSel = ann.id === selectedItemId;
-                    if (ann.kind === 'freehandInk') {
-                      const d = ann.points
-                        .map(
-                          ([x, y], idx) =>
-                            `${idx === 0 ? 'M' : 'L'} ${x * 1000} ${y * 1000}`
-                        )
-                        .join(' ');
-                      const sw = ann.strokeWidthPts * 1.6;
-                      return (
-                        <g
-                          key={ann.id}
-                          onPointerDown={(e) =>
-                            beginInkGesture(e, ann.id, ann.points)
-                          }
-                          className="cursor-move"
-                        >
-                          <path
-                            d={d}
-                            fill="none"
-                            stroke="transparent"
-                            strokeWidth={Math.max(18, sw + 14)}
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            style={{ pointerEvents: 'stroke' }}
-                          />
-                          <path
-                            d={d}
-                            fill="none"
-                            stroke={ann.colorHex}
-                            strokeWidth={sw}
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            style={{ pointerEvents: 'none' }}
-                            className={isSel ? 'opacity-85' : ''}
-                          />
-                        </g>
-                      );
-                    }
-                    if (ann.kind === 'shape') {
-                      const x1 = ann.startX * 1000;
-                      const y1 = ann.startY * 1000;
-                      const x2 = ann.endX * 1000;
-                      const y2 = ann.endY * 1000;
-                      const sw = ann.strokeWidthPts * 1.6;
-                      const hitW = Math.max(18, sw + 14);
-
-                      if (ann.shapeType === 'rectangle') {
-                        const rx = Math.min(x1, x2);
-                        const ry = Math.min(y1, y2);
-                        const rw = Math.abs(x2 - x1);
-                        const rh = Math.abs(y2 - y1);
-                        return (
-                          <g
-                            key={ann.id}
-                            onPointerDown={(e) =>
-                              beginShapeGesture(
-                                e,
-                                'move',
-                                ann.id,
-                                ann.startX,
-                                ann.startY,
-                                ann.endX,
-                                ann.endY
-                              )
-                            }
-                            className="cursor-move"
-                          >
-                            <rect
-                              x={rx}
-                              y={ry}
-                              width={rw}
-                              height={rh}
-                              fill="none"
-                              stroke="transparent"
-                              strokeWidth={hitW}
-                              style={{ pointerEvents: 'stroke' }}
-                            />
-                            <rect
-                              x={rx}
-                              y={ry}
-                              width={rw}
-                              height={rh}
-                              fill={ann.fillColorHex ?? 'none'}
-                              stroke={ann.strokeColorHex}
-                              strokeWidth={sw}
-                              style={{ pointerEvents: 'none' }}
-                            />
-                          </g>
-                        );
-                      }
-                      if (ann.shapeType === 'ellipse') {
-                        const cx = (x1 + x2) / 2;
-                        const cy = (y1 + y2) / 2;
-                        const erx = Math.abs(x2 - x1) / 2;
-                        const ery = Math.abs(y2 - y1) / 2;
-                        return (
-                          <g
-                            key={ann.id}
-                            onPointerDown={(e) =>
-                              beginShapeGesture(
-                                e,
-                                'move',
-                                ann.id,
-                                ann.startX,
-                                ann.startY,
-                                ann.endX,
-                                ann.endY
-                              )
-                            }
-                            className="cursor-move"
-                          >
-                            <ellipse
-                              cx={cx}
-                              cy={cy}
-                              rx={erx}
-                              ry={ery}
-                              fill="none"
-                              stroke="transparent"
-                              strokeWidth={hitW}
-                              style={{ pointerEvents: 'stroke' }}
-                            />
-                            <ellipse
-                              cx={cx}
-                              cy={cy}
-                              rx={erx}
-                              ry={ery}
-                              fill={ann.fillColorHex ?? 'none'}
-                              stroke={ann.strokeColorHex}
-                              strokeWidth={sw}
-                              style={{ pointerEvents: 'none' }}
-                            />
-                          </g>
-                        );
-                      }
-                      return (
-                        <g
-                          key={ann.id}
-                          onPointerDown={(e) =>
-                            beginShapeGesture(
-                              e,
-                              'move',
-                              ann.id,
-                              ann.startX,
-                              ann.startY,
-                              ann.endX,
-                              ann.endY
-                            )
-                          }
-                          className="cursor-move"
-                        >
-                          <line
-                            x1={x1}
-                            y1={y1}
-                            x2={x2}
-                            y2={y2}
-                            stroke="transparent"
-                            strokeWidth={hitW}
-                            strokeLinecap="round"
-                            style={{ pointerEvents: 'stroke' }}
-                          />
-                          <line
-                            x1={x1}
-                            y1={y1}
-                            x2={x2}
-                            y2={y2}
-                            stroke={ann.strokeColorHex}
-                            strokeWidth={sw}
-                            strokeLinecap="round"
-                            style={{ pointerEvents: 'none' }}
-                          />
-                          {ann.shapeType === 'arrow' &&
-                            (() => {
-                              const angle = Math.atan2(y2 - y1, x2 - x1);
-                              const hLen = 18;
-                              const wx1 =
-                                x2 +
-                                hLen * Math.cos(angle + Math.PI - 0.48);
-                              const wy1 =
-                                y2 +
-                                hLen * Math.sin(angle + Math.PI - 0.48);
-                              const wx2 =
-                                x2 +
-                                hLen * Math.cos(angle + Math.PI + 0.48);
-                              const wy2 =
-                                y2 +
-                                hLen * Math.sin(angle + Math.PI + 0.48);
-                              const pts = `${wx1},${wy1} ${x2},${y2} ${wx2},${wy2}`;
-                              return (
-                                <>
-                                  <polyline
-                                    points={pts}
-                                    fill="none"
-                                    stroke="transparent"
-                                    strokeWidth={hitW}
-                                    strokeLinecap="round"
-                                    strokeLinejoin="round"
-                                    style={{ pointerEvents: 'stroke' }}
-                                  />
-                                  <polyline
-                                    points={pts}
-                                    fill="none"
-                                    stroke={ann.strokeColorHex}
-                                    strokeWidth={sw}
-                                    strokeLinecap="round"
-                                    strokeLinejoin="round"
-                                    style={{ pointerEvents: 'none' }}
-                                  />
-                                </>
-                              );
-                            })()}
-                        </g>
-                      );
-                    }
-                    return null;
-                  })}
-
-                  {/* Live Draft Ink Stroke while drawing */}
-                  {draftInkPoints && draftInkPoints.length >= 2 && (
-                    <path
-                      d={draftInkPoints
-                        .map(
-                          ([x, y], idx) =>
-                            `${idx === 0 ? 'M' : 'L'} ${x * 1000} ${y * 1000}`
-                        )
-                        .join(' ')}
-                      fill="none"
-                      stroke={markupColor}
-                      strokeWidth={strokeWidthPts * 1.6}
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  )}
-                </svg>
-
-                {/* Selection & Resize/Endpoint Handles for Selected Vector Shapes & Freehand Ink */}
-                {selectedAnnotationItem &&
-                  selectedAnnotationItem.pageIndex === activePage &&
-                  selectedAnnotationItem.kind === 'freehandInk' &&
-                  (() => {
-                    const { minX, minY, maxX, maxY } = getInkBounds(
-                      selectedAnnotationItem.points
-                    );
-                    const pad = 0.008;
-                    const left = Math.max(0, minX - pad);
-                    const top = Math.max(0, minY - pad);
-                    const width = Math.min(1 - left, maxX - minX + pad * 2);
-                    const height = Math.min(1 - top, maxY - minY + pad * 2);
-                    return (
-                      <div
-                        style={{
-                          left: `${left * 100}%`,
-                          top: `${top * 100}%`,
-                          width: `${Math.max(0.02, width) * 100}%`,
-                          height: `${Math.max(0.02, height) * 100}%`,
-                        }}
-                        onPointerDown={(e) =>
-                          beginInkGesture(
-                            e,
-                            selectedAnnotationItem.id,
-                            selectedAnnotationItem.points
-                          )
-                        }
-                        className="absolute z-20 border border-dashed border-rose-500 rounded cursor-move"
-                      />
-                    );
-                  })()}
-
-                {selectedAnnotationItem &&
-                  selectedAnnotationItem.pageIndex === activePage &&
-                  selectedAnnotationItem.kind === 'shape' &&
-                  (selectedAnnotationItem.shapeType === 'line' ||
-                  selectedAnnotationItem.shapeType === 'arrow' ? (
-                    <>
-                      <div
-                        style={{
-                          left: `${selectedAnnotationItem.startX * 100}%`,
-                          top: `${selectedAnnotationItem.startY * 100}%`,
-                        }}
-                        onPointerDown={(e) =>
-                          beginShapeGesture(
-                            e,
-                            'shapeStart',
-                            selectedAnnotationItem.id,
-                            selectedAnnotationItem.startX,
-                            selectedAnnotationItem.startY,
-                            selectedAnnotationItem.endX,
-                            selectedAnnotationItem.endY
-                          )
-                        }
-                        title="Drag start point"
-                        className="absolute z-30 -translate-x-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full bg-rose-600 border-2 border-white shadow cursor-grab active:cursor-grabbing"
-                      />
-                      <div
-                        style={{
-                          left: `${selectedAnnotationItem.endX * 100}%`,
-                          top: `${selectedAnnotationItem.endY * 100}%`,
-                        }}
-                        onPointerDown={(e) =>
-                          beginShapeGesture(
-                            e,
-                            'shapeEnd',
-                            selectedAnnotationItem.id,
-                            selectedAnnotationItem.startX,
-                            selectedAnnotationItem.startY,
-                            selectedAnnotationItem.endX,
-                            selectedAnnotationItem.endY
-                          )
-                        }
-                        title="Drag end point"
-                        className="absolute z-30 -translate-x-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full bg-rose-600 border-2 border-white shadow cursor-grab active:cursor-grabbing"
-                      />
-                    </>
-                  ) : (
-                    (() => {
-                      const minX = Math.min(
-                        selectedAnnotationItem.startX,
-                        selectedAnnotationItem.endX
-                      );
-                      const minY = Math.min(
-                        selectedAnnotationItem.startY,
-                        selectedAnnotationItem.endY
-                      );
-                      const w = Math.abs(
-                        selectedAnnotationItem.endX -
-                          selectedAnnotationItem.startX
-                      );
-                      const h = Math.abs(
-                        selectedAnnotationItem.endY -
-                          selectedAnnotationItem.startY
-                      );
-                      return (
-                        <div
-                          style={{
-                            left: `${minX * 100}%`,
-                            top: `${minY * 100}%`,
-                            width: `${w * 100}%`,
-                            height: `${h * 100}%`,
-                          }}
-                          className="absolute z-20 border border-dashed border-rose-500 pointer-events-none"
-                        >
-                          <CornerResizeHandles
-                            onStartResize={(e, corner) =>
-                              beginShapeGesture(
-                                e,
-                                'resize',
-                                selectedAnnotationItem.id,
-                                selectedAnnotationItem.startX,
-                                selectedAnnotationItem.startY,
-                                selectedAnnotationItem.endX,
-                                selectedAnnotationItem.endY,
-                                corner
-                              )
-                            }
-                          />
-                        </div>
-                      );
-                    })()
-                  ))}
-
-                {/* 2. Text Markup Annotations (Highlight, Underline, Strikethrough) */}
-                {currentPageAnnotations.map((ann) => {
-                  const isSel = ann.id === selectedItemId;
-                  if (ann.kind === 'textMarkup') {
-                    return (
-                      <div
-                        key={ann.id}
-                        style={{
-                          left: `${ann.left * 100}%`,
-                          top: `${ann.top * 100}%`,
-                          width: `${ann.width * 100}%`,
-                          height: `${ann.height * 100}%`,
-                          backgroundColor:
-                            ann.markupType === 'highlight'
-                              ? `${ann.colorHex}58`
-                              : 'transparent',
-                          borderBottom:
-                            ann.markupType === 'underline'
-                              ? `2.5px solid ${ann.colorHex}`
-                              : undefined,
-                        }}
-                        onPointerDown={(e) =>
-                          beginItemGesture(
-                            e,
-                            'move',
-                            'textMarkup',
-                            ann.id,
-                            ann.left,
-                            ann.top,
-                            ann.width,
-                            ann.height
-                          )
-                        }
-                        className={`absolute z-15 cursor-move ${
-                          isSel ? 'ring-2 ring-rose-500' : 'hover:ring-1 hover:ring-rose-400/70'
-                        }`}
-                      >
-                        {ann.markupType === 'strikeout' && (
-                          <div
-                            style={{ backgroundColor: ann.colorHex }}
-                            className="w-full h-[2.5px] absolute top-1/2 -translate-y-1/2 pointer-events-none"
-                          />
-                        )}
-                        {isSel && (
-                          <CornerResizeHandles
-                            small
-                            onStartResize={(e, corner) =>
-                              beginItemGesture(
-                                e,
-                                'resize',
-                                'textMarkup',
-                                ann.id,
-                                ann.left,
-                                ann.top,
-                                ann.width,
-                                ann.height,
-                                corner
-                              )
-                            }
-                          />
-                        )}
-                      </div>
-                    );
-                  }
-                  return null;
-                })}
+                {/* 1-3. Vector SVG Annotations, Handles & Text Markups */}
+                <EditVectorOverlay
+                  activePage={activePage}
+                  currentPageAnnotations={currentPageAnnotations}
+                  selectedItemId={selectedItemId}
+                  selectedAnnotationItem={selectedAnnotationItem}
+                  draftInkPoints={draftInkPoints}
+                  markupColor={markupColor}
+                  strokeWidthPts={strokeWidthPts}
+                  beginInkGesture={beginInkGesture}
+                  beginShapeGesture={beginShapeGesture}
+                  beginItemGesture={beginItemGesture}
+                />
 
                 {/* 4. Added Text & Cover-and-Text Boxes */}
                 {currentPageTexts.map((tb) => {
@@ -3094,149 +2389,53 @@ export function EditTool() {
                 })}
 
                 {/* 6. Interactive Form Widget Overlays (`select` mode) */}
-                {mode === 'select' &&
-                  currentPageForms.map((field) => {
-                    const state = present.formValues[field.widgetId] ?? {
-                      textValue: field.textValue,
-                      checked: field.checked,
-                    };
-
-                    return (
-                      <div
-                        key={field.widgetId}
-                        onPointerDown={(e) => e.stopPropagation()}
-                        style={{
-                          left: `${field.rect.left * 100}%`,
-                          top: `${field.rect.top * 100}%`,
-                          width: `${field.rect.width * 100}%`,
-                          height: `${field.rect.height * 100}%`,
-                        }}
-                        title={field.fieldName || 'Form field'}
-                        className="absolute z-15 bg-sky-500/10 hover:bg-sky-500/18 ring-1 ring-sky-500/45 focus-within:ring-2 focus-within:ring-rose-500 focus-within:bg-white/95 rounded-[2px] flex items-center"
-                      >
-                        {field.fieldKind === 'checkbox' ? (
-                          <input
-                            type="checkbox"
-                            disabled={field.readOnly}
-                            checked={state.checked}
-                            onChange={(e) => {
-                              const checked = e.target.checked;
-                              commitSnapshot((prev) => ({
-                                ...prev,
-                                formValues: {
-                                  ...prev.formValues,
-                                  [field.widgetId]: {
-                                    ...state,
-                                    checked,
-                                  },
-                                },
-                              }));
-                            }}
-                            className="w-full h-full accent-rose-600 cursor-pointer m-0"
-                          />
-                        ) : field.fieldKind === 'radio' ? (
-                          <input
-                            type="radio"
-                            disabled={field.readOnly}
-                            name={`pdf_radio_${field.fieldName}`}
-                            checked={state.checked}
-                            onChange={() => {
-                              commitSnapshot((prev) => {
-                                const updated = { ...prev.formValues };
-                                for (const f of formFields) {
-                                  if (
-                                    f.fieldKind === 'radio' &&
-                                    f.fieldName === field.fieldName
-                                  ) {
-                                    updated[f.widgetId] = {
-                                      textValue: f.textValue,
-                                      checked: f.widgetId === field.widgetId,
-                                    };
-                                  }
-                                }
-                                return { ...prev, formValues: updated };
-                              });
-                            }}
-                            className="w-full h-full accent-rose-600 cursor-pointer m-0"
-                          />
-                        ) : field.fieldKind === 'combo' ||
-                          field.fieldKind === 'list' ? (
-                          <select
-                            disabled={field.readOnly}
-                            value={state.textValue}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              commitSnapshot((prev) => ({
-                                ...prev,
-                                formValues: {
-                                  ...prev.formValues,
-                                  [field.widgetId]: {
-                                    ...state,
-                                    textValue: val,
-                                  },
-                                },
-                              }));
-                            }}
-                            className="w-full h-full text-xs px-1 bg-transparent text-slate-900 focus:outline-none"
-                          >
-                            <option value="">—</option>
-                            {field.options.map((opt) => (
-                              <option key={opt} value={opt}>
-                                {opt}
-                              </option>
-                            ))}
-                          </select>
-                        ) : field.fieldKind === 'multilineText' ? (
-                          <textarea
-                            disabled={field.readOnly}
-                            value={state.textValue}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              commitCoalescedSnapshot(
-                                `form_${field.widgetId}`,
-                                (prev) => ({
-                                  ...prev,
-                                  formValues: {
-                                    ...prev.formValues,
-                                    [field.widgetId]: {
-                                      ...state,
-                                      textValue: val,
-                                    },
-                                  },
-                                })
-                              );
-                            }}
-                            style={{ fontSize: `${Math.max(10, 10.5 * zoom)}px` }}
-                            className="w-full h-full p-1 bg-transparent text-slate-900 resize-none focus:outline-none"
-                          />
-                        ) : (
-                          <input
-                            type="text"
-                            disabled={field.readOnly}
-                            value={state.textValue}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              commitCoalescedSnapshot(
-                                `form_${field.widgetId}`,
-                                (prev) => ({
-                                  ...prev,
-                                  formValues: {
-                                    ...prev.formValues,
-                                    [field.widgetId]: {
-                                      ...state,
-                                      textValue: val,
-                                    },
-                                  },
-                                })
-                              );
-                            }}
-                            style={{ fontSize: `${Math.max(10, 10.5 * zoom)}px` }}
-                            className="w-full h-full px-1 bg-transparent text-slate-900 focus:outline-none"
-                          />
-                        )}
-                      </div>
-                    );
-                  })}
+                {mode === 'select' && (
+                  <FormWidgetsOverlay
+                    fields={currentPageForms}
+                    formValues={present.formValues}
+                    radioNamePrefix="pdf_radio"
+                    fontSizePx={Math.max(10, 10.5 * zoom)}
+                    stopPointerPropagation
+                    onUpdateField={(field, next, coalesce) => {
+                      if (field.fieldKind === 'radio') {
+                        commitSnapshot((prev) => {
+                          const updated = { ...prev.formValues };
+                          for (const f of formFields) {
+                            if (
+                              f.fieldKind === 'radio' &&
+                              f.fieldName === field.fieldName
+                            ) {
+                              updated[f.widgetId] = {
+                                textValue: f.textValue,
+                                checked: f.widgetId === field.widgetId,
+                              };
+                            }
+                          }
+                          return { ...prev, formValues: updated };
+                        });
+                      } else if (coalesce) {
+                        commitCoalescedSnapshot(
+                          `form_${field.widgetId}`,
+                          (prev) => ({
+                            ...prev,
+                            formValues: {
+                              ...prev.formValues,
+                              [field.widgetId]: next,
+                            },
+                          })
+                        );
+                      } else {
+                        commitSnapshot((prev) => ({
+                          ...prev,
+                          formValues: {
+                            ...prev.formValues,
+                            [field.widgetId]: next,
+                          },
+                        }));
+                      }
+                    }}
+                  />
+                )}
 
                 {/* Live Rubber-Band Drag Selection Preview */}
                 {draftDragBox && (

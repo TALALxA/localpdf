@@ -1,5 +1,5 @@
 use crate::settings::strip_win_verbatim_prefix;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -56,6 +56,7 @@ pub struct ExtractedPdfIndexData {
 
 pub struct LibraryDb {
     conn: Mutex<Connection>,
+    read_conn: Mutex<Connection>,
 }
 
 impl LibraryDb {
@@ -68,6 +69,7 @@ impl LibraryDb {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 3000;
 
             CREATE TABLE IF NOT EXISTS files (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -105,14 +107,22 @@ impl LibraryDb {
         )
         .map_err(|e| format!("Failed to initialize SQLite FTS5 schema: {e}"))?;
 
+        let read_conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("Failed to open read-only SQLite connection: {e}"))?;
+        let _ = read_conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 3000;");
+
         Ok(Self {
             conn: Mutex::new(conn),
+            read_conn: Mutex::new(read_conn),
         })
     }
 
     /// Checks whether `path` is already indexed with matching `file_size` and `mtime_secs`.
     pub fn is_up_to_date(&self, path: &str, file_size: u64, mtime_secs: i64) -> bool {
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.read_conn.lock().unwrap_or_else(|e| e.into_inner());
         let existing: Option<(i64, i64)> = guard
             .query_row(
                 "SELECT file_size, mtime_secs FROM files WHERE path = ?1",
@@ -488,25 +498,28 @@ impl LibraryDb {
     }
 
     pub fn list_files_in_dir(&self, dir_path: &str) -> Result<Vec<IndexedPdfRecord>, String> {
-        let norm_dir = dir_path.trim_end_matches(['\\', '/']);
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = guard
-            .prepare(
-                "SELECT id, path, parent_dir, file_name, file_size, mtime_secs,
-                        page_count, title, author, is_encrypted, has_text_layer,
-                        is_valid, is_favorite, last_opened_at
-                 FROM files
-                 WHERE parent_dir = ?1
-                 ORDER BY file_name COLLATE NOCASE ASC",
-            )
-            .map_err(|e| format!("Prepare list_files_in_dir failed: {e}"))?;
+        let norm_dir = normalize_path_str(Path::new(dir_path));
+        let candidates: Vec<IndexedPdfRecord> = {
+            let guard = self.read_conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut stmt = guard
+                .prepare(
+                    "SELECT id, path, parent_dir, file_name, file_size, mtime_secs,
+                            page_count, title, author, is_encrypted, has_text_layer,
+                            is_valid, is_favorite, last_opened_at
+                     FROM files
+                     WHERE parent_dir = ?1
+                     ORDER BY file_name COLLATE NOCASE ASC",
+                )
+                .map_err(|e| format!("Prepare list_files_in_dir failed: {e}"))?;
 
-        let rows = stmt
-            .query_map(params![norm_dir], map_file_row)
-            .map_err(|e| format!("Query list_files_in_dir failed: {e}"))?;
+            let rows = stmt
+                .query_map(params![norm_dir], map_file_row)
+                .map_err(|e| format!("Query list_files_in_dir failed: {e}"))?;
+            rows.flatten().collect()
+        };
 
-        Ok(rows
-            .flatten()
+        Ok(candidates
+            .into_iter()
             .filter(|rec| Path::new(&rec.path).is_file())
             .collect())
     }
@@ -547,48 +560,54 @@ impl LibraryDb {
     }
 
     pub fn list_favorites(&self) -> Result<Vec<IndexedPdfRecord>, String> {
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = guard
-            .prepare(
-                "SELECT id, path, parent_dir, file_name, file_size, mtime_secs,
-                        page_count, title, author, is_encrypted, has_text_layer,
-                        is_valid, is_favorite, last_opened_at
-                 FROM files
-                 WHERE is_favorite = 1
-                 ORDER BY file_name COLLATE NOCASE ASC",
-            )
-            .map_err(|e| format!("Prepare list_favorites failed: {e}"))?;
+        let candidates: Vec<IndexedPdfRecord> = {
+            let guard = self.read_conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut stmt = guard
+                .prepare(
+                    "SELECT id, path, parent_dir, file_name, file_size, mtime_secs,
+                            page_count, title, author, is_encrypted, has_text_layer,
+                            is_valid, is_favorite, last_opened_at
+                     FROM files
+                     WHERE is_favorite = 1
+                     ORDER BY file_name COLLATE NOCASE ASC",
+                )
+                .map_err(|e| format!("Prepare list_favorites failed: {e}"))?;
 
-        let rows = stmt
-            .query_map([], map_file_row)
-            .map_err(|e| format!("Query list_favorites failed: {e}"))?;
+            let rows = stmt
+                .query_map([], map_file_row)
+                .map_err(|e| format!("Query list_favorites failed: {e}"))?;
+            rows.flatten().collect()
+        };
 
-        Ok(rows
-            .flatten()
+        Ok(candidates
+            .into_iter()
             .filter(|rec| Path::new(&rec.path).is_file())
             .collect())
     }
 
     pub fn list_recents(&self, limit: usize) -> Result<Vec<IndexedPdfRecord>, String> {
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = guard
-            .prepare(
-                "SELECT id, path, parent_dir, file_name, file_size, mtime_secs,
-                        page_count, title, author, is_encrypted, has_text_layer,
-                        is_valid, is_favorite, last_opened_at
-                 FROM files
-                 WHERE last_opened_at IS NOT NULL
-                 ORDER BY last_opened_at DESC
-                 LIMIT ?1",
-            )
-            .map_err(|e| format!("Prepare list_recents failed: {e}"))?;
+        let candidates: Vec<IndexedPdfRecord> = {
+            let guard = self.read_conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut stmt = guard
+                .prepare(
+                    "SELECT id, path, parent_dir, file_name, file_size, mtime_secs,
+                            page_count, title, author, is_encrypted, has_text_layer,
+                            is_valid, is_favorite, last_opened_at
+                     FROM files
+                     WHERE last_opened_at IS NOT NULL
+                     ORDER BY last_opened_at DESC
+                     LIMIT ?1",
+                )
+                .map_err(|e| format!("Prepare list_recents failed: {e}"))?;
 
-        let rows = stmt
-            .query_map(params![limit as i64], map_file_row)
-            .map_err(|e| format!("Query list_recents failed: {e}"))?;
+            let rows = stmt
+                .query_map(params![limit as i64], map_file_row)
+                .map_err(|e| format!("Query list_recents failed: {e}"))?;
+            rows.flatten().collect()
+        };
 
-        Ok(rows
-            .flatten()
+        Ok(candidates
+            .into_iter()
             .filter(|rec| Path::new(&rec.path).is_file())
             .collect())
     }
@@ -599,37 +618,39 @@ impl LibraryDb {
             return Ok(Vec::new());
         };
 
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = guard
-            .prepare(
-                "SELECT
-                    f.id, f.path, f.parent_dir, f.file_name, f.file_size, f.mtime_secs,
-                    f.page_count, f.title, f.author, f.is_encrypted, f.has_text_layer,
-                    f.is_valid, f.is_favorite, f.last_opened_at,
-                    pages_fts.page_number,
-                    snippet(pages_fts, 5, '«', '»', '…', 18)
-                 FROM pages_fts
-                 JOIN files f ON f.id = pages_fts.file_id
-                 WHERE pages_fts MATCH ?1
-                 ORDER BY bm25(pages_fts, 0.0, 0.0, 5.0, 3.0, 2.0, 1.0)
-                 LIMIT ?2",
-            )
-            .map_err(|e| format!("Prepare FTS5 search failed: {e}"))?;
+        let raw_items: Vec<(IndexedPdfRecord, i64, String)> = {
+            let guard = self.read_conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut stmt = guard
+                .prepare(
+                    "SELECT
+                        f.id, f.path, f.parent_dir, f.file_name, f.file_size, f.mtime_secs,
+                        f.page_count, f.title, f.author, f.is_encrypted, f.has_text_layer,
+                        f.is_valid, f.is_favorite, f.last_opened_at,
+                        pages_fts.page_number,
+                        snippet(pages_fts, 5, '«', '»', '…', 18)
+                     FROM pages_fts
+                     JOIN files f ON f.id = pages_fts.file_id
+                     WHERE pages_fts MATCH ?1
+                     ORDER BY bm25(pages_fts, 0.0, 0.0, 5.0, 3.0, 2.0, 1.0)
+                     LIMIT ?2",
+                )
+                .map_err(|e| format!("Prepare FTS5 search failed: {e}"))?;
 
-        let rows = stmt
-            .query_map(params![fts_expr, (limit * 2) as i64], |row| {
-                let rec = map_file_row(row)?;
-                let page_num: i64 = row.get(14)?;
-                let snippet: String = row.get(15)?;
-                Ok((rec, page_num, snippet))
-            })
-            .map_err(|e| format!("Execute FTS5 search failed: {e}"))?;
+            let rows = stmt
+                .query_map(params![fts_expr, (limit * 2) as i64], |row| {
+                    let rec = map_file_row(row)?;
+                    let page_num: i64 = row.get(14)?;
+                    let snippet: String = row.get(15)?;
+                    Ok((rec, page_num, snippet))
+                })
+                .map_err(|e| format!("Execute FTS5 search failed: {e}"))?;
+            rows.flatten().collect()
+        };
 
         let mut hits = Vec::new();
         let mut seen_file_page = std::collections::HashSet::new();
 
-        for item in rows.flatten() {
-            let (rec, page_num, raw_snip) = item;
+        for (rec, page_num, raw_snip) in raw_items {
             if !Path::new(&rec.path).is_file() {
                 continue;
             }

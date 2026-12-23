@@ -25,7 +25,6 @@ import {
   Save,
   Trash2,
   Undo2,
-  X,
 } from 'lucide-react';
 import {
   assemblePdf,
@@ -42,6 +41,7 @@ import type {
   SafeSaveOutcome,
 } from '../../lib/types';
 import { useAppStore } from '../../stores/appStore';
+import { ToastBanner } from '../common/ToastBanner';
 import {
   InlinePasswordCard,
   LazyPageThumbnail,
@@ -885,31 +885,11 @@ export function OrganizeTool() {
         />
       )}
 
-      {toast && (
-        <div
-          key={toast.id}
-          role="status"
-          aria-live="polite"
-          className="fixed bottom-24 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 px-4 py-2.5 rounded-xl bg-slate-900 dark:bg-zinc-800 text-white text-xs font-medium shadow-lg border border-slate-700/60 dark:border-zinc-700"
-        >
-          <span>{toast.message}</span>
-          <button
-            type="button"
-            onClick={handleUndoToast}
-            className="px-2 py-0.5 rounded-md bg-sky-500/20 hover:bg-sky-500/35 text-sky-300 font-semibold transition-colors"
-          >
-            Undo
-          </button>
-          <button
-            type="button"
-            onClick={dismissToast}
-            aria-label="Dismiss notification"
-            className="p-0.5 rounded text-slate-400 hover:text-white transition-colors"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      )}
+      <ToastBanner
+        message={toast?.message ?? null}
+        onDismiss={dismissToast}
+        onUndo={toast ? handleUndoToast : undefined}
+      />
     </div>
   );
 }

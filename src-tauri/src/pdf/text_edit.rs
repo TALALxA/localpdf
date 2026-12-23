@@ -1,4 +1,4 @@
-use crate::pdf::editable_overlay::strip_editable_overlay_from_path;
+use crate::pdf::common::zeroize_optional_password;
 use crate::pdf::engine::PdfEngine;
 use crate::pdf::rtl_shaping::contains_rtl_script;
 use crate::pdf::viewer::NormalizedRect;
@@ -6,7 +6,6 @@ use pdfium_render::prelude::*;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FontFamilyCategory {
@@ -50,10 +49,9 @@ pub fn sample_region_background_hex(
     rect: NormalizedRect,
     password: Option<String>,
 ) -> Result<String, String> {
-    let zero_pwd: Option<Zeroizing<String>> =
-        password.filter(|s| !s.is_empty()).map(Zeroizing::new);
+    let zero_pwd = zeroize_optional_password(password);
     let stripped_bytes = if zero_pwd.is_none() {
-        strip_editable_overlay_from_path(pdf_path)
+        pdf_engine.get_cached_stripped_overlay_bytes(pdf_path)
     } else {
         None
     };
@@ -62,7 +60,7 @@ pub fn sample_region_background_hex(
         let pwd_ref = zero_pwd.as_ref().map(|z| z.as_str());
         let doc = if let Some(ref clean_bytes) = stripped_bytes {
             pdfium
-                .load_pdf_from_byte_slice(clean_bytes, None)
+                .load_pdf_from_byte_slice(clean_bytes.as_slice(), None)
                 .map_err(|e| format!("Failed opening PDF for sampling: {e}"))?
         } else {
             pdfium
@@ -224,7 +222,10 @@ impl FallbackFontLoader {
             return Some(bytes.clone());
         }
 
-        let win_fonts = PathBuf::from(r"C:\Windows\Fonts");
+        let win_fonts = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .map(|root| PathBuf::from(root).join("Fonts"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\Fonts"));
         // For Arabic/RTL text, prefer Windows fonts with complete Arabic Presentation Forms-B
         // glyph coverage (`arial*.ttf`, `times*.ttf`, `cour*.ttf`, `segoeui*.ttf`), avoiding
         // `consola*.ttf` and `georgia*.ttf` which do not include Arabic glyphs.

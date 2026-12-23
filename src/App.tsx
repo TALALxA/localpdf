@@ -1,12 +1,29 @@
-import { useEffect } from 'react';
+import { lazy, Suspense, useEffect } from 'react';
 import { FileUp } from 'lucide-react';
-import { BrowserShell } from './components/browser/BrowserShell';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { ToolHub } from './components/hub/ToolHub';
 import { Sidebar } from './components/layout/Sidebar';
 import { TopBar } from './components/layout/TopBar';
 import { ToolShell } from './components/tools/ToolShell';
-import { ViewerShell } from './components/viewer/ViewerShell';
+
+const BrowserShell = lazy(() =>
+  import('./components/browser/BrowserShell').then((m) => ({
+    default: m.BrowserShell,
+  }))
+);
+const ViewerShell = lazy(() =>
+  import('./components/viewer/ViewerShell').then((m) => ({
+    default: m.ViewerShell,
+  }))
+);
+
+function ViewFallback() {
+  return (
+    <div className="h-full flex items-center justify-center text-xs text-slate-400">
+      Loading...
+    </div>
+  );
+}
 import {
   subscribeCliOpenPdf,
   subscribeLibraryUpdated,
@@ -105,12 +122,14 @@ export function App() {
           }`}
         >
           {activeView === 'hub' && <ToolHub />}
-          {activeView === 'viewer' && <ViewerShell />}
-          {activeView === 'tool' && <ToolShell />}
-          {(activeView === 'recents' ||
-            activeView === 'favorites' ||
-            activeView === 'folder' ||
-            activeView === 'search') && <BrowserShell />}
+          <Suspense fallback={<ViewFallback />}>
+            {activeView === 'viewer' && <ViewerShell />}
+            {activeView === 'tool' && <ToolShell />}
+            {(activeView === 'recents' ||
+              activeView === 'favorites' ||
+              activeView === 'folder' ||
+              activeView === 'search') && <BrowserShell />}
+          </Suspense>
         </main>
       </div>
 

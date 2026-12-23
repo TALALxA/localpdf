@@ -16,7 +16,7 @@ use localpdf_app_lib::fs_safe::transaction::{
 };
 use localpdf_app_lib::index::db::LibraryDb;
 use localpdf_app_lib::index::watcher::scan_directory_recursive;
-use localpdf_app_lib::pdf::annotations_forms::{
+use localpdf_app_lib::pdf::editor::{
     execute_commit_pdf_edits, load_editor_recovery_draft, save_editor_recovery_draft,
     AddedTextBoxOp, PdfEditCommitRequest,
 };

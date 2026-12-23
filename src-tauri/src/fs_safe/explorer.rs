@@ -1,7 +1,7 @@
 use crate::index::db::{file_size_and_mtime, normalize_path_str, IndexedPdfRecord, LibraryDb};
-use crate::index::watcher::{index_single_pdf_if_needed, is_pdf_path, should_skip_dir_or_file};
-use crate::pdf::engine::PdfEngine;
+use crate::index::watcher::{is_pdf_path, should_skip_dir_or_file, LibraryIndexer};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::fs;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -25,13 +25,13 @@ pub struct FolderContents {
     pub files: Vec<IndexedPdfRecord>,
 }
 
-/// Lists real subfolders and PDFs in `dir_path`, indexing any unindexed/changed
-/// PDFs in that directory synchronously so the UI never displays stale results.
+/// Lists real subfolders and PDFs in `dir_path` immediately without blocking on PDFium,
+/// enqueueing any unindexed/changed PDFs onto the background indexer so metadata updates live.
 pub fn list_folder_contents(
     dir_path: &Path,
     linked_roots: &[String],
     db: &LibraryDb,
-    pdf_engine: &PdfEngine,
+    indexer: Option<&LibraryIndexer>,
 ) -> Result<FolderContents, String> {
     if !dir_path.is_dir() {
         return Err(format!("Folder does not exist: {:?}", dir_path));
@@ -41,7 +41,16 @@ pub fn list_folder_contents(
     let entries = fs::read_dir(dir_path)
         .map_err(|e| format!("Failed to read folder {:?}: {e}", dir_path))?;
 
+    let indexed_rows = db.list_files_in_dir(&norm_dir)?;
+    let mut by_lower_path: HashMap<String, IndexedPdfRecord> = indexed_rows
+        .into_iter()
+        .map(|rec| (rec.path.to_ascii_lowercase(), rec))
+        .collect();
+
     let mut subfolders = Vec::new();
+    let mut files = Vec::new();
+    let mut next_temp_id: i64 = -1;
+
     for entry in entries.flatten() {
         let p = entry.path();
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
@@ -58,12 +67,44 @@ pub fn list_folder_contents(
                 mtime_secs,
             });
         } else if p.is_file() && is_pdf_path(&p) {
-            let _ = index_single_pdf_if_needed(&p, db, pdf_engine);
+            let norm_p = normalize_path_str(&p);
+            let key = norm_p.to_ascii_lowercase();
+            let (file_size, mtime_secs) = file_size_and_mtime(&p);
+            if let Some(existing) = by_lower_path.remove(&key) {
+                if existing.file_size != file_size || existing.mtime_secs != mtime_secs {
+                    if let Some(idx) = indexer {
+                        idx.enqueue_file(p);
+                    }
+                }
+                files.push(existing);
+            } else {
+                let file_name = name.to_string();
+                if let Some(idx) = indexer {
+                    idx.enqueue_file(p);
+                }
+                files.push(IndexedPdfRecord {
+                    id: next_temp_id,
+                    path: norm_p,
+                    parent_dir: norm_dir.clone(),
+                    file_name,
+                    file_size,
+                    mtime_secs,
+                    page_count: None,
+                    title: None,
+                    author: None,
+                    is_encrypted: false,
+                    has_text_layer: false,
+                    is_valid: true,
+                    is_favorite: false,
+                    last_opened_at: None,
+                });
+                next_temp_id -= 1;
+            }
         }
     }
 
     subfolders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    let files = db.list_files_in_dir(&norm_dir)?;
+    files.sort_by(|a, b| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()));
 
     // Allow navigating up to parent only if still inside one of the user's linked roots
     let is_linked_root = linked_roots

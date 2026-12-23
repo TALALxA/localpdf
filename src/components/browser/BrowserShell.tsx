@@ -24,6 +24,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { formatFileSize } from '../../lib/format';
 import {
   browseFolder,
   clearRecents,
@@ -35,7 +36,6 @@ import {
   pickFolder,
   removeFromRecents,
   renameEntry,
-  renderPdfPageBlobUrl,
   revealInExplorer,
   searchLibrary,
   toggleFavoritePdf,
@@ -46,7 +46,8 @@ import type {
   SubfolderEntry,
 } from '../../lib/types';
 import { useAppStore } from '../../stores/appStore';
-import { formatFileSize, QuickPreviewPane } from './QuickPreviewPane';
+import { LazyPdfThumbnail } from '../common/LazyPdfThumbnail';
+import { QuickPreviewPane } from './QuickPreviewPane';
 
 /** Renders search snippets containing `«` and `»` match markers safely */
 function HighlightedSnippet({ snippet }: { snippet: string }) {
@@ -71,49 +72,24 @@ function HighlightedSnippet({ snippet }: { snippet: string }) {
 }
 
 function GridThumbnail({ file }: { file: IndexedPdfRecord }) {
-  const [url, setUrl] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (file.isEncrypted || !file.isValid) {
-      setUrl(null);
-      return;
-    }
-    let cancelled = false;
-    let activeUrl: string | null = null;
-
-    renderPdfPageBlobUrl(file.path, 0, 220)
-      .then((u) => {
-        if (cancelled) {
-          URL.revokeObjectURL(u);
-          return;
-        }
-        activeUrl = u;
-        setUrl(u);
-      })
-      .catch(() => {});
-
-    return () => {
-      cancelled = true;
-      if (activeUrl) URL.revokeObjectURL(activeUrl);
-    };
-  }, [file.path, file.mtimeSecs, file.isEncrypted, file.isValid]);
-
   if (file.isEncrypted) {
     return <Lock className="w-7 h-7 text-amber-500" />;
   }
   if (!file.isValid) {
     return <AlertTriangle className="w-7 h-7 text-rose-500" />;
   }
-  if (url) {
-    return (
-      <img
-        src={url}
-        alt={file.fileName}
-        className="w-full h-full object-contain bg-white"
-      />
-    );
-  }
-  return <FileText className="w-8 h-8 text-rose-500/70" />;
+  return (
+    <LazyPdfThumbnail
+      docPath={file.path}
+      pageIndex={0}
+      targetWidthPx={220}
+      reloadKey={file.mtimeSecs}
+      alt={file.fileName}
+      className="w-full h-full flex items-center justify-center"
+      imgClassName="w-full h-full object-contain bg-white"
+      placeholder={<FileText className="w-8 h-8 text-rose-500/70" />}
+    />
+  );
 }
 
 export function BrowserShell() {

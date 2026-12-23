@@ -3,27 +3,27 @@ use crate::fs_safe::transaction::{
     SaveMode,
 };
 use crate::index::db::normalize_path_str;
+use crate::pdf::common::{
+    encode_rgba_to_png_fast, normalize_lopdf_for_save, zeroize_optional_password,
+};
 use crate::pdf::engine::PdfEngine;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::imageops::{self, FilterType as ResizeFilter};
-use image::{ColorType, DynamicImage, GrayImage, ImageEncoder, ImageFormat, RgbImage};
-use lopdf::xref::XrefType;
+use image::{ColorType, DynamicImage, GrayImage, ImageFormat, RgbImage};
 use lopdf::{Dictionary, Document as LoDocument, Object, ObjectId};
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -108,7 +108,7 @@ pub struct CompressionAnalysisItem {
 pub struct CachedCompressionEntry {
     pub source_path: String,
     pub page_count: u32,
-    pub compressed_bytes: Vec<u8>,
+    pub compressed_bytes: Arc<Vec<u8>>,
 }
 
 /// Lightweight cooperative cancellation token checked across compression loops.
@@ -172,40 +172,73 @@ impl CompressionCancelController {
 /// Bounded in-memory cache of analyzed compressed PDF buffers so users can
 /// inspect side-by-side Before/After page renders and commit saves instantaneously
 /// without writing temporary unapproved files to disk.
+struct CompressionCacheInner {
+    order: VecDeque<String>,
+    entries: HashMap<String, CachedCompressionEntry>,
+    total_bytes: usize,
+}
+
 pub struct CompressionPreviewCache {
-    entries: Mutex<(Vec<String>, HashMap<String, CachedCompressionEntry>)>,
+    inner: Mutex<CompressionCacheInner>,
     max_entries: usize,
+    max_bytes: usize,
 }
 
 impl CompressionPreviewCache {
     pub fn new(max_entries: usize) -> Self {
+        Self::with_limits(max_entries, 64 * 1024 * 1024)
+    }
+
+    pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            entries: Mutex::new((Vec::new(), HashMap::new())),
+            inner: Mutex::new(CompressionCacheInner {
+                order: VecDeque::new(),
+                entries: HashMap::new(),
+                total_bytes: 0,
+            }),
             max_entries: max_entries.max(4),
+            max_bytes: max_bytes.max(1024 * 1024),
         }
     }
 
     pub fn insert(&self, entry: CachedCompressionEntry) -> String {
         let id = format!("cmp_{}", Uuid::new_v4().simple());
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.0.len() >= self.max_entries {
-            let oldest = guard.0.remove(0);
-            guard.1.remove(&oldest);
+        let entry_len = entry.compressed_bytes.len();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while (!guard.order.is_empty())
+            && (guard.order.len() >= self.max_entries
+                || guard.total_bytes.saturating_add(entry_len) > self.max_bytes)
+        {
+            if let Some(oldest) = guard.order.pop_front() {
+                if let Some(removed) = guard.entries.remove(&oldest) {
+                    guard.total_bytes = guard
+                        .total_bytes
+                        .saturating_sub(removed.compressed_bytes.len());
+                }
+            }
         }
-        guard.0.push(id.clone());
-        guard.1.insert(id.clone(), entry);
+        guard.total_bytes = guard.total_bytes.saturating_add(entry_len);
+        guard.order.push_back(id.clone());
+        guard.entries.insert(id.clone(), entry);
         id
     }
 
-    pub fn get_bytes(&self, preview_id: &str) -> Option<(String, u32, Vec<u8>)> {
-        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard.1.get(preview_id).map(|e| {
+    pub fn get_bytes(&self, preview_id: &str) -> Option<(String, u32, Arc<Vec<u8>>)> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entries.get(preview_id).map(|e| {
             (
                 e.source_path.clone(),
                 e.page_count,
-                e.compressed_bytes.clone(),
+                Arc::clone(&e.compressed_bytes),
             )
         })
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.order.clear();
+        guard.entries.clear();
+        guard.total_bytes = 0;
     }
 }
 
@@ -265,8 +298,7 @@ pub fn compress_pdf_in_memory_cancellable(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| norm_path.clone());
 
-    let zero_pwd: Option<Zeroizing<String>> =
-        password.filter(|s| !s.is_empty()).map(Zeroizing::new);
+    let zero_pwd = zeroize_optional_password(password);
     let raw_lo_doc = LoDocument::load_mem(&raw_disk_bytes).ok();
     let was_encrypted = zero_pwd.is_some()
         || raw_lo_doc
@@ -501,7 +533,7 @@ pub fn render_in_memory_pdf_page_png(
     target_width_px: u32,
 ) -> Result<Vec<u8>, String> {
     let clamped_width = target_width_px.clamp(120, 3840);
-    pdf_engine.with_pdfium(|pdfium| {
+    let (rgba, w, h) = pdf_engine.with_pdfium(|pdfium| {
         let doc = pdfium
             .load_pdf_from_byte_slice(pdf_bytes, None)
             .map_err(|e| format!("Failed loading compressed preview PDF: {e}"))?;
@@ -526,20 +558,10 @@ pub fn render_in_memory_pdf_page_png(
 
         let w = bitmap.width() as u32;
         let h = bitmap.height() as u32;
-        let rgba = bitmap.as_rgba_bytes();
+        Ok((bitmap.as_rgba_bytes(), w, h))
+    })?;
 
-        let mut png_buf = Vec::with_capacity((w * h) as usize / 2);
-        let encoder = PngEncoder::new_with_quality(
-            &mut png_buf,
-            CompressionType::Fast,
-            FilterType::Adaptive,
-        );
-        encoder
-            .write_image(&rgba, w, h, ColorType::Rgba8.into())
-            .map_err(|e| format!("PNG preview encode failed: {e}"))?;
-
-        Ok(png_buf)
-    })
+    encode_rgba_to_png_fast(&rgba, w, h)
 }
 
 /// Commits a previously analyzed compressed buffer (or compresses fresh) safely to disk.
@@ -555,7 +577,7 @@ pub fn save_compressed_output(
 /// Saves a batch of compressed buffers into `output_dir` using collision-free `<stem>_compressed.pdf` names.
 pub fn save_compressed_batch_to_dir(
     pdf_engine: &PdfEngine,
-    items: &[(String, u32, Vec<u8>)],
+    items: &[(String, u32, Arc<Vec<u8>>)],
     output_dir: &Path,
 ) -> Result<Vec<SafeSaveOutcome>, SafeSaveError> {
     if !output_dir.is_dir() {
@@ -979,18 +1001,7 @@ fn run_single_compression_tier(
     optimize_pdf_structure(&mut doc, tier.strip_bloat_metadata, cancel)?;
 
     // Serialize using classic CrossReferenceTable for maximum reader compatibility
-    doc.reference_table.cross_reference_type = XrefType::CrossReferenceTable;
-    for stale_key in [
-        b"Type".as_slice(),
-        b"W".as_slice(),
-        b"Index".as_slice(),
-        b"Filter".as_slice(),
-        b"DecodeParms".as_slice(),
-        b"Length".as_slice(),
-        b"Prev".as_slice(),
-    ] {
-        doc.trailer.remove(stale_key);
-    }
+    normalize_lopdf_for_save(&mut doc);
 
     cancel.check()?;
     let mut out_bytes = Vec::new();
@@ -1151,7 +1162,17 @@ fn deduplicate_identical_streams(
             continue;
         }
         let mut hasher = Sha256::new();
-        hasher.update(format!("{:?}", stream.dict).as_bytes());
+        let sorted_entries: BTreeMap<&[u8], &Object> = stream
+            .dict
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v))
+            .collect();
+        for (k, v) in sorted_entries {
+            hasher.update(k);
+            hasher.update(b"=");
+            hasher.update(format!("{v:?}").as_bytes());
+            hasher.update(b";");
+        }
         hasher.update(&stream.content);
         let digest: [u8; 32] = hasher.finalize().into();
 
@@ -1569,5 +1590,26 @@ mod tests {
             !pi_after.has(b"ThirdPartyApp"),
             "Third-party PieceInfo bloat should be stripped"
         );
+    }
+
+    #[test]
+    fn compression_preview_cache_evicts_oldest_when_byte_cap_exceeded() {
+        let cache = CompressionPreviewCache::with_limits(16, 1024 * 1024);
+        let id1 = cache.insert(CachedCompressionEntry {
+            source_path: "a.pdf".to_string(),
+            page_count: 1,
+            compressed_bytes: Arc::new(vec![1u8; 600 * 1024]),
+        });
+        let id2 = cache.insert(CachedCompressionEntry {
+            source_path: "b.pdf".to_string(),
+            page_count: 2,
+            compressed_bytes: Arc::new(vec![2u8; 600 * 1024]),
+        });
+        // Inserting id2 pushed total > 1 MB, so id1 must have been evicted
+        assert!(cache.get_bytes(&id1).is_none());
+        assert!(cache.get_bytes(&id2).is_some());
+
+        cache.clear();
+        assert!(cache.get_bytes(&id2).is_none());
     }
 }

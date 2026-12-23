@@ -26,7 +26,6 @@ import {
   RotateCw,
   Save,
   Trash2,
-  X,
 } from 'lucide-react';
 import {
   assemblePdf,
@@ -43,7 +42,8 @@ import type {
   SafeSaveOutcome,
 } from '../../lib/types';
 import { useAppStore } from '../../stores/appStore';
-import { formatFileSize } from '../browser/QuickPreviewPane';
+import { formatFileSize } from '../../lib/format';
+import { ToastBanner, useToast } from '../common/ToastBanner';
 import {
   InlinePasswordCard,
   LazyPageThumbnail,
@@ -302,38 +302,10 @@ export function MergeTool() {
   const [saving, setSaving] = useState(false);
   const [saveOutcome, setSaveOutcome] = useState<SafeSaveOutcome | null>(null);
   const [saveError, setSaveError] = useState<SafeSaveError | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const { message: notice, show: showNotice, dismiss: dismissNotice } = useToast();
 
   const loadedPathsRef = useRef<Set<string>>(new Set());
   const nextIdCounter = useRef(1);
-  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const showNotice = (msg: string) => {
-    if (noticeTimerRef.current !== null) {
-      clearTimeout(noticeTimerRef.current);
-    }
-    setNotice(msg);
-    noticeTimerRef.current = setTimeout(() => {
-      noticeTimerRef.current = null;
-      setNotice(null);
-    }, 4000);
-  };
-
-  const dismissNotice = () => {
-    if (noticeTimerRef.current !== null) {
-      clearTimeout(noticeTimerRef.current);
-      noticeTimerRef.current = null;
-    }
-    setNotice(null);
-  };
-
-  useEffect(() => {
-    return () => {
-      if (noticeTimerRef.current !== null) {
-        clearTimeout(noticeTimerRef.current);
-      }
-    };
-  }, []);
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } })
@@ -739,23 +711,7 @@ export function MergeTool() {
         </>
       )}
 
-      {notice && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="fixed bottom-24 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 px-4 py-2.5 rounded-xl bg-slate-900 dark:bg-zinc-800 text-white text-xs font-medium shadow-lg border border-slate-700/60 dark:border-zinc-700"
-        >
-          <span>{notice}</span>
-          <button
-            type="button"
-            onClick={dismissNotice}
-            aria-label="Dismiss notification"
-            className="p-0.5 rounded text-slate-400 hover:text-white transition-colors"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      )}
+      <ToastBanner message={notice} onDismiss={dismissNotice} />
     </div>
   );
 }

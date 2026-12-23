@@ -6,7 +6,7 @@ use crate::fs_safe::transaction::{
     suggest_non_colliding_copy_path, SafeSaveError, SafeSaveOutcome, SaveMode,
 };
 use crate::index::db::{IndexedPdfRecord, LibrarySearchHit};
-use crate::pdf::annotations_forms::{
+use crate::pdf::editor::{
     clean_uploaded_signature_image_file, clear_editor_recovery_draft, decode_base64,
     delete_saved_signature, encode_base64, execute_commit_pdf_edits, inspect_pdf_form_fields,
     list_saved_signatures, load_editor_recovery_draft, save_editor_recovery_draft,
@@ -84,46 +84,69 @@ pub async fn browse_folder(
 ) -> Result<FolderContents, String> {
     let linked_roots = state.settings.get().linked_folders;
     let db = Arc::clone(&state.db);
-    let engine = Arc::clone(&state.pdf_engine);
+    let indexer = Arc::clone(&state.indexer);
 
     tauri::async_runtime::spawn_blocking(move || {
-        list_folder_contents(Path::new(&folder_path), &linked_roots, &db, &engine)
+        list_folder_contents(Path::new(&folder_path), &linked_roots, &db, Some(&indexer))
     })
     .await
     .map_err(|e| format!("Browse folder worker error: {e}"))?
 }
 
 #[tauri::command]
-pub fn list_recent_pdfs(state: State<'_, AppState>) -> Result<Vec<IndexedPdfRecord>, String> {
-    state.db.list_recents(50)
+pub async fn list_recent_pdfs(state: State<'_, AppState>) -> Result<Vec<IndexedPdfRecord>, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || db.list_recents(50))
+        .await
+        .map_err(|e| format!("Recent PDFs worker error: {e}"))?
 }
 
 #[tauri::command]
-pub fn remove_from_recents_cmd(
+pub async fn remove_from_recents_cmd(
     state: State<'_, AppState>,
     paths: Vec<String>,
 ) -> Result<(), String> {
-    state.db.remove_from_recents(&paths)
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || db.remove_from_recents(&paths))
+        .await
+        .map_err(|e| format!("Remove recents worker error: {e}"))?
 }
 
 #[tauri::command]
-pub fn clear_recents_cmd(state: State<'_, AppState>) -> Result<(), String> {
-    state.db.clear_all_recents()
+pub async fn clear_recents_cmd(state: State<'_, AppState>) -> Result<(), String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || db.clear_all_recents())
+        .await
+        .map_err(|e| format!("Clear recents worker error: {e}"))?
 }
 
 #[tauri::command]
-pub fn list_favorite_pdfs(state: State<'_, AppState>) -> Result<Vec<IndexedPdfRecord>, String> {
-    state.db.list_favorites()
+pub async fn list_favorite_pdfs(
+    state: State<'_, AppState>,
+) -> Result<Vec<IndexedPdfRecord>, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || db.list_favorites())
+        .await
+        .map_err(|e| format!("Favorite PDFs worker error: {e}"))?
 }
 
 #[tauri::command]
-pub fn toggle_favorite_pdf(state: State<'_, AppState>, path: String) -> Result<bool, String> {
-    let p = Path::new(&path);
-    if p.is_file() {
-        let _ = crate::index::watcher::index_single_pdf_if_needed(p, &state.db, &state.pdf_engine);
-    }
-    let norm = crate::index::db::normalize_path_str(p);
-    state.db.toggle_favorite(&norm)
+pub async fn toggle_favorite_pdf(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<bool, String> {
+    let db = Arc::clone(&state.db);
+    let engine = Arc::clone(&state.pdf_engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = Path::new(&path);
+        if p.is_file() {
+            let _ = crate::index::watcher::index_single_pdf_if_needed(p, &db, &engine);
+        }
+        let norm = crate::index::db::normalize_path_str(p);
+        db.toggle_favorite(&norm)
+    })
+    .await
+    .map_err(|e| format!("Toggle favorite worker error: {e}"))?
 }
 
 #[tauri::command]
@@ -138,17 +161,30 @@ pub async fn search_library(
 }
 
 #[tauri::command]
-pub fn create_subfolder_cmd(parent_dir: String, folder_name: String) -> Result<String, String> {
-    create_subfolder(Path::new(&parent_dir), &folder_name)
+pub async fn create_subfolder_cmd(
+    parent_dir: String,
+    folder_name: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        create_subfolder(Path::new(&parent_dir), &folder_name)
+    })
+    .await
+    .map_err(|e| format!("Create subfolder worker error: {e}"))?
 }
 
 #[tauri::command]
-pub fn rename_entry_cmd(
+pub async fn rename_entry_cmd(
     state: State<'_, AppState>,
     path: String,
     new_name: String,
 ) -> Result<String, String> {
-    let new_path = rename_entry(Path::new(&path), &new_name, &state.db)?;
+    let db = Arc::clone(&state.db);
+    let new_path = tauri::async_runtime::spawn_blocking(move || {
+        rename_entry(Path::new(&path), &new_name, &db)
+    })
+    .await
+    .map_err(|e| format!("Rename worker error: {e}"))??;
+
     let p = PathBuf::from(&new_path);
     if p.is_dir() {
         state
@@ -161,20 +197,28 @@ pub fn rename_entry_cmd(
 }
 
 #[tauri::command]
-pub fn move_pdfs_cmd(
+pub async fn move_pdfs_cmd(
     state: State<'_, AppState>,
     pdf_paths: Vec<String>,
     target_dir: String,
 ) -> Result<Vec<String>, String> {
-    move_pdfs_to_folder(&pdf_paths, Path::new(&target_dir), &state.db)
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        move_pdfs_to_folder(&pdf_paths, Path::new(&target_dir), &db)
+    })
+    .await
+    .map_err(|e| format!("Move PDFs worker error: {e}"))?
 }
 
 #[tauri::command]
-pub fn delete_to_recycle_bin_cmd(
+pub async fn delete_to_recycle_bin_cmd(
     state: State<'_, AppState>,
     paths: Vec<String>,
 ) -> Result<(), String> {
-    delete_to_recycle_bin(&paths, &state.db)
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || delete_to_recycle_bin(&paths, &db))
+        .await
+        .map_err(|e| format!("Recycle Bin worker error: {e}"))?
 }
 
 #[tauri::command]
@@ -382,6 +426,7 @@ pub struct BatchSaveCompressItem {
 #[tauri::command]
 pub fn cancel_compress_analysis_cmd(state: State<'_, AppState>) {
     state.compression_cancel.cancel_active();
+    state.compression_cache.clear();
 }
 
 #[tauri::command]
@@ -409,7 +454,7 @@ pub async fn analyze_compress_batch_cmd(
             let preview_id = cache.insert(CachedCompressionEntry {
                 source_path: analysis.source_path.clone(),
                 page_count: analysis.page_count,
-                compressed_bytes,
+                compressed_bytes: Arc::new(compressed_bytes),
             });
             analysis.preview_id = preview_id;
             results.push(analysis);
@@ -480,10 +525,10 @@ pub async fn save_compressed_single_cmd(
                     source.password,
                     mode,
                 )?;
-                (analysis.page_count, b)
+                (analysis.page_count, Arc::new(b))
             }
         };
-        save_compressed_output(&engine, &bytes, page_count, save_mode)
+        save_compressed_output(&engine, bytes.as_slice(), page_count, save_mode)
     })
     .await
     .map_err(|e| SafeSaveError::io_error(format!("Save compressed worker error: {e}")))??;
@@ -504,7 +549,7 @@ pub async fn save_compressed_batch_cmd(
     let indexer = Arc::clone(&state.indexer);
 
     let outcomes = tauri::async_runtime::spawn_blocking(move || {
-        let mut prepared: Vec<(String, u32, Vec<u8>)> = Vec::with_capacity(items.len());
+        let mut prepared: Vec<(String, u32, Arc<Vec<u8>>)> = Vec::with_capacity(items.len());
         for entry in items {
             if let Some((src_path, pc, bytes)) = cache.get_bytes(&entry.preview_id) {
                 prepared.push((src_path, pc, bytes));
@@ -515,7 +560,7 @@ pub async fn save_compressed_batch_cmd(
                     entry.source.password,
                     mode,
                 )?;
-                prepared.push((analysis.source_path, analysis.page_count, bytes));
+                prepared.push((analysis.source_path, analysis.page_count, Arc::new(bytes)));
             }
         }
         save_compressed_batch_to_dir(&engine, &prepared, Path::new(&output_dir))
@@ -569,24 +614,32 @@ pub async fn inspect_pdf_form_fields_cmd(
 }
 
 #[tauri::command]
-pub fn list_saved_signatures_cmd(
+pub async fn list_saved_signatures_cmd(
     state: State<'_, AppState>,
 ) -> Result<Vec<SavedSignatureItem>, String> {
-    list_saved_signatures(&state.signatures_dir)
+    let sig_dir = state.signatures_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || list_saved_signatures(&sig_dir))
+        .await
+        .map_err(|e| format!("List signatures worker error: {e}"))?
 }
 
 #[tauri::command]
-pub fn save_signature_data_url_cmd(
+pub async fn save_signature_data_url_cmd(
     state: State<'_, AppState>,
     label: String,
     png_data_url: String,
 ) -> Result<SavedSignatureItem, String> {
-    let b64 = png_data_url
-        .split_once(";base64,")
-        .map(|(_, data)| data)
-        .unwrap_or(png_data_url.as_str());
-    let png_bytes = decode_base64(b64)?;
-    save_signature_png(&state.signatures_dir, &label, &png_bytes)
+    let sig_dir = state.signatures_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let b64 = png_data_url
+            .split_once(";base64,")
+            .map(|(_, data)| data)
+            .unwrap_or(png_data_url.as_str());
+        let png_bytes = decode_base64(b64)?;
+        save_signature_png(&sig_dir, &label, &png_bytes)
+    })
+    .await
+    .map_err(|e| format!("Save signature worker error: {e}"))?
 }
 
 #[tauri::command]
@@ -605,8 +658,14 @@ pub async fn import_and_clean_signature_image_cmd(
 }
 
 #[tauri::command]
-pub fn delete_saved_signature_cmd(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    delete_saved_signature(&state.signatures_dir, &id)
+pub async fn delete_saved_signature_cmd(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    let sig_dir = state.signatures_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || delete_saved_signature(&sig_dir, &id))
+        .await
+        .map_err(|e| format!("Delete signature worker error: {e}"))?
 }
 
 #[tauri::command]
@@ -670,29 +729,47 @@ pub async fn commit_pdf_edits_cmd(
 }
 
 #[tauri::command]
-pub fn save_recovery_draft_cmd(
+pub async fn save_recovery_draft_cmd(
     state: State<'_, AppState>,
     source_path: String,
     is_encrypted: bool,
     draft_json: String,
 ) -> Result<(), String> {
-    save_editor_recovery_draft(
-        &state.recovery_dir,
-        Path::new(&source_path),
-        is_encrypted,
-        &draft_json,
-    )
+    let recovery_dir = state.recovery_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        save_editor_recovery_draft(
+            &recovery_dir,
+            Path::new(&source_path),
+            is_encrypted,
+            &draft_json,
+        )
+    })
+    .await
+    .map_err(|e| format!("Save recovery draft worker error: {e}"))?
 }
 
 #[tauri::command]
-pub fn load_recovery_draft_cmd(
+pub async fn load_recovery_draft_cmd(
     state: State<'_, AppState>,
     source_path: String,
-) -> Option<RecoveryDraftEnvelope> {
-    load_editor_recovery_draft(&state.recovery_dir, Path::new(&source_path))
+) -> Result<Option<RecoveryDraftEnvelope>, String> {
+    let recovery_dir = state.recovery_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        load_editor_recovery_draft(&recovery_dir, Path::new(&source_path))
+    })
+    .await
+    .map_err(|e| format!("Load recovery draft worker error: {e}"))
 }
 
 #[tauri::command]
-pub fn clear_recovery_draft_cmd(state: State<'_, AppState>, source_path: String) {
-    clear_editor_recovery_draft(&state.recovery_dir, Path::new(&source_path));
+pub async fn clear_recovery_draft_cmd(
+    state: State<'_, AppState>,
+    source_path: String,
+) -> Result<(), String> {
+    let recovery_dir = state.recovery_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        clear_editor_recovery_draft(&recovery_dir, Path::new(&source_path));
+    })
+    .await
+    .map_err(|e| format!("Clear recovery draft worker error: {e}"))
 }

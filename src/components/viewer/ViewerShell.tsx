@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   BookOpen,
@@ -22,6 +22,7 @@ import {
   Search,
   X,
 } from 'lucide-react';
+import { formatFileSize } from '../../lib/format';
 import {
   commitPdfEdits,
   inspectPdfFormFields,
@@ -38,7 +39,12 @@ import type {
   PdfPageDimension,
 } from '../../lib/types';
 import { useAppStore } from '../../stores/appStore';
-import { formatFileSize } from '../browser/QuickPreviewPane';
+import { FormWidgetsOverlay } from '../common/FormWidgetsOverlay';
+import { LazyPdfThumbnail } from '../common/LazyPdfThumbnail';
+
+const EMPTY_PAGE_MATCHES: PageSearchOverlayMatch[] = [];
+const EMPTY_PAGE_FORMS: PdfFormFieldInfo[] = [];
+const VIEWER_RENDER_WINDOW_RADIUS = 4;
 
 interface PageSearchOverlayMatch {
   globalMatchIndex: number;
@@ -51,7 +57,7 @@ interface PdfPageSlotProps {
   page: PdfPageDimension;
   displayWidthPx: number;
   displayHeightPx: number;
-  scrollRootRef: React.RefObject<HTMLDivElement | null>;
+  inRenderWindow: boolean;
   pageMatches: PageSearchOverlayMatch[];
   activeGlobalMatchIndex: number;
   pageFormFields: PdfFormFieldInfo[];
@@ -61,82 +67,44 @@ interface PdfPageSlotProps {
     next: { textValue: string; checked: boolean }
   ) => void;
   registerPageEl: (pageIndex: number, el: HTMLDivElement | null) => void;
-  onPageVisible: (pageIndex: number) => void;
 }
 
-function PdfPageSlot({
+const PdfPageSlot = memo(function PdfPageSlot({
   docPath,
   password,
   page,
   displayWidthPx,
   displayHeightPx,
-  scrollRootRef,
+  inRenderWindow,
   pageMatches,
   activeGlobalMatchIndex,
   pageFormFields,
   formValues,
   onUpdateFormField,
   registerPageEl,
-  onPageVisible,
 }: PdfPageSlotProps) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const [nearViewport, setNearViewport] = useState(page.pageIndex < 2);
+  const activeUrlRef = useRef<string | null>(null);
   const [imgUrl, setImgUrl] = useState<string | null>(null);
 
   const setRef = useCallback(
     (el: HTMLDivElement | null) => {
-      containerRef.current = el;
       registerPageEl(page.pageIndex, el);
     },
     [page.pageIndex, registerPageEl]
   );
 
-  // Lazy pre-render observer (650px margin ahead/behind viewport) + current-page tracker
+  // Render crisp high-DPI bitmap while inside the active window; evict & revoke when scrolled far away
   useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-
-    const preloadObserver = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            setNearViewport(true);
-          }
-        }
-      },
-      {
-        root: scrollRootRef.current,
-        rootMargin: '650px 0px',
+    if (!inRenderWindow) {
+      if (activeUrlRef.current) {
+        URL.revokeObjectURL(activeUrlRef.current);
+        activeUrlRef.current = null;
+        setImgUrl(null);
       }
-    );
+      return;
+    }
 
-    const activeObserver = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting && entry.intersectionRatio >= 0.45) {
-            onPageVisible(page.pageIndex);
-          }
-        }
-      },
-      {
-        root: scrollRootRef.current,
-        threshold: [0.45],
-      }
-    );
-
-    preloadObserver.observe(el);
-    activeObserver.observe(el);
-    return () => {
-      preloadObserver.disconnect();
-      activeObserver.disconnect();
-    };
-  }, [page.pageIndex, scrollRootRef, onPageVisible]);
-
-  // Render crisp high-DPI bitmap when near viewport or when zoom changes (debounced 90ms)
-  useEffect(() => {
-    if (!nearViewport) return;
     let cancelled = false;
-
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
     const targetPhysicalWidth = Math.min(
       3200,
@@ -155,10 +123,10 @@ function PdfPageSlot({
             URL.revokeObjectURL(newUrl);
             return;
           }
-          setImgUrl((prevUrl) => {
-            if (prevUrl) URL.revokeObjectURL(prevUrl);
-            return newUrl;
-          });
+          const prev = activeUrlRef.current;
+          activeUrlRef.current = newUrl;
+          setImgUrl(newUrl);
+          if (prev && prev !== newUrl) URL.revokeObjectURL(prev);
         })
         .catch(() => {});
     }, 80);
@@ -167,21 +135,22 @@ function PdfPageSlot({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [nearViewport, docPath, page.pageIndex, displayWidthPx, password]);
+  }, [inRenderWindow, docPath, page.pageIndex, displayWidthPx, password]);
 
-  // Cleanup final blob URL on unmount
+  // Cleanup final blob URL on unmount without mutating state
   useEffect(() => {
     return () => {
-      setImgUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return null;
-      });
+      if (activeUrlRef.current) {
+        URL.revokeObjectURL(activeUrlRef.current);
+        activeUrlRef.current = null;
+      }
     };
   }, []);
 
   return (
     <div
       ref={setRef}
+      data-page-index={page.pageIndex}
       style={{
         width: `${Math.round(displayWidthPx)}px`,
         height: `${Math.round(displayHeightPx)}px`,
@@ -223,101 +192,15 @@ function PdfPageSlot({
       })}
 
       {/* Interactive Form Widgets */}
-      {pageFormFields.map((field) => {
-        const state = formValues[field.widgetId] ?? {
-          textValue: field.textValue,
-          checked: field.checked,
-        };
-        return (
-          <div
-            key={field.widgetId}
-            style={{
-              left: `${field.rect.left * 100}%`,
-              top: `${field.rect.top * 100}%`,
-              width: `${field.rect.width * 100}%`,
-              height: `${field.rect.height * 100}%`,
-            }}
-            title={field.fieldName || 'Interactive form field'}
-            className="absolute z-15 bg-sky-500/10 hover:bg-sky-500/18 ring-1 ring-sky-500/40 focus-within:ring-2 focus-within:ring-rose-500 focus-within:bg-white/95 rounded-[2px] flex items-center"
-          >
-            {field.fieldKind === 'checkbox' ? (
-              <input
-                type="checkbox"
-                disabled={field.readOnly}
-                checked={state.checked}
-                onChange={(e) =>
-                  onUpdateFormField(field, {
-                    ...state,
-                    checked: e.target.checked,
-                  })
-                }
-                className="w-full h-full accent-rose-600 cursor-pointer m-0"
-              />
-            ) : field.fieldKind === 'radio' ? (
-              <input
-                type="radio"
-                disabled={field.readOnly}
-                name={`viewer_radio_${field.fieldName}`}
-                checked={state.checked}
-                onChange={() =>
-                  onUpdateFormField(field, {
-                    ...state,
-                    checked: true,
-                  })
-                }
-                className="w-full h-full accent-rose-600 cursor-pointer m-0"
-              />
-            ) : field.fieldKind === 'combo' || field.fieldKind === 'list' ? (
-              <select
-                disabled={field.readOnly}
-                value={state.textValue}
-                onChange={(e) =>
-                  onUpdateFormField(field, {
-                    ...state,
-                    textValue: e.target.value,
-                  })
-                }
-                className="w-full h-full text-xs px-1 bg-transparent text-slate-900 focus:outline-none"
-              >
-                <option value="">—</option>
-                {field.options.map((opt) => (
-                  <option key={opt} value={opt}>
-                    {opt}
-                  </option>
-                ))}
-              </select>
-            ) : field.fieldKind === 'multilineText' ? (
-              <textarea
-                disabled={field.readOnly}
-                value={state.textValue}
-                onChange={(e) =>
-                  onUpdateFormField(field, {
-                    ...state,
-                    textValue: e.target.value,
-                  })
-                }
-                className="w-full h-full p-1 text-xs bg-transparent text-slate-900 resize-none focus:outline-none"
-              />
-            ) : (
-              <input
-                type="text"
-                disabled={field.readOnly}
-                value={state.textValue}
-                onChange={(e) =>
-                  onUpdateFormField(field, {
-                    ...state,
-                    textValue: e.target.value,
-                  })
-                }
-                className="w-full h-full px-1 text-xs bg-transparent text-slate-900 focus:outline-none"
-              />
-            )}
-          </div>
-        );
-      })}
+      <FormWidgetsOverlay
+        fields={pageFormFields}
+        formValues={formValues}
+        radioNamePrefix="viewer_radio"
+        onUpdateField={(field, next) => onUpdateFormField(field, next)}
+      />
     </div>
   );
-}
+});
 
 function SidebarThumbnailItem({
   docPath,
@@ -332,29 +215,6 @@ function SidebarThumbnailItem({
   active: boolean;
   onClick: () => void;
 }) {
-  const [thumbUrl, setThumbUrl] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    let created: string | null = null;
-
-    renderPdfPageBlobUrl(docPath, pageIndex, 170, password)
-      .then((u) => {
-        if (cancelled) {
-          URL.revokeObjectURL(u);
-          return;
-        }
-        created = u;
-        setThumbUrl(u);
-      })
-      .catch(() => {});
-
-    return () => {
-      cancelled = true;
-      if (created) URL.revokeObjectURL(created);
-    };
-  }, [docPath, pageIndex, password]);
-
   return (
     <button
       type="button"
@@ -365,17 +225,19 @@ function SidebarThumbnailItem({
           : 'hover:bg-slate-200/60 dark:hover:bg-zinc-800/70'
       }`}
     >
-      <div className="w-28 aspect-[1/1.38] bg-white rounded-xs border border-slate-200 dark:border-zinc-700 overflow-hidden flex items-center justify-center shadow-2xs">
-        {thumbUrl ? (
-          <img
-            src={thumbUrl}
-            alt={`Thumbnail ${pageIndex + 1}`}
-            className="w-full h-full object-contain"
-          />
-        ) : (
+      <LazyPdfThumbnail
+        docPath={docPath}
+        password={password}
+        pageIndex={pageIndex}
+        targetWidthPx={170}
+        eager={pageIndex < 8}
+        alt={`Thumbnail ${pageIndex + 1}`}
+        className="w-28 aspect-[1/1.38] bg-white rounded-xs border border-slate-200 dark:border-zinc-700 overflow-hidden flex items-center justify-center shadow-2xs"
+        imgClassName="w-full h-full object-contain"
+        placeholder={
           <span className="text-[10px] text-slate-400">{pageIndex + 1}</span>
-        )}
-      </div>
+        }
+      />
       <span
         className={`text-[11px] tabular-nums ${
           active
@@ -779,6 +641,56 @@ export function ViewerShell() {
     setCurrentPage(idx);
     setPageInputText(String(idx + 1));
   }, []);
+
+  // Single shared IntersectionObserver tracks the dominant visible page (instead of 2N per-page observers)
+  useEffect(() => {
+    const root = scrollContainerRef.current;
+    if (
+      !root ||
+      !viewerDoc ||
+      viewerDoc.needsPassword ||
+      viewerDoc.pages.length === 0
+    ) {
+      return;
+    }
+    const ratios = new Map<number, number>();
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const idxStr = (entry.target as HTMLElement).dataset.pageIndex;
+          if (idxStr === undefined) continue;
+          const idx = Number(idxStr);
+          if (entry.isIntersecting) {
+            ratios.set(idx, entry.intersectionRatio);
+          } else {
+            ratios.delete(idx);
+          }
+        }
+        let bestIdx = -1;
+        let bestRatio = -1;
+        for (const [idx, ratio] of ratios) {
+          if (ratio > bestRatio) {
+            bestRatio = ratio;
+            bestIdx = idx;
+          }
+        }
+        if (bestIdx >= 0) {
+          handleVisiblePageChange(bestIdx);
+        }
+      },
+      { root, threshold: [0.1, 0.35, 0.6, 0.85] }
+    );
+
+    for (const el of pageElementsRef.current.values()) {
+      observer.observe(el);
+    }
+    return () => observer.disconnect();
+  }, [
+    viewerDoc?.path,
+    viewerDoc?.pages.length,
+    viewerDoc?.needsPassword,
+    handleVisiblePageChange,
+  ]);
 
   const getEffectiveZoomScale = useCallback((): number => {
     if (fitMode === 'custom') return zoomScale;
@@ -1303,14 +1215,20 @@ export function ViewerShell() {
                     page={p}
                     displayWidthPx={width}
                     displayHeightPx={height}
-                    scrollRootRef={scrollContainerRef}
-                    pageMatches={matchesByPage.get(p.pageIndex) ?? []}
+                    inRenderWindow={
+                      Math.abs(p.pageIndex - currentPage) <=
+                      VIEWER_RENDER_WINDOW_RADIUS
+                    }
+                    pageMatches={
+                      matchesByPage.get(p.pageIndex) ?? EMPTY_PAGE_MATCHES
+                    }
                     activeGlobalMatchIndex={activeMatchIdx}
-                    pageFormFields={formFieldsByPage.get(p.pageIndex) ?? []}
+                    pageFormFields={
+                      formFieldsByPage.get(p.pageIndex) ?? EMPTY_PAGE_FORMS
+                    }
                     formValues={formValues}
                     onUpdateFormField={handleUpdateViewerFormField}
                     registerPageEl={registerPageEl}
-                    onPageVisible={handleVisiblePageChange}
                   />
                 );
               })}

@@ -10,7 +10,7 @@
 //! ASCII character when one is available. Well-formed maps have no duplicate codes and are left
 //! untouched.
 
-use lopdf::xref::XrefType;
+use crate::pdf::common::normalize_lopdf_for_save;
 use lopdf::{Document as LoDocument, Object, ObjectId};
 use std::collections::BTreeMap;
 
@@ -318,18 +318,7 @@ pub fn repair_tounicode_maps(pdf_bytes: &[u8]) -> Result<Option<Vec<u8>>, String
         return Ok(None);
     }
 
-    doc.reference_table.cross_reference_type = XrefType::CrossReferenceTable;
-    for stale_key in [
-        b"Type".as_slice(),
-        b"W".as_slice(),
-        b"Index".as_slice(),
-        b"Filter".as_slice(),
-        b"DecodeParms".as_slice(),
-        b"Length".as_slice(),
-        b"Prev".as_slice(),
-    ] {
-        doc.trailer.remove(stale_key);
-    }
+    normalize_lopdf_for_save(&mut doc);
 
     let mut out = Vec::with_capacity(pdf_bytes.len() + 1024);
     doc.save_to(&mut out)

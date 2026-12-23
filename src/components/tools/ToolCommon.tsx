@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import {
   CheckCircle2,
   ExternalLink,
@@ -8,10 +8,11 @@ import {
   ShieldAlert,
   X,
 } from 'lucide-react';
-import { renderPdfPageBlobUrl, revealInExplorer } from '../../lib/ipc';
+import { formatFileSize } from '../../lib/format';
+import { revealInExplorer } from '../../lib/ipc';
 import type { SafeSaveError, SafeSaveOutcome } from '../../lib/types';
 import { useAppStore } from '../../stores/appStore';
-import { formatFileSize } from '../browser/QuickPreviewPane';
+import { LazyPdfThumbnail } from '../common/LazyPdfThumbnail';
 
 /**
  * Client-side 1-based page range validator/parser mirroring Rust's `parse_page_ranges`.
@@ -106,70 +107,22 @@ export function LazyPageThumbnail({
   pageIndex: number;
   extraRotationDegrees?: number;
 }) {
-  const boxRef = useRef<HTMLDivElement | null>(null);
-  const [visible, setVisible] = useState(pageIndex < 12);
-  const [url, setUrl] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (visible) return;
-    const el = boxRef.current;
-    if (!el) return;
-    const obs = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setVisible(true);
-          obs.disconnect();
-        }
-      },
-      { rootMargin: '300px 0px' }
-    );
-    obs.observe(el);
-    return () => obs.disconnect();
-  }, [visible]);
-
-  useEffect(() => {
-    if (!visible) return;
-    let cancelled = false;
-    let created: string | null = null;
-
-    renderPdfPageBlobUrl(docPath, pageIndex, 210, password)
-      .then((u) => {
-        if (cancelled) {
-          URL.revokeObjectURL(u);
-          return;
-        }
-        created = u;
-        setUrl(u);
-      })
-      .catch(() => {});
-
-    return () => {
-      cancelled = true;
-      if (created) URL.revokeObjectURL(created);
-    };
-  }, [visible, docPath, pageIndex, password]);
-
   const normRot = ((extraRotationDegrees % 360) + 360) % 360;
 
   return (
-    <div
-      ref={boxRef}
+    <LazyPdfThumbnail
+      docPath={docPath}
+      password={password}
+      pageIndex={pageIndex}
+      targetWidthPx={210}
+      eager={pageIndex < 12}
+      alt={`Page ${pageIndex + 1}`}
       className="w-full aspect-[1/1.36] rounded-lg bg-slate-100 dark:bg-zinc-950 border border-slate-200/80 dark:border-zinc-800 flex items-center justify-center overflow-hidden p-1.5"
-    >
-      {url ? (
-        <img
-          src={url}
-          alt={`Page ${pageIndex + 1}`}
-          draggable={false}
-          style={{
-            transform: normRot ? `rotate(${normRot}deg)` : undefined,
-          }}
-          className="max-w-full max-h-full object-contain bg-white shadow-2xs transition-transform duration-150"
-        />
-      ) : (
-        <span className="text-[11px] text-slate-400">p.{pageIndex + 1}</span>
-      )}
-    </div>
+      imgClassName="max-w-full max-h-full object-contain bg-white shadow-2xs transition-transform duration-150"
+      imgStyle={{
+        transform: normRot ? `rotate(${normRot}deg)` : undefined,
+      }}
+    />
   );
 }
 

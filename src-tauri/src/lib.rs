@@ -62,7 +62,7 @@ pub fn run() {
             let signatures_dir = data_dir.join("signatures");
             let recovery_dir = data_dir.join("recovery");
             let db_path = data_dir.join("index.db");
-            crate::pdf::annotations_forms::prune_stale_recovery_drafts(
+            crate::pdf::editor::prune_stale_recovery_drafts(
                 &recovery_dir,
                 14 * 24 * 60 * 60,
             );

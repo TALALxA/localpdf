@@ -6,10 +6,13 @@
 //! so reopening the PDF in LocalPDF lets the user select, move, resize, edit, or delete every
 //! inserted item cleanly without duplicating prior layers.
 
-use crate::pdf::annotations_forms::{
+use crate::pdf::editor::{
     decode_base64, encode_base64, AddedImageOp, AddedTextBoxOp, EditorAnnotationOp,
 };
-use lopdf::xref::XrefType;
+use crate::pdf::common::{
+    normalize_lopdf_for_save, resolve_lopdf_dict as resolve_dict,
+    resolve_lopdf_stream as resolve_stream,
+};
 use lopdf::{dictionary, Dictionary, Document as LoDocument, Object, ObjectId, Stream};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -55,23 +58,8 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-fn normalize_for_save(doc: &mut LoDocument) {
-    doc.reference_table.cross_reference_type = XrefType::CrossReferenceTable;
-    for stale_key in [
-        b"Type".as_slice(),
-        b"W".as_slice(),
-        b"Index".as_slice(),
-        b"Filter".as_slice(),
-        b"DecodeParms".as_slice(),
-        b"Length".as_slice(),
-        b"Prev".as_slice(),
-    ] {
-        doc.trailer.remove(stale_key);
-    }
-}
-
 fn save_lopdf_to_bytes(doc: &mut LoDocument, capacity_hint: usize) -> Result<Vec<u8>, String> {
-    normalize_for_save(doc);
+    normalize_lopdf_for_save(doc);
     let mut out = Vec::with_capacity(capacity_hint);
     doc.save_to(&mut out)
         .map_err(|e| format!("Failed writing PDF bytes: {e}"))?;
@@ -144,22 +132,6 @@ fn annotation_page_index(ann: &EditorAnnotationOp) -> u32 {
         EditorAnnotationOp::TextMarkup { page_index, .. }
         | EditorAnnotationOp::FreehandInk { page_index, .. }
         | EditorAnnotationOp::Shape { page_index, .. } => *page_index,
-    }
-}
-
-fn resolve_dict<'a>(doc: &'a LoDocument, obj: &'a Object) -> Option<&'a Dictionary> {
-    match obj {
-        Object::Dictionary(d) => Some(d),
-        Object::Reference(r) => doc.get_object(*r).ok()?.as_dict().ok(),
-        _ => None,
-    }
-}
-
-fn resolve_stream<'a>(doc: &'a LoDocument, obj: &'a Object) -> Option<&'a Stream> {
-    match obj {
-        Object::Stream(s) => Some(s),
-        Object::Reference(r) => doc.get_object(*r).ok()?.as_stream().ok(),
-        _ => None,
     }
 }
 

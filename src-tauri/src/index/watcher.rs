@@ -50,19 +50,26 @@ impl LibraryIndexer {
                     match event.kind {
                         EventKind::Create(_) | EventKind::Modify(_) => {
                             for p in event.paths {
+                                if has_skipped_path_component(&p) {
+                                    continue;
+                                }
                                 if is_pdf_path(&p) {
                                     let _ = tx_watcher.send(IndexerJob::UpsertFile(p));
-                                } else if p.exists() {
-                                    // Newly renamed/moved directory or unclear event
-                                    let _ = tx_watcher.send(IndexerJob::CheckOrPrunePath(p));
-                                } else {
+                                } else if p.is_dir() && matches!(event.kind, EventKind::Create(_)) {
+                                    // Newly created or moved-in directory: scan its PDFs
                                     let _ = tx_watcher.send(IndexerJob::CheckOrPrunePath(p));
                                 }
                             }
                         }
                         EventKind::Remove(_) => {
                             for p in event.paths {
-                                let _ = tx_watcher.send(IndexerJob::CheckOrPrunePath(p));
+                                if has_skipped_path_component(&p) {
+                                    continue;
+                                }
+                                // Only trigger removal for `.pdf` files or removed directories (no extension)
+                                if is_pdf_path(&p) || p.extension().is_none() {
+                                    let _ = tx_watcher.send(IndexerJob::CheckOrPrunePath(p));
+                                }
                             }
                         }
                         _ => {}
@@ -154,8 +161,9 @@ fn run_indexer_loop(
                         {
                             changed = true;
                         }
-                    } else {
-                        need_prune = true;
+                    } else if !p.exists() && is_pdf_path(&p) {
+                        let _ = db.remove_by_path_prefix(&normalize_path_str(&p));
+                        changed = true;
                     }
                 }
                 IndexerJob::CheckOrPrunePath(p) => {
@@ -167,8 +175,10 @@ fn run_indexer_loop(
                         if index_single_pdf_if_needed(&p, &db, &pdf_engine) {
                             changed = true;
                         }
+                    } else if !p.exists() {
+                        let _ = db.remove_by_path_prefix(&normalize_path_str(&p));
+                        changed = true;
                     }
-                    need_prune = true;
                 }
             }
         }
@@ -274,7 +284,7 @@ fn extract_pdf_for_index(
         });
     }
 
-    let inspect_res = pdf_engine.with_pdfium(|pdfium| match pdfium.load_pdf_from_file(pdf_path, None) {
+    let inspect_res = pdf_engine.with_pdfium_background(|pdfium| match pdfium.load_pdf_from_file(pdf_path, None) {
         Ok(doc) => {
             let page_count = u32::from(doc.pages().len());
             let title = doc
@@ -357,10 +367,23 @@ pub fn is_pdf_path(path: &Path) -> bool {
 
 pub fn should_skip_dir_or_file(name: &str) -> bool {
     name.starts_with('.')
+        || name.ends_with(".tmp")
         || name.eq_ignore_ascii_case("$RECYCLE.BIN")
         || name.eq_ignore_ascii_case("System Volume Information")
         || name.eq_ignore_ascii_case("node_modules")
         || name.eq_ignore_ascii_case("target")
+}
+
+/// Returns `true` if any normal path segment belongs to an ignored directory/file
+/// (e.g. `.git`, `node_modules`, `target`, or LocalPDF `.tmp` staging writes).
+pub fn has_skipped_path_component(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        std::path::Component::Normal(os) => os
+            .to_str()
+            .map(should_skip_dir_or_file)
+            .unwrap_or(false),
+        _ => false,
+    })
 }
 
 #[cfg(test)]
@@ -426,5 +449,14 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].file.file_name, "receipt_2026.pdf");
         assert_eq!(hits[0].matched_page, Some(1));
+    }
+
+    #[test]
+    fn skips_hidden_build_and_temp_paths_in_watcher_filter() {
+        assert!(has_skipped_path_component(Path::new(r"C:\Docs\.git\objects\aa")));
+        assert!(has_skipped_path_component(Path::new(r"C:\Proj\node_modules\pkg\a.pdf")));
+        assert!(has_skipped_path_component(Path::new(r"C:\Proj\target\debug\a.pdf")));
+        assert!(has_skipped_path_component(Path::new(r"C:\Docs\.report.1234.tmp")));
+        assert!(!has_skipped_path_component(Path::new(r"C:\Docs\Invoices\2026\a.pdf")));
     }
 }
