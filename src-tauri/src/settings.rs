@@ -3,6 +3,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -72,6 +73,7 @@ pub struct SettingsStore {
     data_dir: PathBuf,
     settings_path: PathBuf,
     inner: Mutex<AppSettings>,
+    persist_lock: Mutex<()>,
 }
 
 impl SettingsStore {
@@ -98,6 +100,7 @@ impl SettingsStore {
             data_dir: resolved.path,
             settings_path,
             inner: Mutex::new(loaded),
+            persist_lock: Mutex::new(()),
         };
         store.persist_current()?;
         Ok(store)
@@ -160,21 +163,33 @@ impl SettingsStore {
     }
 
     fn persist_current(&self) -> Result<AppSettings, String> {
+        let _io_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = self.get();
         let serialized = serde_json::to_string_pretty(&snapshot)
             .map_err(|e| format!("Failed to serialize settings: {e}"))?;
 
-        let tmp_path = self.settings_path.with_extension("json.tmp");
-        {
+        let parent = self
+            .settings_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
+        let tmp_path = parent.join(format!(".settings.{}.tmp", Uuid::new_v4().simple()));
+        let write_res = (|| -> Result<(), String> {
             let mut file = fs::File::create(&tmp_path)
                 .map_err(|e| format!("Failed to create temp settings file: {e}"))?;
             file.write_all(serialized.as_bytes())
                 .map_err(|e| format!("Failed to write temp settings file: {e}"))?;
             file.sync_all()
                 .map_err(|e| format!("Failed to flush temp settings file: {e}"))?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
         }
-        fs::rename(&tmp_path, &self.settings_path)
-            .map_err(|e| format!("Failed to finalize settings file: {e}"))?;
+        if let Err(err) = fs::rename(&tmp_path, &self.settings_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed to finalize settings file: {err}"));
+        }
 
         Ok(snapshot)
     }
@@ -182,7 +197,9 @@ impl SettingsStore {
 
 pub fn strip_win_verbatim_prefix(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
         stripped.to_string()
     } else {
         raw.into_owned()
@@ -226,5 +243,21 @@ mod tests {
         assert!(!store.data_dir().join("thumbnails").exists());
         assert!(store.data_dir().join("signatures").is_dir());
         assert!(store.data_dir().join("recovery").is_dir());
+    }
+
+    #[test]
+    fn strips_windows_verbatim_and_unc_prefixes_cleanly() {
+        assert_eq!(
+            strip_win_verbatim_prefix(Path::new(r"\\?\C:\Users\Test\a.pdf")),
+            r"C:\Users\Test\a.pdf"
+        );
+        assert_eq!(
+            strip_win_verbatim_prefix(Path::new(r"\\?\UNC\fileserver\share\a.pdf")),
+            r"\\fileserver\share\a.pdf"
+        );
+        assert_eq!(
+            strip_win_verbatim_prefix(Path::new(r"D:\Docs\file.pdf")),
+            r"D:\Docs\file.pdf"
+        );
     }
 }

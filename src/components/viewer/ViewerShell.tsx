@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { save } from '@tauri-apps/plugin-dialog';
 import {
   ArrowLeft,
   BookOpen,
@@ -26,8 +25,10 @@ import {
 import {
   commitPdfEdits,
   inspectPdfFormFields,
+  pickSavePdfDestination,
   renderPdfPageBlobUrl,
   searchInPdf,
+  suggestOutputCopyPath,
 } from '../../lib/ipc';
 import type {
   FormFieldUpdateOp,
@@ -460,7 +461,7 @@ export function ViewerShell() {
   const viewerPasswordMemory = useAppStore((s) => s.viewerPasswordMemory);
   const viewerInitialPage = useAppStore((s) => s.viewerInitialPage);
   const viewerInitialSearch = useAppStore((s) => s.viewerInitialSearch);
-  const previousView = useAppStore((s) => s.previousNonSearchView);
+  const previousView = useAppStore((s) => s.preViewerView);
   const navigate = useAppStore((s) => s.navigate);
   const openTool = useAppStore((s) => s.openTool);
   const openPdfInViewer = useAppStore((s) => s.openPdfInViewer);
@@ -662,17 +663,11 @@ export function ViewerShell() {
 
   const handleSaveFilledFormCopy = async () => {
     if (!viewerDoc || modifiedFormUpdates.length === 0) return;
-    const dot = viewerDoc.path.lastIndexOf('.');
-    const defaultPath =
-      dot > 0
-        ? `${viewerDoc.path.slice(0, dot)}_filled.pdf`
-        : `${viewerDoc.path}_filled.pdf`;
-
-    const dest = await save({
-      title: 'Save Filled Form PDF Copy',
+    const defaultPath = await suggestOutputCopyPath(viewerDoc.path, '_filled');
+    const dest = await pickSavePdfDestination(
       defaultPath,
-      filters: [{ name: 'PDF Document', extensions: ['pdf'] }],
-    });
+      'Save Filled Form PDF Copy'
+    );
     if (!dest) return;
 
     setSavingFilledForm(true);
@@ -785,10 +780,48 @@ export function ViewerShell() {
     setPageInputText(String(idx + 1));
   }, []);
 
-  const adjustZoom = (delta: number) => {
-    setFitMode('custom');
-    setZoomScale((z) => Math.min(3.0, Math.max(0.5, Number((z + delta).toFixed(2)))));
-  };
+  const getEffectiveZoomScale = useCallback((): number => {
+    if (fitMode === 'custom') return zoomScale;
+    const activePageDim =
+      viewerDoc?.pages[currentPage] ?? viewerDoc?.pages[0] ?? null;
+    if (!activePageDim) return zoomScale;
+    const baseCssW = (activePageDim.widthPts / 72) * 96;
+    const baseCssH = (activePageDim.heightPts / 72) * 96;
+    if (fitMode === 'width') {
+      return Math.min(1150, viewportSize.width) / Math.max(1, baseCssW);
+    }
+    return Math.min(
+      viewportSize.width / Math.max(1, baseCssW),
+      viewportSize.height / Math.max(1, baseCssH)
+    );
+  }, [fitMode, zoomScale, viewerDoc, currentPage, viewportSize]);
+
+  const adjustZoom = useCallback(
+    (delta: number) => {
+      const base = getEffectiveZoomScale();
+      const next = Math.min(3.0, Math.max(0.5, Number((base + delta).toFixed(2))));
+      setFitMode('custom');
+      setZoomScale(next);
+    },
+    [getEffectiveZoomScale]
+  );
+
+  const adjustZoomRef = useRef(adjustZoom);
+  adjustZoomRef.current = adjustZoom;
+
+  // Bind non-passive wheel listener so Ctrl+Wheel zooms only the PDF canvas, not WebView2 chrome
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        adjustZoomRef.current(e.deltaY < 0 ? 0.12 : -0.12);
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [viewerDoc?.path]);
 
   if (viewerLoading && !viewerDoc) {
     return (
@@ -995,7 +1028,7 @@ export function ViewerShell() {
         <div className="flex items-center gap-1.5 shrink-0 flex-1 justify-end">
           <button
             type="button"
-            onClick={() => openTool('edit', [viewerDoc.path])}
+            onClick={() => openTool('edit', [viewerDoc.path], viewerPasswordMemory)}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-violet-500/15 hover:text-violet-700 dark:hover:text-violet-300 text-slate-700 dark:text-zinc-200 transition-colors"
           >
             <FilePenLine className="w-3.5 h-3.5" />
@@ -1003,7 +1036,9 @@ export function ViewerShell() {
           </button>
           <button
             type="button"
-            onClick={() => openTool('organize', [viewerDoc.path])}
+            onClick={() =>
+              openTool('organize', [viewerDoc.path], viewerPasswordMemory)
+            }
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-sky-500/15 hover:text-sky-700 dark:hover:text-sky-300 text-slate-700 dark:text-zinc-200 transition-colors"
           >
             <LayoutPanelTop className="w-3.5 h-3.5" />
@@ -1011,7 +1046,7 @@ export function ViewerShell() {
           </button>
           <button
             type="button"
-            onClick={() => openTool('split', [viewerDoc.path])}
+            onClick={() => openTool('split', [viewerDoc.path], viewerPasswordMemory)}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-orange-500/15 hover:text-orange-700 dark:hover:text-orange-300 text-slate-700 dark:text-zinc-200 transition-colors"
           >
             <Scissors className="w-3.5 h-3.5" />
@@ -1019,7 +1054,9 @@ export function ViewerShell() {
           </button>
           <button
             type="button"
-            onClick={() => openTool('compress', [viewerDoc.path])}
+            onClick={() =>
+              openTool('compress', [viewerDoc.path], viewerPasswordMemory)
+            }
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-emerald-500/15 hover:text-emerald-700 dark:hover:text-emerald-300 text-slate-700 dark:text-zinc-200 transition-colors"
           >
             <FileDown className="w-3.5 h-3.5" />
@@ -1202,12 +1239,6 @@ export function ViewerShell() {
         {/* Continuous Page Viewport */}
         <div
           ref={scrollContainerRef}
-          onWheel={(e) => {
-            if (e.ctrlKey || e.metaKey) {
-              e.preventDefault();
-              adjustZoom(e.deltaY < 0 ? 0.12 : -0.12);
-            }
-          }}
           className="flex-1 overflow-auto bg-slate-200/70 dark:bg-zinc-950 p-6"
         >
           {viewerDoc.needsPassword ? (

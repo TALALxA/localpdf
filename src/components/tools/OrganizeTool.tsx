@@ -224,6 +224,7 @@ function SortableOrganizeTile({
 
 export function OrganizeTool() {
   const queuedToolPaths = useAppStore((s) => s.queuedToolPaths);
+  const queuedToolPassword = useAppStore((s) => s.queuedToolPassword);
   const navigate = useAppStore((s) => s.navigate);
 
   const [sources, setSources] = useState<SourceEntry[]>([]);
@@ -352,10 +353,10 @@ export function OrganizeTool() {
 
   useEffect(() => {
     if (queuedToolPaths[0]) {
-      void loadPrimaryPdf(queuedToolPaths[0]);
+      void loadPrimaryPdf(queuedToolPaths[0], queuedToolPassword);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queuedToolPaths[0]]);
+  }, [queuedToolPaths[0], queuedToolPassword]);
 
   const primarySource = sources[0] ?? null;
 

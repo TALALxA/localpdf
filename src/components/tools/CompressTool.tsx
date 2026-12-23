@@ -263,6 +263,7 @@ function SideBySideCompareModal({
 
 export function CompressTool() {
   const queuedToolPaths = useAppStore((s) => s.queuedToolPaths);
+  const queuedToolPassword = useAppStore((s) => s.queuedToolPassword);
   const navigate = useAppStore((s) => s.navigate);
   const openTool = useAppStore((s) => s.openTool);
 
@@ -355,10 +356,11 @@ export function CompressTool() {
     };
   }, []);
 
-  const appendPaths = async (paths: string[]) => {
+  const appendPaths = async (paths: string[], initialPassword?: string) => {
     const added: QueuedCompressFile[] = [];
     const skippedNames: string[] = [];
-    for (const p of paths) {
+    for (let i = 0; i < paths.length; i++) {
+      const p = paths[i];
       const key = p.toLowerCase();
       if (loadedPathsRef.current.has(key)) {
         const name = p.split(/[\\/]/).pop() ?? p;
@@ -366,8 +368,13 @@ export function CompressTool() {
         continue;
       }
       loadedPathsRef.current.add(key);
-      const info = await getPdfDocumentInfo(p, undefined, false);
-      added.push({ path: p, info });
+      const pwd = i === 0 ? initialPassword : undefined;
+      const info = await getPdfDocumentInfo(p, pwd, false);
+      added.push({
+        path: p,
+        info,
+        password: info.needsPassword ? undefined : pwd,
+      });
     }
     if (skippedNames.length === 1) {
       showNotice(`"${skippedNames[0]}" is already in the list.`);
@@ -385,7 +392,7 @@ export function CompressTool() {
 
   useEffect(() => {
     if (queuedToolPaths.length > 0) {
-      void appendPaths(queuedToolPaths);
+      void appendPaths(queuedToolPaths, queuedToolPassword);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [queuedToolPaths]);

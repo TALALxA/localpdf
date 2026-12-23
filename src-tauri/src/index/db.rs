@@ -347,11 +347,12 @@ impl LibraryDb {
 
     pub fn remove_by_path_prefix(&self, path_or_dir: &str) -> Result<(), String> {
         let normalized = path_or_dir.trim_end_matches(['\\', '/']);
-        let like_pattern = format!("{normalized}\\%");
+        let escaped = escape_sqlite_like(&normalized);
+        let like_pattern = format!("{escaped}\\\\%");
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let ids: Vec<i64> = {
             let mut stmt = guard
-                .prepare("SELECT id FROM files WHERE path = ?1 OR path LIKE ?2")
+                .prepare("SELECT id FROM files WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'")
                 .map_err(|e| format!("Prepare remove query failed: {e}"))?;
             let rows = stmt
                 .query_map(params![normalized, like_pattern], |r| r.get(0))
@@ -697,11 +698,31 @@ pub fn build_safe_fts5_query(raw: &str) -> Option<String> {
     }
 }
 
+pub fn escape_sqlite_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub fn normalize_path_str(path: &Path) -> String {
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    strip_win_verbatim_prefix(&canonical)
-        .trim_end_matches(['\\', '/'])
-        .to_string()
+    let stripped = strip_win_verbatim_prefix(&canonical);
+    let trimmed = stripped.trim_end_matches(['\\', '/']);
+    // Preserve trailing backslash on Windows drive roots (`C:` -> `C:\`)
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 pub fn file_size_and_mtime(path: &Path) -> (u64, i64) {
@@ -872,5 +893,57 @@ mod tests {
         db.clear_all_recents().expect("clear all recents");
         assert!(db.list_recents(10).expect("recents cleared").is_empty());
         assert!(moved_invoice.is_file());
+    }
+
+    #[test]
+    fn preserves_drive_root_and_escapes_like_wildcards_on_prefix_remove() {
+        assert_eq!(normalize_path_str(Path::new(r"D:\")), r"D:\");
+        assert_eq!(escape_sqlite_like(r"C:\tax_2026\100%"), r"C:\\tax\_2026\\100\%");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = LibraryDb::open(&tmp.path().join("index.db")).expect("open db");
+
+        let dir_under = tmp.path().join("tax_2026");
+        let dir_other = tmp.path().join("taxX2026");
+        fs::create_dir_all(&dir_under).unwrap();
+        fs::create_dir_all(&dir_other).unwrap();
+        let file_under = dir_under.join("a.pdf");
+        let file_other = dir_other.join("b.pdf");
+        fs::write(&file_under, b"%PDF-1.7 under").unwrap();
+        fs::write(&file_other, b"%PDF-1.7 other").unwrap();
+
+        for (p, dir, name, fp) in [
+            (&file_under, &dir_under, "a.pdf", "fp_u"),
+            (&file_other, &dir_other, "b.pdf", "fp_o"),
+        ] {
+            db.upsert_indexed_pdf(ExtractedPdfIndexData {
+                path: normalize_path_str(p),
+                parent_dir: normalize_path_str(dir),
+                file_name: name.to_string(),
+                file_size: 16,
+                mtime_secs: 1700000010,
+                fingerprint: fp.to_string(),
+                page_count: Some(1),
+                title: None,
+                author: None,
+                is_encrypted: false,
+                is_valid: true,
+                page_texts: vec![],
+            })
+            .expect("upsert");
+        }
+
+        db.remove_by_path_prefix(&dir_under.to_string_lossy())
+            .expect("remove prefix");
+        assert!(db
+            .list_files_in_dir(&dir_under.to_string_lossy())
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.list_files_in_dir(&dir_other.to_string_lossy())
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

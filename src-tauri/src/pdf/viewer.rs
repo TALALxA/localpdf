@@ -206,7 +206,8 @@ impl PdfEngine {
                         path: display_path.clone(),
                         file_name: file_name.clone(),
                         file_size_bytes,
-                        is_encrypted: supplied_password,
+                        is_encrypted: supplied_password
+                            || crate::pdf::annotations_forms::is_pdf_file_encrypted(pdf_path),
                         needs_password: false,
                         title,
                         author,

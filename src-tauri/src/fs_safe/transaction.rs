@@ -184,7 +184,9 @@ pub fn commit_pdf_bytes_safely(
                 .map(|e| e.eq_ignore_ascii_case("pdf"))
                 .unwrap_or(false);
             if !has_pdf_ext {
-                p.set_extension("pdf");
+                let mut os = p.into_os_string();
+                os.push(".pdf");
+                p = PathBuf::from(os);
             }
             (p, false)
         }
@@ -280,8 +282,16 @@ pub fn commit_pdf_bytes_safely(
         moved_to_recycle_bin = true;
     }
 
-    // Atomically move verified staging file into the final target path
-    if let Err(rename_err) = fs::rename(&tmp_path, &target_path) {
+    // Atomically move verified staging file into the final target path (with brief retry for transient AV locks)
+    let mut rename_res = fs::rename(&tmp_path, &target_path);
+    for _ in 0..3 {
+        if rename_res.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        rename_res = fs::rename(&tmp_path, &target_path);
+    }
+    if let Err(rename_err) = rename_res {
         return Err(SafeSaveError::io_error(format!(
             "Failed finalizing output file ({rename_err}). Your verified output is safely preserved at: {}",
             tmp_path.to_string_lossy()
@@ -376,5 +386,22 @@ mod tests {
 
         let suggested2 = suggest_non_colliding_copy_path(&orig_path, "_edited");
         assert!(suggested2.ends_with("contract_edited (2).pdf"));
+
+        // 4. Dotted filenames without `.pdf` must append `.pdf` instead of clobbering `.v2`
+        let dotted_dest = tmp.path().join("report.v2");
+        let dotted_outcome = commit_pdf_bytes_safely(
+            &new_bytes,
+            2,
+            SaveMode::SaveAsCopy {
+                destination_path: dotted_dest,
+            },
+            &engine,
+        )
+        .expect("save dotted stem");
+        assert!(
+            dotted_outcome.saved_path.ends_with("report.v2.pdf"),
+            "Expected report.v2.pdf, got {}",
+            dotted_outcome.saved_path
+        );
     }
 }

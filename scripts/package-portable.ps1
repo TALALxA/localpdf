@@ -61,9 +61,11 @@ if (Test-Path $ZipPath) {
 
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
-# 1. Copy stripped release executable and pdfium.dll side by side (no resources\ subfolder needed)
+# 1. Copy stripped release executable, pdfium.dll, and license notices side by side
 Copy-Item -Path $BuiltExe -Destination (Join-Path $StageDir 'LocalPDF.exe') -Force
 Copy-Item -Path $PdfiumDll -Destination (Join-Path $StageDir 'pdfium.dll') -Force
+Copy-Item -Path (Join-Path $RepoRoot 'LICENSE') -Destination (Join-Path $StageDir 'LICENSE') -Force
+Copy-Item -Path (Join-Path $RepoRoot 'THIRD_PARTY_NOTICES.md') -Destination (Join-Path $StageDir 'THIRD_PARTY_NOTICES.md') -Force
 
 # 2. Write portable.marker so LocalPDF stores all runtime data in .\data\ beside LocalPDF.exe
 Set-Content -Path (Join-Path $StageDir 'portable.marker') -Value "LocalPDF Portable Mode`r`n" -Encoding UTF8

@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { FileUp } from 'lucide-react';
 import { BrowserShell } from './components/browser/BrowserShell';
+import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { ToolHub } from './components/hub/ToolHub';
 import { Sidebar } from './components/layout/Sidebar';
 import { TopBar } from './components/layout/TopBar';
@@ -15,7 +16,6 @@ import { applyThemeToDom, useAppStore } from './stores/appStore';
 
 export function App() {
   const initialize = useAppStore((s) => s.initialize);
-  const theme = useAppStore((s) => s.theme);
   const activeView = useAppStore((s) => s.activeView);
   const activeTool = useAppStore((s) => s.activeTool);
   const isDraggingFiles = useAppStore((s) => s.isDraggingFiles);
@@ -38,10 +38,11 @@ export function App() {
     };
     mql.addEventListener('change', onChange);
     return () => mql.removeEventListener('change', onChange);
-  }, [theme]);
+  }, []);
 
   // Listen for Windows File Explorer "Open With" CLI events, live folder watcher updates & drag-and-drop
   useEffect(() => {
+    let disposed = false;
     let unlistenCli: (() => void) | undefined;
     let unlistenLibrary: (() => void) | undefined;
     let unlistenDrop: (() => void) | undefined;
@@ -49,13 +50,21 @@ export function App() {
     void subscribeCliOpenPdf((pdfPath) => {
       void openPdfInViewer(pdfPath);
     }).then((fn) => {
-      unlistenCli = fn;
+      if (disposed) {
+        fn();
+      } else {
+        unlistenCli = fn;
+      }
     });
 
     void subscribeLibraryUpdated(() => {
       bumpLibraryRefresh();
     }).then((fn) => {
-      unlistenLibrary = fn;
+      if (disposed) {
+        fn();
+      } else {
+        unlistenLibrary = fn;
+      }
     });
 
     void subscribeNativeFileDrop({
@@ -64,10 +73,15 @@ export function App() {
         void handleDroppedPdfs(paths);
       },
     }).then((fn) => {
-      unlistenDrop = fn;
+      if (disposed) {
+        fn();
+      } else {
+        unlistenDrop = fn;
+      }
     });
 
     return () => {
+      disposed = true;
       unlistenCli?.();
       unlistenLibrary?.();
       unlistenDrop?.();
@@ -75,7 +89,8 @@ export function App() {
   }, [openPdfInViewer, handleDroppedPdfs, setDraggingFiles, bumpLibraryRefresh]);
 
   return (
-    <div className="h-screen w-screen flex overflow-hidden bg-slate-50 text-slate-900 dark:bg-zinc-950 dark:text-zinc-100 relative">
+    <ErrorBoundary>
+      <div className="h-screen w-screen flex overflow-hidden bg-slate-50 text-slate-900 dark:bg-zinc-950 dark:text-zinc-100 relative">
       <Sidebar />
 
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
@@ -110,6 +125,7 @@ export function App() {
           </div>
         </div>
       )}
-    </div>
+      </div>
+    </ErrorBoundary>
   );
 }

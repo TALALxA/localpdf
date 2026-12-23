@@ -36,6 +36,7 @@ const PART_COLORS = [
 
 export function SplitTool() {
   const queuedToolPaths = useAppStore((s) => s.queuedToolPaths);
+  const queuedToolPassword = useAppStore((s) => s.queuedToolPassword);
   const navigate = useAppStore((s) => s.navigate);
 
   const [docInfo, setDocInfo] = useState<PdfDocumentInfo | null>(null);
@@ -80,10 +81,10 @@ export function SplitTool() {
 
   useEffect(() => {
     if (queuedToolPaths[0]) {
-      void loadPdf(queuedToolPaths[0]);
+      void loadPdf(queuedToolPaths[0], queuedToolPassword);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queuedToolPaths[0]]);
+  }, [queuedToolPaths[0], queuedToolPassword]);
 
   const handlePickPdf = async () => {
     const picked = await pickPdfFiles(false);

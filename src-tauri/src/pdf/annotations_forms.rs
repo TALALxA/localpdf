@@ -18,10 +18,46 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use zeroize::Zeroizing;
+
+/// Writes `data` to `target` atomically via a unique sibling `.tmp` file + `sync_all()`.
+fn atomic_write_file(target: &Path, data: &[u8]) -> Result<(), String> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let fname = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp = parent.join(format!(".{fname}.{}.tmp", Uuid::new_v4().simple()));
+    let write_res = (|| -> Result<(), String> {
+        let mut f = fs::File::create(&tmp)
+            .map_err(|e| format!("Failed creating temp file {:?}: {e}", tmp))?;
+        f.write_all(data)
+            .map_err(|e| format!("Failed writing temp file {:?}: {e}", tmp))?;
+        f.sync_all()
+            .map_err(|e| format!("Failed flushing temp file {:?}: {e}", tmp))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed finalizing file {:?}: {err}", target));
+    }
+    Ok(())
+}
+
+/// Checks whether a PDF on disk declares an `/Encrypt` trailer dictionary (including owner-only encryption).
+pub fn is_pdf_file_encrypted(path: &Path) -> bool {
+    LoDocument::load(path)
+        .map(|doc| doc.is_encrypted())
+        .unwrap_or(false)
+}
 
 // ============================================================================
 // Local Visual E-Signature Store & Paper-Background Transparency Cleaner
@@ -86,7 +122,7 @@ pub fn save_signature_png(
 
     let id = format!("sig_{}", Uuid::new_v4().simple());
     let png_path = signatures_dir.join(format!("{id}.png"));
-    fs::write(&png_path, &cropped_png)
+    atomic_write_file(&png_path, &cropped_png)
         .map_err(|e| format!("Failed saving signature PNG: {e}"))?;
 
     let manifest_path = signatures_dir.join("manifest.json");
@@ -124,7 +160,8 @@ pub fn save_signature_png(
 
     let json = serde_json::to_string_pretty(&metas)
         .map_err(|e| format!("Serialize manifest failed: {e}"))?;
-    fs::write(&manifest_path, json).map_err(|e| format!("Write manifest failed: {e}"))?;
+    atomic_write_file(&manifest_path, json.as_bytes())
+        .map_err(|e| format!("Write manifest failed: {e}"))?;
 
     Ok(SavedSignatureItem {
         id,
@@ -141,7 +178,7 @@ pub fn delete_saved_signature(signatures_dir: &Path, id: &str) -> Result<(), Str
             let mut metas: Vec<SavedSignatureMeta> = serde_json::from_str(&raw).unwrap_or_default();
             metas.retain(|m| m.id != id);
             if let Ok(json) = serde_json::to_string_pretty(&metas) {
-                let _ = fs::write(&manifest_path, json);
+                let _ = atomic_write_file(&manifest_path, json.as_bytes());
             }
         }
     }
@@ -745,9 +782,28 @@ fn apply_added_text_or_cover_box<'a>(
     let font_size = tb.font_size_pts.clamp(5.0, 144.0);
     let text_color = parse_hex_color(&tb.color_hex);
     let line_height = font_size * 1.24;
+    let max_line_w = (right_pts - left_pts - 4.0).max(font_size);
 
-    let lines: Vec<&str> = tb.text.lines().collect();
-    for (line_idx, raw_line) in lines.iter().enumerate() {
+    let mut wrapped_lines: Vec<String> = Vec::new();
+    for raw_para in tb.text.split('\n') {
+        let para = raw_para.trim_end_matches('\r');
+        if para.trim().is_empty() {
+            wrapped_lines.push(String::new());
+            continue;
+        }
+        wrapped_lines.extend(wrap_logical_line_for_width(
+            doc,
+            font_loader,
+            category,
+            tb.bold,
+            tb.italic,
+            font_size,
+            max_line_w,
+            para,
+        ));
+    }
+
+    for (line_idx, raw_line) in wrapped_lines.iter().enumerate() {
         if raw_line.trim().is_empty() {
             continue;
         }
@@ -763,7 +819,7 @@ fn apply_added_text_or_cover_box<'a>(
                 .bounds()
                 .map(|b| b.width().value.abs())
                 .unwrap_or(0.0);
-            right_pts - 2.0 - text_w
+            (right_pts - 2.0 - text_w).max(left_pts + 2.0)
         } else {
             left_pts + 2.0
         };
@@ -782,6 +838,116 @@ fn apply_added_text_or_cover_box<'a>(
     }
 
     Ok(())
+}
+
+fn measure_logical_line_width<'a>(
+    doc: &mut PdfDocument<'a>,
+    font_loader: &mut FallbackFontLoader,
+    category: FontFamilyCategory,
+    bold: bool,
+    italic: bool,
+    font_size: f32,
+    logical_line: &str,
+) -> f32 {
+    if logical_line.is_empty() {
+        return 0.0;
+    }
+    let shaped = prepare_line_for_pdfium(logical_line);
+    let tok = font_loader.resolve_font(doc, category, bold, italic, &shaped.visual_text);
+    PdfPageTextObject::new(doc, &shaped.visual_text, tok, PdfPoints::new(font_size))
+        .ok()
+        .and_then(|obj| obj.bounds().ok())
+        .map(|b| b.width().value.abs())
+        .unwrap_or(0.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wrap_logical_line_for_width<'a>(
+    doc: &mut PdfDocument<'a>,
+    font_loader: &mut FallbackFontLoader,
+    category: FontFamilyCategory,
+    bold: bool,
+    italic: bool,
+    font_size: f32,
+    max_width_pts: f32,
+    logical_line: &str,
+) -> Vec<String> {
+    if measure_logical_line_width(
+        doc,
+        font_loader,
+        category,
+        bold,
+        italic,
+        font_size,
+        logical_line,
+    ) <= max_width_pts
+    {
+        return vec![logical_line.to_string()];
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut current = String::new();
+
+    for word in logical_line.split_whitespace() {
+        let candidate = if current.is_empty() {
+            word.to_string()
+        } else {
+            format!("{current} {word}")
+        };
+        let cand_w = measure_logical_line_width(
+            doc,
+            font_loader,
+            category,
+            bold,
+            italic,
+            font_size,
+            &candidate,
+        );
+        if cand_w <= max_width_pts {
+            current = candidate;
+            continue;
+        }
+
+        if !current.is_empty() {
+            out.push(std::mem::take(&mut current));
+        }
+
+        // If a single token is wider than `max_width_pts`, split it at character boundaries
+        if measure_logical_line_width(doc, font_loader, category, bold, italic, font_size, word)
+            <= max_width_pts
+        {
+            current = word.to_string();
+        } else {
+            let mut chunk = String::new();
+            for ch in word.chars() {
+                let mut next = chunk.clone();
+                next.push(ch);
+                if !chunk.is_empty()
+                    && measure_logical_line_width(
+                        doc,
+                        font_loader,
+                        category,
+                        bold,
+                        italic,
+                        font_size,
+                        &next,
+                    ) > max_width_pts
+                {
+                    out.push(std::mem::take(&mut chunk));
+                }
+                chunk.push(ch);
+            }
+            current = chunk;
+        }
+    }
+
+    if !current.is_empty() {
+        out.push(current);
+    }
+    if out.is_empty() {
+        out.push(logical_line.to_string());
+    }
+    out
 }
 
 fn apply_added_image<'a>(
@@ -1288,8 +1454,8 @@ pub fn save_editor_recovery_draft(
     is_encrypted: bool,
     draft_json: &str,
 ) -> Result<(), String> {
-    // Skip disk recovery drafts for encrypted PDFs so decrypted edits never touch disk
-    if is_encrypted || !source_path.is_file() {
+    // Skip disk recovery drafts for encrypted PDFs (verified server-side as well as client-side)
+    if is_encrypted || !source_path.is_file() || is_pdf_file_encrypted(source_path) {
         return Ok(());
     }
     fs::create_dir_all(recovery_dir)
@@ -1306,12 +1472,48 @@ pub fn save_editor_recovery_draft(
         .map_err(|e| format!("Failed serializing recovery draft: {e}"))?;
 
     let target = recovery_file_for_path(recovery_dir, source_path);
-    let tmp = target.with_extension("json.tmp");
-    fs::write(&tmp, serialized.as_bytes())
-        .map_err(|e| format!("Failed writing recovery temp file: {e}"))?;
-    fs::rename(&tmp, &target)
-        .map_err(|e| format!("Failed finalizing recovery draft: {e}"))?;
+    atomic_write_file(&target, serialized.as_bytes())
+        .map_err(|e| format!("Failed saving recovery draft: {e}"))?;
     Ok(())
+}
+
+/// Removes orphaned or expired crash-recovery drafts (and leftover `.tmp` files) on startup.
+pub fn prune_stale_recovery_drafts(recovery_dir: &Path, max_age_secs: i64) {
+    let Ok(entries) = fs::read_dir(recovery_dir) else {
+        return;
+    };
+    let now = unix_now_secs();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name.ends_with(".tmp") {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        if !name.ends_with(".json") {
+            continue;
+        }
+        let should_delete = match fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<RecoveryDraftEnvelope>(&raw).ok())
+        {
+            None => true,
+            Some(env) => {
+                let expired = now.saturating_sub(env.saved_at_unix) > max_age_secs;
+                let missing_source = !Path::new(&env.source_path).is_file();
+                expired || missing_source
+            }
+        };
+        if should_delete {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 pub fn load_editor_recovery_draft(
@@ -2234,5 +2436,128 @@ mod tests {
         assert_eq!(loaded_v2.added_texts[0].text, "Moved Updated Overlay");
         assert_eq!(loaded_v2.added_images.len(), 1);
         assert_eq!(loaded_v2.annotations.len(), 1);
+    }
+
+    #[test]
+    fn overlay_strips_local_image_paths_wraps_text_and_prunes_stale_drafts() {
+        let engine = PdfEngine::discover(None, None);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src_pdf = tmp.path().join("wrap_and_img.pdf");
+        let out_pdf = tmp.path().join("wrap_and_img_out.pdf");
+        let img_file = tmp.path().join("secret_local_stamp_filename.png");
+
+        // Create a 2-page PDF
+        engine
+            .with_pdfium(|pdfium| {
+                let mut doc = pdfium.create_new_pdf().map_err(|e| e.to_string())?;
+                for _ in 0..2 {
+                    doc.pages_mut()
+                        .create_page_at_end(PdfPagePaperSize::a4())
+                        .map_err(|e| e.to_string())?;
+                }
+                doc.save_to_file(&src_pdf).map_err(|e| e.to_string())
+            })
+            .expect("create 2-page pdf");
+
+        // Write a tiny local PNG file and reference it by local filesystem path
+        let mut rgba = RgbaImage::new(16, 16);
+        for p in rgba.pixels_mut() {
+            *p = Rgba([20, 40, 200, 255]);
+        }
+        let mut png_bytes = Vec::new();
+        PngEncoder::new(&mut png_bytes)
+            .write_image(rgba.as_raw(), 16, 16, ColorType::Rgba8.into())
+            .expect("encode png");
+        fs::write(&img_file, &png_bytes).expect("write png");
+
+        let req = PdfEditCommitRequest {
+            source_path: src_pdf.to_string_lossy().into_owned(),
+            password: None,
+            added_texts: vec![AddedTextBoxOp {
+                page_index: 0,
+                left: 0.1,
+                top: 0.1,
+                width: 0.22,
+                height: 0.25,
+                text: "This is a deliberately long sentence that must wrap cleanly inside the narrow box width".to_string(),
+                font_family: "sans".to_string(),
+                font_size_pts: 12.0,
+                color_hex: "#0F172A".to_string(),
+                bold: false,
+                italic: false,
+                cover_background_hex: None,
+            }],
+            added_images: vec![
+                AddedImageOp {
+                    page_index: 0,
+                    left: 0.1,
+                    top: 0.5,
+                    width: 0.15,
+                    height: 0.1,
+                    image_source: img_file.to_string_lossy().into_owned(),
+                    rotation_degrees: 0.0,
+                    is_signature: false,
+                },
+                AddedImageOp {
+                    page_index: 1,
+                    left: 0.1,
+                    top: 0.5,
+                    width: 0.15,
+                    height: 0.1,
+                    image_source: img_file.to_string_lossy().into_owned(),
+                    rotation_degrees: 0.0,
+                    is_signature: false,
+                },
+            ],
+            annotations: vec![],
+            form_updates: vec![],
+            flatten_forms: false,
+        };
+
+        execute_commit_pdf_edits(
+            &engine,
+            &req,
+            SaveMode::SaveAsCopy {
+                destination_path: out_pdf.clone(),
+            },
+        )
+        .expect("commit");
+
+        // 1. Raw PDF bytes must NOT contain the local filesystem path or filename
+        let out_bytes = fs::read(&out_pdf).expect("read out pdf");
+        let needle = b"secret_local_stamp_filename";
+        assert!(
+            !out_bytes.windows(needle.len()).any(|w| w == needle),
+            "Saved PDF leaked local Windows image path into /PieceInfo"
+        );
+
+        // 2. Round-trip overlay inspection hydrates both images back into data URLs
+        let inspected =
+            crate::pdf::editable_overlay::inspect_editable_overlay_from_path(&out_pdf)
+                .expect("inspect");
+        assert_eq!(inspected.added_images.len(), 2);
+        assert!(inspected.added_images[0]
+            .image_source
+            .starts_with("data:image/png;base64,"));
+        assert_eq!(
+            inspected.added_images[0].image_source,
+            inspected.added_images[1].image_source
+        );
+
+        // 3. Recovery pruning removes orphaned drafts whose source PDF no longer exists
+        let rec_dir = tmp.path().join("recovery");
+        let ghost_pdf = tmp.path().join("will_be_deleted.pdf");
+        fs::copy(&src_pdf, &ghost_pdf).expect("copy ghost");
+        save_editor_recovery_draft(&rec_dir, &ghost_pdf, false, "{}").expect("save draft");
+        fs::remove_file(&ghost_pdf).expect("delete ghost");
+        prune_stale_recovery_drafts(&rec_dir, 14 * 24 * 3600);
+        let remaining: Vec<_> = fs::read_dir(&rec_dir)
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "Expected orphaned recovery draft to be pruned"
+        );
     }
 }

@@ -267,7 +267,12 @@ pub fn compress_pdf_in_memory_cancellable(
 
     let zero_pwd: Option<Zeroizing<String>> =
         password.filter(|s| !s.is_empty()).map(Zeroizing::new);
-    let was_encrypted = zero_pwd.is_some();
+    let raw_lo_doc = LoDocument::load_mem(&raw_disk_bytes).ok();
+    let was_encrypted = zero_pwd.is_some()
+        || raw_lo_doc
+            .as_ref()
+            .map(|d| d.is_encrypted())
+            .unwrap_or(false);
 
     // Load in PDFium to verify/decrypt, count pages, and measure rendered image bounds in inches
     let (page_count, normalized_pdfium_bytes, display_inches_map) = pdf_engine
@@ -326,18 +331,22 @@ pub fn compress_pdf_in_memory_cancellable(
         return Err(SafeSaveError::verify_failed("PDF contains 0 pages."));
     }
 
-    // Parse base LoDocument: prefer raw_disk_bytes when unencrypted & directly parseable,
+    // Parse base LoDocument: reuse parsed raw_disk_bytes when unencrypted,
     // falling back to PDFium's normalized bytes (required for encrypted or damaged-xref files).
-    let base_working_bytes = if !was_encrypted && LoDocument::load_mem(&raw_disk_bytes).is_ok() {
-        &raw_disk_bytes
-    } else {
-        &normalized_pdfium_bytes
-    };
-
     cancel.check()?;
-    let base_lo_doc = LoDocument::load_mem(base_working_bytes).map_err(|e| {
-        SafeSaveError::io_error(format!("Failed parsing PDF object structure: {e}"))
-    })?;
+    let base_lo_doc = if !was_encrypted {
+        if let Some(doc) = raw_lo_doc {
+            doc
+        } else {
+            LoDocument::load_mem(&normalized_pdfium_bytes).map_err(|e| {
+                SafeSaveError::io_error(format!("Failed parsing PDF object structure: {e}"))
+            })?
+        }
+    } else {
+        LoDocument::load_mem(&normalized_pdfium_bytes).map_err(|e| {
+            SafeSaveError::io_error(format!("Failed parsing PDF object structure: {e}"))
+        })?
+    };
 
     // Pre-decode all eligible raster Image XObjects ONCE so multi-tier `< 2 MB` search is fast.
     let decoded_images = decode_eligible_pdf_images(&base_lo_doc, &display_inches_map, cancel)?;
@@ -753,7 +762,7 @@ fn resolve_supported_color_channels(doc: &LoDocument, dict: &Dictionary) -> Opti
         Object::Name(name) => match name.as_slice() {
             b"DeviceGray" | b"CalGray" => Some(1),
             b"DeviceRGB" | b"CalRGB" => Some(3),
-            b"DeviceCMYK" => Some(4), // Supported when DCTDecode JPEG
+            // Skip DeviceCMYK and 4-channel ICCBased to prevent CMYK->RGB color inversion
             _ => None,
         },
         Object::Array(arr) if !arr.is_empty() => {
@@ -768,7 +777,6 @@ fn resolve_supported_color_channels(doc: &LoDocument, dict: &Dictionary) -> Opti
                     match n {
                         1 => Some(1),
                         3 => Some(3),
-                        4 => Some(4),
                         _ => None,
                     }
                 }
@@ -875,9 +883,6 @@ fn run_single_compression_tier(
     for cand in decoded_images.iter().filter(|c| !c.is_smask) {
         cancel.check()?;
         let (target_w, target_h) = compute_downsampled_dims(cand, tier);
-        if let Some(smask_id) = cand.linked_smask_id {
-            smask_target_dims.insert(smask_id, (target_w, target_h));
-        }
 
         let resized_cow = if target_w < cand.orig_width || target_h < cand.orig_height {
             Some(resize_dynamic_image(&cand.image, target_w, target_h, cand.is_grayscale))
@@ -910,6 +915,9 @@ fn run_single_compression_tier(
         if let Some((filter_name, encoded_bytes)) = chosen {
             // Strict per-image size win guard: NEVER replace an image stream if larger!
             if encoded_bytes.len() + 24 < cand.orig_stream_len {
+                if let Some(smask_id) = cand.linked_smask_id {
+                    smask_target_dims.insert(smask_id, (target_w, target_h));
+                }
                 if let Ok(Object::Stream(ref mut stream)) = doc.get_object_mut(cand.obj_id) {
                     stream.dict.set("Width", target_w as i64);
                     stream.dict.set("Height", target_h as i64);
@@ -1090,10 +1098,25 @@ fn optimize_pdf_structure(
         }
         let page_ids: Vec<ObjectId> = doc.get_pages().into_values().collect();
         for pid in page_ids {
+            // Preserve LocalPDF's own `/PieceInfo /LocalPDF` entry so compressed files remain re-editable
+            let preserved_localpdf = doc
+                .get_object(pid)
+                .and_then(Object::as_dict)
+                .ok()
+                .and_then(|d| d.get(b"PieceInfo").ok())
+                .and_then(|pi| doc.dereference(pi).ok().and_then(|(_, o)| o.as_dict().ok()))
+                .and_then(|pi_dict| pi_dict.get(b"LocalPDF").ok().cloned());
+
             if let Ok(pdict) = doc.get_object_mut(pid).and_then(Object::as_dict_mut) {
                 pdict.remove(b"Thumb");
-                pdict.remove(b"PieceInfo");
                 pdict.remove(b"Metadata");
+                if let Some(localpdf_val) = preserved_localpdf {
+                    let mut kept = lopdf::Dictionary::new();
+                    kept.set("LocalPDF", localpdf_val);
+                    pdict.set("PieceInfo", Object::Dictionary(kept));
+                } else {
+                    pdict.remove(b"PieceInfo");
+                }
             }
         }
     }
@@ -1478,5 +1501,73 @@ mod tests {
 
         controller.cancel_active();
         assert!(token_two.is_cancelled());
+    }
+
+    #[test]
+    fn skips_cmyk_reencoding_and_preserves_localpdf_piece_info() {
+        let engine = PdfEngine::discover(None, None);
+        let raw_bytes = engine
+            .with_pdfium(|pdfium| {
+                let mut doc = pdfium.create_new_pdf().map_err(|e| e.to_string())?;
+                doc.pages_mut()
+                    .create_page_at_end(PdfPagePaperSize::a4())
+                    .map_err(|e| e.to_string())?;
+                doc.save_to_bytes().map_err(|e| e.to_string())
+            })
+            .expect("pdf bytes");
+
+        let mut doc = LoDocument::load_mem(&raw_bytes).expect("load");
+        // Verify DeviceCMYK is not marked re-encodable as RGB
+        assert_eq!(
+            resolve_supported_color_channels(
+                &doc,
+                &lopdf::dictionary! { "ColorSpace" => "DeviceCMYK" }
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_supported_color_channels(
+                &doc,
+                &lopdf::dictionary! { "ColorSpace" => "DeviceRGB" }
+            ),
+            Some(3)
+        );
+
+        // Attach both LocalPDF and third-party PieceInfo entries on page 1
+        let page_id = *doc.get_pages().values().next().unwrap();
+        let localpdf_stream = doc.add_object(Object::Stream(lopdf::Stream::new(
+            lopdf::dictionary! {},
+            b"{}".to_vec(),
+        )));
+        let third_party_stream = doc.add_object(Object::Stream(lopdf::Stream::new(
+            lopdf::dictionary! {},
+            b"bloat".to_vec(),
+        )));
+        let mut pi = lopdf::Dictionary::new();
+        pi.set(
+            "LocalPDF",
+            Object::Dictionary(lopdf::dictionary! { "Private" => localpdf_stream }),
+        );
+        pi.set(
+            "ThirdPartyApp",
+            Object::Dictionary(lopdf::dictionary! { "Private" => third_party_stream }),
+        );
+        doc.get_object_mut(page_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("PieceInfo", Object::Dictionary(pi));
+
+        let controller = CompressionCancelController::new();
+        let token = controller.begin_job();
+        optimize_pdf_structure(&mut doc, true, &token).expect("optimize");
+
+        let page_dict = doc.get_object(page_id).unwrap().as_dict().unwrap();
+        let pi_after = page_dict.get(b"PieceInfo").unwrap().as_dict().unwrap();
+        assert!(pi_after.has(b"LocalPDF"), "LocalPDF PieceInfo must survive compression");
+        assert!(
+            !pi_after.has(b"ThirdPartyApp"),
+            "Third-party PieceInfo bloat should be stripped"
+        );
     }
 }

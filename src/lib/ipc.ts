@@ -197,6 +197,9 @@ export async function renderPdfPageBlobUrl(
   password?: string,
   stripOverlay = false
 ): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error('PDF rendering requires the desktop runtime.');
+  }
   const raw = await invoke<ArrayBuffer | Uint8Array>('render_pdf_page_png', {
     path,
     pageIndex,
@@ -297,6 +300,9 @@ export async function renderCompressedPreviewBlobUrl(
   pageIndex: number,
   targetWidthPx: number
 ): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error('Compressed preview requires the desktop runtime.');
+  }
   const raw = await invoke<ArrayBuffer | Uint8Array>(
     'render_compressed_preview_page_png',
     {

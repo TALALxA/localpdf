@@ -232,6 +232,9 @@ fn move_single_file_safe(src: &Path, dst: &Path) -> Result<(), String> {
                     let _ = fs::remove_file(dst);
                     return Err("Cross-drive copy byte-count mismatch; move aborted safely.".to_string());
                 }
+                if let Ok(dst_file) = fs::File::open(dst) {
+                    let _ = dst_file.sync_all();
+                }
                 fs::remove_file(src).map_err(|e| {
                     format!("Copied to destination, but could not remove source file (is it locked?): {e}")
                 })?;

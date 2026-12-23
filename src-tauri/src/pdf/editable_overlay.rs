@@ -6,19 +6,24 @@
 //! so reopening the PDF in LocalPDF lets the user select, move, resize, edit, or delete every
 //! inserted item cleanly without duplicating prior layers.
 
-use crate::pdf::annotations_forms::{AddedImageOp, AddedTextBoxOp, EditorAnnotationOp};
+use crate::pdf::annotations_forms::{
+    decode_base64, encode_base64, AddedImageOp, AddedTextBoxOp, EditorAnnotationOp,
+};
 use lopdf::xref::XrefType;
 use lopdf::{dictionary, Dictionary, Document as LoDocument, Object, ObjectId, Stream};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
 const PIECE_INFO_APP_KEY: &[u8] = b"LocalPDF";
+const PIECE_INFO_ASSET_PREFIX: &str = "localpdf-asset://";
 const OVERLAY_XOBJECT_NAME: &[u8] = b"LocalPDFOverlay";
 const OVERLAY_GUARD_FLAG: &[u8] = b"LocalPDFOverlayGuard";
 const OVERLAY_STREAM_FLAG: &[u8] = b"LocalPDFOverlayStream";
 const OVERLAY_MARKER_NEEDLE: &[u8] = b"LocalPDF";
+const OBJSTM_NEEDLE: &[u8] = b"/ObjStm";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,7 +89,9 @@ pub fn inspect_editable_overlay_from_path(pdf_path: &Path) -> Result<EditableOve
 }
 
 pub fn inspect_editable_overlay_from_bytes(pdf_bytes: &[u8]) -> EditableOverlayState {
-    if !contains_bytes(pdf_bytes, OVERLAY_MARKER_NEEDLE) {
+    if !contains_bytes(pdf_bytes, OVERLAY_MARKER_NEEDLE)
+        && !contains_bytes(pdf_bytes, OBJSTM_NEEDLE)
+    {
         return EditableOverlayState::default();
     }
     let Ok(doc) = LoDocument::load_mem(pdf_bytes) else {
@@ -156,6 +163,29 @@ fn resolve_stream<'a>(doc: &'a LoDocument, obj: &'a Object) -> Option<&'a Stream
     }
 }
 
+fn detect_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        "image/png"
+    }
+}
+
+fn read_image_source_bytes(source: &str) -> Option<Vec<u8>> {
+    let trimmed = source.trim();
+    if let Some(b64_idx) = trimmed.find(";base64,") {
+        decode_base64(&trimmed[b64_idx + 8..]).ok()
+    } else if !trimmed.is_empty() && !trimmed.starts_with(PIECE_INFO_ASSET_PREFIX) {
+        fs::read(Path::new(trimmed)).ok()
+    } else {
+        None
+    }
+}
+
 fn read_page_overlay_payload(doc: &LoDocument, page_id: ObjectId) -> Option<PageOverlayPayload> {
     let page_dict = doc.get_object(page_id).ok()?.as_dict().ok()?;
     let piece_info = resolve_dict(doc, page_dict.get(b"PieceInfo").ok()?)?;
@@ -167,13 +197,45 @@ fn read_page_overlay_payload(doc: &LoDocument, page_id: ObjectId) -> Option<Page
     } else {
         private_stream.content.clone()
     };
-    serde_json::from_slice::<PageOverlayPayload>(&raw).ok()
+    let mut payload = serde_json::from_slice::<PageOverlayPayload>(&raw).ok()?;
+
+    // Hydrate deduplicated binary image assets referenced by `localpdf-asset://...`
+    if let Some(assets_dict) = app_dict
+        .get(b"Assets")
+        .ok()
+        .and_then(|obj| resolve_dict(doc, obj))
+    {
+        for img in &mut payload.added_images {
+            if let Some(asset_key) = img.image_source.strip_prefix(PIECE_INFO_ASSET_PREFIX) {
+                if let Some(asset_stream) = assets_dict
+                    .get(asset_key.as_bytes())
+                    .ok()
+                    .and_then(|obj| resolve_stream(doc, obj))
+                {
+                    let bytes = if asset_stream.dict.has(b"Filter") {
+                        asset_stream.decompressed_content().ok()
+                    } else {
+                        Some(asset_stream.content.clone())
+                    };
+                    if let Some(img_bytes) = bytes {
+                        let mime = detect_image_mime(&img_bytes);
+                        img.image_source =
+                            format!("data:{mime};base64,{}", encode_base64(&img_bytes));
+                    }
+                }
+            }
+        }
+    }
+
+    Some(payload)
 }
 
 /// Strips any LocalPDF editable overlay XObjects and `/PieceInfo /LocalPDF`
 /// entries from `pdf_bytes`. Returns `None` if the document contains no LocalPDF overlay.
 pub fn strip_editable_overlay_from_bytes(pdf_bytes: &[u8]) -> Option<Vec<u8>> {
-    if !contains_bytes(pdf_bytes, OVERLAY_MARKER_NEEDLE) {
+    if !contains_bytes(pdf_bytes, OVERLAY_MARKER_NEEDLE)
+        && !contains_bytes(pdf_bytes, OBJSTM_NEEDLE)
+    {
         return None;
     }
     let mut doc = LoDocument::load_mem(pdf_bytes).ok()?;
@@ -196,6 +258,7 @@ pub fn strip_editable_overlay_from_bytes(pdf_bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
+    doc.prune_objects();
     save_lopdf_to_bytes(&mut doc, pdf_bytes.len()).ok()
 }
 
@@ -360,9 +423,11 @@ pub fn embed_editable_overlay(
     let base_page_ids: Vec<ObjectId> = base_doc.get_pages().into_values().collect();
 
     // 1. Embed visual overlay pages (added texts, cover masks, images/signatures, markups, ink, shapes)
+    // Share `id_map` across pages so fonts and image XObjects are embedded once per document.
     let overlay_doc = LoDocument::load_mem(overlay_pdf_bytes)
         .map_err(|e| format!("Failed loading rendered overlay PDF: {e}"))?;
     let overlay_page_ids: Vec<ObjectId> = overlay_doc.get_pages().into_values().collect();
+    let mut shared_id_map: HashMap<ObjectId, ObjectId> = HashMap::new();
 
     for (p_idx, &base_page_id) in base_page_ids.iter().enumerate() {
         let Some(&ov_page_id) = overlay_page_ids.get(p_idx) else {
@@ -378,10 +443,13 @@ pub fn embed_editable_overlay(
             &overlay_doc,
             ov_page_id,
             content_bytes,
+            &mut shared_id_map,
         )?;
     }
 
-    // 2. Write per-page `/PieceInfo /LocalPDF` JSON streams for round-trip re-editing
+    // 2. Write per-page `/PieceInfo /LocalPDF` JSON streams for round-trip re-editing.
+    // Binary image payloads are deduplicated once per document in `/Assets` so no local
+    // Windows file paths or duplicated Base64 blobs are stored in the PDF.
     let mut texts_by_page: HashMap<u32, Vec<AddedTextBoxOp>> = HashMap::new();
     for tb in &state.added_texts {
         if tb.text.trim().is_empty() && tb.cover_background_hex.is_none() {
@@ -404,13 +472,33 @@ pub fn embed_editable_overlay(
             .push(ann.clone());
     }
 
+    let mut shared_image_assets: HashMap<String, ObjectId> = HashMap::new();
+
     for (p_idx, &base_page_id) in base_page_ids.iter().enumerate() {
         let p_u32 = p_idx as u32;
         let p_texts = texts_by_page.remove(&p_u32).unwrap_or_default();
-        let p_images = images_by_page.remove(&p_u32).unwrap_or_default();
+        let mut p_images = images_by_page.remove(&p_u32).unwrap_or_default();
         let p_annots = annots_by_page.remove(&p_u32).unwrap_or_default();
         if p_texts.is_empty() && p_images.is_empty() && p_annots.is_empty() {
             continue;
+        }
+
+        let mut page_assets = Dictionary::new();
+        for img in &mut p_images {
+            if let Some(raw_bytes) = read_image_source_bytes(&img.image_source) {
+                let mut hasher = Sha256::new();
+                hasher.update(&raw_bytes);
+                let digest = hasher.finalize();
+                let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+                let asset_key = format!("img_{hex}");
+                let asset_id = *shared_image_assets.entry(asset_key.clone()).or_insert_with(|| {
+                    let mut stream = Stream::new(dictionary! {}, raw_bytes);
+                    let _ = stream.compress();
+                    base_doc.add_object(Object::Stream(stream))
+                });
+                page_assets.set(asset_key.as_bytes(), Object::Reference(asset_id));
+                img.image_source = format!("{PIECE_INFO_ASSET_PREFIX}{asset_key}");
+            }
         }
 
         let payload = PageOverlayPayload {
@@ -435,12 +523,13 @@ pub fn embed_editable_overlay(
             .cloned()
             .unwrap_or_default();
 
-        piece_info.set(
-            PIECE_INFO_APP_KEY,
-            Object::Dictionary(dictionary! {
-                "Private" => stream_id,
-            }),
-        );
+        let mut app_dict = dictionary! {
+            "Private" => stream_id,
+        };
+        if !page_assets.is_empty() {
+            app_dict.set("Assets", Object::Dictionary(page_assets));
+        }
+        piece_info.set(PIECE_INFO_APP_KEY, Object::Dictionary(app_dict));
 
         if let Ok(page_dict) = base_doc
             .get_object_mut(base_page_id)
@@ -459,9 +548,8 @@ fn embed_single_page_xobject(
     overlay_doc: &LoDocument,
     overlay_page_id: ObjectId,
     overlay_content_bytes: Vec<u8>,
+    id_map: &mut HashMap<ObjectId, ObjectId>,
 ) -> Result<(), String> {
-    let mut id_map: HashMap<ObjectId, ObjectId> = HashMap::new();
-
     // Copy overlay page `/Resources` recursively into `base_doc`
     let ov_resources = overlay_doc
         .get_object(overlay_page_id)
@@ -472,7 +560,7 @@ fn embed_single_page_xobject(
         .cloned()
         .unwrap_or_default();
     let remapped_resources =
-        copy_object_recursive(overlay_doc, base_doc, &Object::Dictionary(ov_resources), &mut id_map);
+        copy_object_recursive(overlay_doc, base_doc, &Object::Dictionary(ov_resources), id_map);
 
     // Overlay page MediaBox gives visual `(w, h)`
     let ov_box = read_inherited_box(overlay_doc, overlay_page_id, b"MediaBox")

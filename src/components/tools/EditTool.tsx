@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { save } from '@tauri-apps/plugin-dialog';
 import {
   ArrowLeft,
   ArrowUpRight,
@@ -40,6 +39,7 @@ import {
   normalizeSaveError,
   pickImageFile,
   pickPdfFiles,
+  pickSavePdfDestination,
   readLocalImageDataUrl,
   renderPdfPageBlobUrl,
   sampleRegionBackground,
@@ -407,6 +407,7 @@ function EditorThumbButton({
 
 export function EditTool() {
   const queuedToolPaths = useAppStore((s) => s.queuedToolPaths);
+  const queuedToolPassword = useAppStore((s) => s.queuedToolPassword);
   const navigate = useAppStore((s) => s.navigate);
   const openTool = useAppStore((s) => s.openTool);
 
@@ -415,9 +416,18 @@ export function EditTool() {
   // Document & security state
   const [docInfo, setDocInfo] = useState<PdfDocumentInfo | null>(null);
   const [passwordMemory, setPasswordMemory] = useState<string | undefined>(
-    undefined
+    () => queuedToolPassword
   );
   const [loadingDoc, setLoadingDoc] = useState(false);
+
+  // Sync handoff password whenever sourcePath changes
+  const prevSourcePathRef = useRef<string | null>(sourcePath);
+  if (prevSourcePathRef.current !== sourcePath) {
+    prevSourcePathRef.current = sourcePath;
+    if (passwordMemory !== queuedToolPassword) {
+      setPasswordMemory(queuedToolPassword);
+    }
+  }
 
   // Page view & rendering state
   const [activePage, setActivePage] = useState(0);
@@ -449,12 +459,20 @@ export function EditTool() {
   const [sigModalOpen, setSigModalOpen] = useState(false);
   const [confirmReplaceOpen, setConfirmReplaceOpen] = useState(false);
 
-  // Undo / Redo snapshot stack & loaded document baseline
+  // Undo / Redo snapshot stack & loaded document baseline (single atomic state for React StrictMode safety)
   const [initialSnapshot, setInitialSnapshot] =
     useState<EditorSnapshot>(EMPTY_SNAPSHOT);
-  const [past, setPast] = useState<EditorSnapshot[]>([]);
-  const [present, setPresent] = useState<EditorSnapshot>(EMPTY_SNAPSHOT);
-  const [future, setFuture] = useState<EditorSnapshot[]>([]);
+  const [history, setHistory] = useState<{
+    past: EditorSnapshot[];
+    present: EditorSnapshot;
+    future: EditorSnapshot[];
+  }>({
+    past: [],
+    present: EMPTY_SNAPSHOT,
+    future: [],
+  });
+  const { past, present, future } = history;
+  const canvasScrollRef = useRef<HTMLDivElement | null>(null);
 
   // Crash recovery banner
   const [pendingRecovery, setPendingRecovery] =
@@ -531,12 +549,11 @@ export function EditTool() {
   const commitSnapshot = useCallback(
     (updater: (prev: EditorSnapshot) => EditorSnapshot) => {
       lastCoalesceRef.current = null;
-      setPresent((prev) => {
-        const next = updater(prev);
-        setPast((h) => [...h.slice(-(MAX_HISTORY_STEPS - 1)), prev]);
-        setFuture([]);
-        return next;
-      });
+      setHistory((h) => ({
+        past: [...h.past.slice(-(MAX_HISTORY_STEPS - 1)), h.present],
+        present: updater(h.present),
+        future: [],
+      }));
     },
     []
   );
@@ -551,41 +568,74 @@ export function EditTool() {
         now - lastCoalesceRef.current.at < 950;
       lastCoalesceRef.current = { key: groupKey, at: now };
 
-      setPresent((prev) => {
-        const next = updater(prev);
-        if (!shouldCoalesce) {
-          setPast((h) => [...h.slice(-(MAX_HISTORY_STEPS - 1)), prev]);
-        }
-        setFuture([]);
-        return next;
-      });
+      setHistory((h) => ({
+        past: shouldCoalesce
+          ? h.past
+          : [...h.past.slice(-(MAX_HISTORY_STEPS - 1)), h.present],
+        present: updater(h.present),
+        future: [],
+      }));
     },
     []
   );
 
   const handleUndo = useCallback(() => {
-    setPast((prevPast) => {
-      if (prevPast.length === 0) return prevPast;
-      const previous = prevPast[prevPast.length - 1];
-      setPresent((cur) => {
-        setFuture((f) => [cur, ...f]);
-        return previous;
-      });
-      return prevPast.slice(0, -1);
+    setHistory((h) => {
+      if (h.past.length === 0) return h;
+      const previous = h.past[h.past.length - 1];
+      return {
+        past: h.past.slice(0, -1),
+        present: previous,
+        future: [h.present, ...h.future],
+      };
     });
   }, []);
 
   const handleRedo = useCallback(() => {
-    setFuture((prevFuture) => {
-      if (prevFuture.length === 0) return prevFuture;
-      const next = prevFuture[0];
-      setPresent((cur) => {
-        setPast((p) => [...p.slice(-(MAX_HISTORY_STEPS - 1)), cur]);
-        return next;
-      });
-      return prevFuture.slice(1);
+    setHistory((h) => {
+      if (h.future.length === 0) return h;
+      const next = h.future[0];
+      return {
+        past: [...h.past.slice(-(MAX_HISTORY_STEPS - 1)), h.present],
+        present: next,
+        future: h.future.slice(1),
+      };
     });
   }, []);
+
+  // Bind non-passive wheel listener so Ctrl+Wheel zooms only the editor canvas, not WebView2 chrome
+  useEffect(() => {
+    const el = canvasScrollRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        setZoom((z) =>
+          Math.max(
+            0.55,
+            Math.min(
+              2.6,
+              Number((z + (e.deltaY < 0 ? 0.12 : -0.12)).toFixed(2))
+            )
+          )
+        );
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [sourcePath]);
+
+  // Clear in-progress drag/ink gestures if window loses focus or pointer capture is cancelled
+  const cancelActivePointerGesture = useCallback(() => {
+    itemGestureRef.current = null;
+    setDraftDragBox(null);
+    setDraftInkPoints(null);
+  }, []);
+
+  useEffect(() => {
+    window.addEventListener('blur', cancelActivePointerGesture);
+    return () => window.removeEventListener('blur', cancelActivePointerGesture);
+  }, [cancelActivePointerGesture]);
 
   // Load PDF metadata, form fields, and check for crash-recovery draft when sourcePath changes
   useEffect(() => {
@@ -593,9 +643,7 @@ export function EditTool() {
       setDocInfo(null);
       setFormFields([]);
       setInitialSnapshot(EMPTY_SNAPSHOT);
-      setPast([]);
-      setPresent(EMPTY_SNAPSHOT);
-      setFuture([]);
+      setHistory({ past: [], present: EMPTY_SNAPSHOT, future: [] });
       setPendingRecovery(null);
       return;
     }
@@ -656,9 +704,7 @@ export function EditTool() {
 
           setSelectedItemId(null);
           setInitialSnapshot(hydratedSnapshot);
-          setPast([]);
-          setFuture([]);
-          setPresent(hydratedSnapshot);
+          setHistory({ past: [], present: hydratedSnapshot, future: [] });
           setMode('select');
 
           // Check crash-recovery draft (never stored for encrypted PDFs)
@@ -943,31 +989,29 @@ export function EditTool() {
         return;
       }
 
-      if (!g.pushedUndo) {
+      const shouldPushUndo = !g.pushedUndo;
+      if (shouldPushUndo) {
         g.pushedUndo = true;
-        setPast((h) => [
-          ...h.slice(-(MAX_HISTORY_STEPS - 1)),
-          g.preGestureSnapshot,
-        ]);
-        setFuture([]);
       }
 
-      setPresent((prev) => {
-        if (g.targetType === 'shape') {
-          const sx = g.origStartX ?? 0;
-          const sy = g.origStartY ?? 0;
-          const ex = g.origEndX ?? 0;
-          const ey = g.origEndY ?? 0;
-          return {
-            ...prev,
-            annotations: prev.annotations.map((ann) => {
-              if (ann.id !== g.itemId || ann.kind !== 'shape') return ann;
-              if (g.kind === 'move') {
-                const minX = Math.min(sx, ex);
-                const maxX = Math.max(sx, ex);
-                const minY = Math.min(sy, ey);
-                const maxY = Math.max(sy, ey);
-                const cdx = Math.max(-minX, Math.min(1 - maxX, dx));
+      setHistory((h) => {
+        const prev = h.present;
+        const nextPresent: EditorSnapshot = (() => {
+          if (g.targetType === 'shape') {
+            const sx = g.origStartX ?? 0;
+            const sy = g.origStartY ?? 0;
+            const ex = g.origEndX ?? 0;
+            const ey = g.origEndY ?? 0;
+            return {
+              ...prev,
+              annotations: prev.annotations.map((ann) => {
+                if (ann.id !== g.itemId || ann.kind !== 'shape') return ann;
+                if (g.kind === 'move') {
+                  const minX = Math.min(sx, ex);
+                  const maxX = Math.max(sx, ex);
+                  const minY = Math.min(sy, ey);
+                  const maxY = Math.max(sy, ey);
+                  const cdx = Math.max(-minX, Math.min(1 - maxX, dx));
                 const cdy = Math.max(-minY, Math.min(1 - maxY, dy));
                 return {
                   ...ann,
@@ -1113,6 +1157,15 @@ export function EditTool() {
             }
             return ann;
           }),
+        };
+        })();
+
+        return {
+          past: shouldPushUndo
+            ? [...h.past.slice(-(MAX_HISTORY_STEPS - 1)), g.preGestureSnapshot]
+            : h.past,
+          present: nextPresent,
+          future: shouldPushUndo ? [] : h.future,
         };
       });
       return;
@@ -1513,11 +1566,10 @@ export function EditTool() {
     if (!req) return;
 
     const suggested = await suggestOutputCopyPath(sourcePath, '_edited');
-    const dest = await save({
-      title: 'Save Edited PDF Copy',
-      defaultPath: suggested,
-      filters: [{ name: 'PDF Document', extensions: ['pdf'] }],
-    });
+    const dest = await pickSavePdfDestination(
+      suggested,
+      'Save Edited PDF Copy'
+    );
     if (!dest) return;
 
     setSaving(true);
@@ -1607,7 +1659,7 @@ export function EditTool() {
         </button>
 
         <div className="p-8 rounded-2xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-center shadow-2xs">
-          <div className="w-12 h-12 rounded-2xl bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center justify-center mx-auto mb-4">
+          <div className="w-12 h-12 rounded-2xl bg-violet-500/10 text-violet-600 dark:text-violet-400 flex items-center justify-center mx-auto mb-4">
             <FilePenLine className="w-6 h-6" />
           </div>
           <h1 className="text-xl font-bold text-slate-900 dark:text-zinc-100">
@@ -1864,15 +1916,26 @@ export function EditTool() {
             </button>
           </div>
 
-          <button
-            type="button"
-            disabled={saving || !docInfo || docInfo.needsPassword}
-            onClick={() => setConfirmReplaceOpen(true)}
-            className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 disabled:opacity-40"
-            title="Safely replace original PDF (moves old version to Windows Recycle Bin)"
-          >
-            Replace
-          </button>
+          {docInfo && !docInfo.isEncrypted && (
+            <button
+              type="button"
+              disabled={saving || !docInfo || docInfo.needsPassword}
+              onClick={() => setConfirmReplaceOpen(true)}
+              className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 disabled:opacity-40"
+              title="Safely replace original PDF (moves old version to Windows Recycle Bin)"
+            >
+              Replace
+            </button>
+          )}
+
+          {docInfo?.isEncrypted && !docInfo.needsPassword && (
+            <span
+              className="hidden sm:inline text-[11px] text-amber-600 dark:text-amber-400 font-medium"
+              title="Original password-protected PDF is kept untouched; Save as Copy writes an unlocked copy"
+            >
+              Saves unlocked copy
+            </span>
+          )}
 
           <button
             type="button"
@@ -2324,20 +2387,7 @@ export function EditTool() {
 
         {/* Scrollable Canvas Area */}
         <div
-          onWheel={(e) => {
-            if (e.ctrlKey || e.metaKey) {
-              e.preventDefault();
-              setZoom((z) =>
-                Math.max(
-                  0.55,
-                  Math.min(
-                    2.6,
-                    Number((z + (e.deltaY < 0 ? 0.12 : -0.12)).toFixed(2))
-                  )
-                )
-              );
-            }
-          }}
+          ref={canvasScrollRef}
           className="flex-1 overflow-auto p-5"
         >
           <div className="max-w-5xl mx-auto">
@@ -2410,6 +2460,7 @@ export function EditTool() {
                 onPointerDown={handleSurfacePointerDown}
                 onPointerMove={handleSurfacePointerMove}
                 onPointerUp={handleSurfacePointerUp}
+                onPointerCancel={cancelActivePointerGesture}
                 style={{
                   width: `${displayWidthPx}px`,
                   height: `${displayHeightPx}px`,

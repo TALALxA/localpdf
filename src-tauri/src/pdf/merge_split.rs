@@ -658,12 +658,28 @@ pub fn inject_bookmarks_with_lopdf(
             .map_err(|e| format!("lopdf catalog_mut failed: {e}"))?;
         catalog.set("Outlines", outlines_root_id);
 
+        normalize_lopdf_for_save(&mut doc);
         let mut out_buf = Vec::with_capacity(pdf_bytes.len() + 1024);
         doc.save_to(&mut out_buf)
             .map_err(|e| format!("lopdf save_to failed: {e}"))?;
         Ok(out_buf)
     } else {
         Ok(pdf_bytes.to_vec())
+    }
+}
+
+fn normalize_lopdf_for_save(doc: &mut LoDocument) {
+    doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+    for stale_key in [
+        b"Type".as_slice(),
+        b"W".as_slice(),
+        b"Index".as_slice(),
+        b"Filter".as_slice(),
+        b"DecodeParms".as_slice(),
+        b"Length".as_slice(),
+        b"Prev".as_slice(),
+    ] {
+        doc.trailer.remove(stale_key);
     }
 }
 
@@ -754,6 +770,7 @@ fn namespace_colliding_acroform_fields(sources: &mut [(String, PreparedSource)])
         };
         let prefix = format!("doc{}_", doc_idx + 1);
         if prefix_colliding_root_fields(&mut doc, &colliding, prefix.as_bytes()) {
+            normalize_lopdf_for_save(&mut doc);
             let mut buf = Vec::with_capacity(prep.normalized_bytes.len() + 256);
             if doc.save_to(&mut buf).is_ok() {
                 prep.normalized_bytes = buf;
@@ -822,9 +839,22 @@ fn prefix_colliding_root_fields(
         if let Ok(dict) = doc.get_object_mut(fid).and_then(|o| o.as_dict_mut()) {
             if let Ok(Object::String(existing_name, fmt)) = dict.get(b"T").cloned() {
                 if colliding.contains(&existing_name) {
-                    let mut new_name = Vec::with_capacity(prefix.len() + existing_name.len());
-                    new_name.extend_from_slice(prefix);
-                    new_name.extend_from_slice(&existing_name);
+                    let new_name = if existing_name.starts_with(&[0xFE, 0xFF]) {
+                        // Preserve UTF-16BE BOM and encode ASCII prefix as UTF-16BE units
+                        let mut utf16 = Vec::with_capacity(existing_name.len() + prefix.len() * 2);
+                        utf16.extend_from_slice(&[0xFE, 0xFF]);
+                        for &b in prefix {
+                            utf16.push(0x00);
+                            utf16.push(b);
+                        }
+                        utf16.extend_from_slice(&existing_name[2..]);
+                        utf16
+                    } else {
+                        let mut ascii = Vec::with_capacity(prefix.len() + existing_name.len());
+                        ascii.extend_from_slice(prefix);
+                        ascii.extend_from_slice(&existing_name);
+                        ascii
+                    };
                     dict.set("T", Object::String(new_name, fmt));
                     mutated = true;
                 }
@@ -1070,5 +1100,67 @@ mod tests {
         assert!(names1.contains(b"OnlyInDoc1".as_slice()));
         assert!(names2.contains(b"doc2_CustomerName".as_slice()));
         assert!(names2.contains(b"OnlyInDoc2".as_slice()));
+    }
+
+    #[test]
+    fn preserves_utf16be_bom_when_namespacing_colliding_acroform_fields() {
+        let engine = PdfEngine::discover(None, None);
+        let base_bytes = engine
+            .with_pdfium(|pdfium| {
+                let mut doc = pdfium.create_new_pdf().map_err(|e| e.to_string())?;
+                doc.pages_mut()
+                    .create_page_at_end(PdfPagePaperSize::a4())
+                    .map_err(|e| e.to_string())?;
+                doc.save_to_bytes().map_err(|e| e.to_string())
+            })
+            .expect("base bytes");
+
+        // UTF-16BE string for "اسم" with BOM
+        let mut utf16_name = vec![0xFE, 0xFF];
+        for unit in "اسم".encode_utf16() {
+            utf16_name.extend_from_slice(&unit.to_be_bytes());
+        }
+
+        let make_doc = || -> Vec<u8> {
+            let mut doc = LoDocument::load_mem(&base_bytes).expect("load");
+            let fid = doc.add_object(dictionary! {
+                "FT" => "Tx",
+                "T" => Object::String(utf16_name.clone(), lopdf::StringFormat::Hexadecimal),
+            });
+            let acro = doc.add_object(dictionary! { "Fields" => vec![Object::Reference(fid)] });
+            doc.catalog_mut().unwrap().set("AcroForm", acro);
+            let mut out = Vec::new();
+            doc.save_to(&mut out).expect("save");
+            out
+        };
+
+        let mut sources = vec![
+            (
+                "A".to_string(),
+                PreparedSource {
+                    normalized_bytes: make_doc(),
+                    page_count: 1,
+                    bookmarks: vec![],
+                },
+            ),
+            (
+                "B".to_string(),
+                PreparedSource {
+                    normalized_bytes: make_doc(),
+                    page_count: 1,
+                    bookmarks: vec![],
+                },
+            ),
+        ];
+
+        namespace_colliding_acroform_fields(&mut sources);
+
+        let doc1 = LoDocument::load_mem(&sources[0].1.normalized_bytes).unwrap();
+        let names1 = collect_root_acroform_field_names(&doc1);
+        let mut expected = vec![0xFE, 0xFF];
+        for unit in "doc1_اسم".encode_utf16() {
+            expected.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert!(names1.contains(&expected));
     }
 }
