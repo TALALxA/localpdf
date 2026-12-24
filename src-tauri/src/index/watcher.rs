@@ -140,15 +140,29 @@ fn run_indexer_loop(
 
         let mut changed = false;
         let mut need_prune = false;
+        let mut latest_linked_folders: Option<Vec<String>> = None;
         let mut seen_upserts = HashSet::new();
 
         for job in batch {
             match job {
                 IndexerJob::ScanFolders(folders) => {
+                    latest_linked_folders = Some(folders.clone());
                     for folder in folders {
                         let root = PathBuf::from(&folder);
                         if root.is_dir() && scan_directory_recursive(&root, &db, &pdf_engine) > 0 {
                             changed = true;
+                        }
+                    }
+                    // Also refresh any stale tracked Recents / Favorites living outside Linked Folders
+                    for tracked_path in db.list_tracked_paths() {
+                        let p = PathBuf::from(&tracked_path);
+                        if p.is_file() && is_pdf_path(&p) {
+                            let norm = normalize_path_str(&p);
+                            if seen_upserts.insert(norm)
+                                && index_single_pdf_if_needed(&p, &db, &pdf_engine)
+                            {
+                                changed = true;
+                            }
                         }
                     }
                     need_prune = true;
@@ -184,6 +198,13 @@ fn run_indexer_loop(
         }
 
         if need_prune {
+            if let Some(ref linked) = latest_linked_folders {
+                if let Ok(pruned) = db.prune_untracked_outside_folders(linked) {
+                    if pruned > 0 {
+                        changed = true;
+                    }
+                }
+            }
             if let Ok(pruned) = db.prune_missing_files() {
                 if pruned > 0 {
                     changed = true;

@@ -408,6 +408,17 @@ impl PdfEngine {
             return Err("PDF file does not exist.".to_string());
         }
 
+        let norm_query = crate::pdf::rtl_shaping::normalize_for_search(trimmed, !match_case);
+        let query_chars: Vec<char> = norm_query.chars().collect();
+        if query_chars.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rev_queries: Vec<Vec<char>> =
+            crate::pdf::rtl_shaping::visual_reversed_arabic_queries(&norm_query)
+                .into_iter()
+                .map(|s| s.chars().collect())
+                .collect();
+
         let zeroizing_pwd = zeroize_optional_password(password);
 
         self.with_pdfium(|pdfium| {
@@ -417,9 +428,6 @@ impl PdfEngine {
                 .map_err(|e| friendly_pdfium_error(&e))?;
 
             let mut matches = Vec::new();
-            let search_opts = PdfSearchOptions::new()
-                .match_case(match_case)
-                .match_whole_word(whole_word);
 
             for (page_idx, page) in doc.pages().iter().enumerate() {
                 let page_w = page.width().value.max(1.0);
@@ -428,30 +436,80 @@ impl PdfEngine {
                 let Ok(text_page) = page.text() else {
                     continue;
                 };
-                let Ok(search) = text_page.search(trimmed, &search_opts) else {
-                    continue;
-                };
 
-                for segments in search.iter(PdfSearchDirection::SearchForward) {
-                    let mut rects = Vec::new();
-                    for seg in segments.iter() {
-                        let b = seg.bounds();
+                let text_chars = text_page.chars();
+                let mut raw_chars: Vec<(usize, char)> = Vec::new();
+                for (i, ch) in text_chars.iter().enumerate() {
+                    if let Some(c) = ch.unicode_char() {
+                        raw_chars.push((i, c));
+                    }
+                }
+                if raw_chars.is_empty() {
+                    continue;
+                }
+
+                let (norm_page, src_indices) =
+                    crate::pdf::rtl_shaping::normalize_indexed_chars_for_search(
+                        &raw_chars,
+                        !match_case,
+                    );
+                if norm_page.is_empty() {
+                    continue;
+                }
+
+                let mut matched_ranges: Vec<(usize, usize)> = Vec::new();
+                collect_normalized_matches(
+                    &norm_page,
+                    &query_chars,
+                    whole_word,
+                    &mut matched_ranges,
+                );
+                for rev_q in &rev_queries {
+                    let mut rev_ranges = Vec::new();
+                    collect_normalized_matches(&norm_page, rev_q, whole_word, &mut rev_ranges);
+                    for (rs, re) in rev_ranges {
+                        let overlaps = matched_ranges
+                            .iter()
+                            .any(|&(s, e)| rs < e && s < re);
+                        if !overlaps {
+                            matched_ranges.push((rs, re));
+                        }
+                    }
+                }
+                if !rev_queries.is_empty() {
+                    matched_ranges.sort_unstable_by_key(|&(s, _)| s);
+                }
+
+                for (start, end) in matched_ranges {
+                    let mut raw_boxes: Vec<(f32, f32, f32, f32)> = Vec::new();
+                    let mut last_src_idx: Option<usize> = None;
+
+                    for &src_idx in &src_indices[start..end] {
+                        if last_src_idx == Some(src_idx) {
+                            continue;
+                        }
+                        last_src_idx = Some(src_idx);
+
+                        let Ok(ch) = text_chars.get(src_idx) else {
+                            continue;
+                        };
+                        if ch.unicode_char().map(|c| c.is_whitespace()).unwrap_or(true) {
+                            continue;
+                        }
+                        let bounds_res = ch.loose_bounds().or_else(|_| ch.tight_bounds());
+                        let Ok(b) = bounds_res else {
+                            continue;
+                        };
                         let left = (b.left().value / page_w).clamp(0.0, 1.0);
                         let right = (b.right().value / page_w).clamp(0.0, 1.0);
-                        // PDF points origin is bottom-left; convert to top-left CSS ratio
                         let top = (1.0 - (b.top().value / page_h)).clamp(0.0, 1.0);
                         let bottom = (1.0 - (b.bottom().value / page_h)).clamp(0.0, 1.0);
-
-                        let width = (right - left).max(0.004);
-                        let height = (bottom - top).max(0.008);
-                        rects.push(NormalizedRect {
-                            left,
-                            top,
-                            width,
-                            height,
-                        });
+                        if right > left && bottom > top {
+                            raw_boxes.push((left, top, right, bottom));
+                        }
                     }
 
+                    let rects = merge_line_highlight_boxes(&raw_boxes);
                     if !rects.is_empty() {
                         matches.push(InDocSearchMatch {
                             page_index: page_idx as u32,
@@ -535,6 +593,81 @@ impl PdfEngine {
             Ok(spans)
         })
     }
+}
+
+fn collect_normalized_matches(
+    haystack: &[char],
+    needle: &[char],
+    whole_word: bool,
+    out: &mut Vec<(usize, usize)>,
+) {
+    let n_len = needle.len();
+    if n_len == 0 || haystack.len() < n_len {
+        return;
+    }
+    let mut i = 0;
+    while i + n_len <= haystack.len() {
+        if &haystack[i..i + n_len] == needle {
+            let valid_word = if whole_word {
+                let left_ok = i == 0 || !haystack[i - 1].is_alphanumeric();
+                let right_ok =
+                    i + n_len == haystack.len() || !haystack[i + n_len].is_alphanumeric();
+                left_ok && right_ok
+            } else {
+                true
+            };
+            if valid_word {
+                out.push((i, i + n_len));
+                i += n_len;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Merges per-character bounding boxes `(left, top, right, bottom)` belonging to the same line
+/// (works for both LTR and RTL character order) into clean word/line highlight rectangles.
+fn merge_line_highlight_boxes(boxes: &[(f32, f32, f32, f32)]) -> Vec<NormalizedRect> {
+    if boxes.is_empty() {
+        return Vec::new();
+    }
+    let mut merged: Vec<(f32, f32, f32, f32)> = Vec::new();
+
+    for &(l, t, r, b) in boxes {
+        if let Some(last) = merged.last_mut() {
+            let cur_h = (last.3 - last.1).max(0.004);
+            let h = (b - t).max(0.004);
+            let same_line =
+                ((last.1 + last.3) * 0.5 - (t + b) * 0.5).abs() <= cur_h.max(h) * 0.75;
+            let horiz_gap = if l > last.2 {
+                l - last.2
+            } else if last.0 > r {
+                last.0 - r
+            } else {
+                0.0
+            };
+
+            if same_line && horiz_gap <= 0.15 {
+                last.0 = last.0.min(l);
+                last.1 = last.1.min(t);
+                last.2 = last.2.max(r);
+                last.3 = last.3.max(b);
+                continue;
+            }
+        }
+        merged.push((l, t, r, b));
+    }
+
+    merged
+        .into_iter()
+        .map(|(l, t, r, b)| NormalizedRect {
+            left: l,
+            top: t,
+            width: (r - l).max(0.004),
+            height: (b - t).max(0.008),
+        })
+        .collect()
 }
 
 fn extract_bookmark_level(

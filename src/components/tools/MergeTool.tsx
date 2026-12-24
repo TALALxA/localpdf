@@ -306,6 +306,8 @@ function SortableMixedPageTile({
 
 export function MergeTool() {
   const queuedToolPaths = useAppStore((s) => s.queuedToolPaths);
+  const queuedToolSeq = useAppStore((s) => s.queuedToolSeq);
+  const clearQueuedToolPaths = useAppStore((s) => s.clearQueuedToolPaths);
   const navigate = useAppStore((s) => s.navigate);
 
   const [sources, setSources] = useState<MergeSourceDoc[]>([]);
@@ -340,7 +342,14 @@ export function MergeTool() {
       }
       loadedPathsRef.current.add(key);
 
-      const info = await getPdfDocumentInfo(p, undefined, false);
+      let info: PdfDocumentInfo;
+      try {
+        info = await getPdfDocumentInfo(p, undefined, false);
+      } catch (err) {
+        loadedPathsRef.current.delete(key);
+        setSaveError(normalizeSaveError(err));
+        continue;
+      }
       const idx = nextIdCounter.current++;
       newDocs.push({
         sourceId: `src_${idx}`,
@@ -359,8 +368,13 @@ export function MergeTool() {
 
     if (newDocs.length === 0) return;
 
+    const addedLocked = newDocs.some((d) => d.info.needsPassword);
     setSources((prev) => [...prev, ...newDocs]);
-    if (granularity === 'pages') {
+    if (addedLocked && granularity === 'pages') {
+      // Automatically return to File Order so the user can unlock the newly added PDF
+      setGranularity('files');
+      showNotice('Switched to File Order so you can unlock the password-protected PDF.');
+    } else if (granularity === 'pages') {
       setMixedPages((prev) => [
         ...prev,
         ...expandSourcesToMixedPages(newDocs, nextIdCounter),
@@ -370,10 +384,12 @@ export function MergeTool() {
 
   useEffect(() => {
     if (queuedToolPaths.length > 0) {
-      void appendPaths(queuedToolPaths);
+      const batch = [...queuedToolPaths];
+      clearQueuedToolPaths();
+      void appendPaths(batch);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queuedToolPaths]);
+  }, [queuedToolSeq]);
 
   const handlePickMore = async () => {
     const picked = await pickPdfFiles(true);
@@ -449,6 +465,9 @@ export function MergeTool() {
   };
 
   const hasLockedSource = sources.some((s) => s.info.needsPassword);
+  const erroredSource = sources.find(
+    (s) => !s.info.needsPassword && Boolean(s.info.errorMessage)
+  );
 
   const plannedRecipe = useMemo((): {
     ok: boolean;
@@ -463,6 +482,13 @@ export function MergeTool() {
         ok: false,
         items: [],
         validationError: 'Unlock password-protected PDF(s) above before merging.',
+      };
+    }
+    if (erroredSource) {
+      return {
+        ok: false,
+        items: [],
+        validationError: `"${erroredSource.info.fileName}" could not be read. Remove it to continue.`,
       };
     }
 

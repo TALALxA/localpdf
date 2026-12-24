@@ -22,7 +22,6 @@ export type NavView =
 export interface AppSettings {
   theme: ThemePreference;
   linkedFolders: string[];
-  defaultSaveDir: string | null;
 }
 
 export interface IndexedPdfRecord {
@@ -352,13 +351,15 @@ export interface ViewerTabSession {
   passwordMemory?: string;
   initialPage: number;
   initialSearch: string;
+  jumpNonce: number;
+  reloadNonce: number;
   viewState: ViewerTabViewState;
   formDraft: ViewerTabFormDraft | null;
 }
 
 // --- Images <-> PDF ---
 
-export interface ImageToPdfItem {
+interface ImageToPdfItem {
   path: string;
   rotationDegrees: number;
 }

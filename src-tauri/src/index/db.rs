@@ -1,3 +1,7 @@
+use crate::pdf::rtl_shaping::{
+    is_search_ignored_char, normalize_for_search, normalize_indexed_chars_for_search,
+    visual_reversed_arabic_queries,
+};
 use crate::settings::strip_win_verbatim_prefix;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
@@ -93,19 +97,80 @@ impl LibraryDb {
             CREATE INDEX IF NOT EXISTS idx_files_fingerprint ON files(fingerprint, file_size);
             CREATE INDEX IF NOT EXISTS idx_files_favorite ON files(is_favorite);
             CREATE INDEX IF NOT EXISTS idx_files_recent ON files(last_opened_at DESC);
-
-            CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(
-                file_id UNINDEXED,
-                page_number UNINDEXED,
-                file_name,
-                title,
-                author,
-                body_text,
-                tokenize = 'unicode61 remove_diacritics 2'
-            );
             ",
         )
-        .map_err(|e| format!("Failed to initialize SQLite FTS5 schema: {e}"))?;
+        .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
+
+        let user_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if user_version < 3 {
+            // Ensure v2/v3 FTS5 schema (`body_norm`) exists, immediately backfill metadata rows
+            // so Recents/Favorites/Linked filenames are searchable right away, and mark all
+            // tracked files stale (`mtime_secs = -1`) so the startup worker re-indexes full page text.
+            conn.execute_batch(
+                "
+                DROP TABLE IF EXISTS pages_fts;
+                UPDATE files SET mtime_secs = -1;
+                CREATE VIRTUAL TABLE pages_fts USING fts5(
+                    file_id UNINDEXED,
+                    page_number UNINDEXED,
+                    file_name,
+                    title,
+                    author,
+                    body_text,
+                    body_norm,
+                    tokenize = 'unicode61 remove_diacritics 2'
+                );
+                ",
+            )
+            .map_err(|e| format!("Failed to migrate SQLite FTS5 schema to v3: {e}"))?;
+
+            // Immediately populate metadata FTS rows (page_number = 0) for all existing files
+            // so Recents and Favorites remain searchable by filename/title/author before the
+            // background page-text re-index finishes.
+            let existing_meta: Vec<(i64, String, Option<String>, Option<String>)> = {
+                let mut stmt = conn
+                    .prepare("SELECT id, file_name, title, author FROM files")
+                    .map_err(|e| format!("Failed reading files during migration: {e}"))?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .map_err(|e| format!("Failed mapping files during migration: {e}"))?;
+                rows.flatten().collect()
+            };
+            {
+                let mut ins = conn
+                    .prepare(
+                        "INSERT INTO pages_fts (file_id, page_number, file_name, title, author, body_text, body_norm)
+                         VALUES (?1, 0, ?2, ?3, ?4, '', '')",
+                    )
+                    .map_err(|e| format!("Failed preparing metadata backfill: {e}"))?;
+                for (id, file_name, title, author) in existing_meta {
+                    let nf = normalize_for_search(&file_name, true);
+                    let nt = normalize_for_search(title.as_deref().unwrap_or(""), true);
+                    let na = normalize_for_search(author.as_deref().unwrap_or(""), true);
+                    let _ = ins.execute(params![id, nf, nt, na]);
+                }
+            }
+            conn.execute_batch("PRAGMA user_version = 3;")
+                .map_err(|e| format!("Failed setting SQLite user_version = 3: {e}"))?;
+        } else {
+            conn.execute_batch(
+                "
+                CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(
+                    file_id UNINDEXED,
+                    page_number UNINDEXED,
+                    file_name,
+                    title,
+                    author,
+                    body_text,
+                    body_norm,
+                    tokenize = 'unicode61 remove_diacritics 2'
+                );
+                ",
+            )
+            .map_err(|e| format!("Failed to initialize SQLite FTS5 table: {e}"))?;
+        }
 
         let read_conn = Connection::open_with_flags(
             db_path,
@@ -284,29 +349,33 @@ impl LibraryDb {
 
         let title_str = data.title.as_deref().unwrap_or("");
         let author_str = data.author.as_deref().unwrap_or("");
+        let norm_file_name = normalize_for_search(&data.file_name, true);
+        let norm_title = normalize_for_search(title_str, true);
+        let norm_author = normalize_for_search(author_str, true);
 
         // Metadata row (page_number = 0) ensures filename/title/author searches always match
         // even on scanned, empty, or password-protected PDFs.
         tx.execute(
-            "INSERT INTO pages_fts (file_id, page_number, file_name, title, author, body_text)
-             VALUES (?1, 0, ?2, ?3, ?4, '')",
-            params![file_id, data.file_name, title_str, author_str],
+            "INSERT INTO pages_fts (file_id, page_number, file_name, title, author, body_text, body_norm)
+             VALUES (?1, 0, ?2, ?3, ?4, '', '')",
+            params![file_id, norm_file_name, norm_title, norm_author],
         )
         .map_err(|e| format!("Insert metadata FTS row failed: {e}"))?;
 
         if !data.is_encrypted {
             let mut fts_stmt = tx
                 .prepare(
-                    "INSERT INTO pages_fts (file_id, page_number, file_name, title, author, body_text)
-                     VALUES (?1, ?2, '', '', '', ?3)",
+                    "INSERT INTO pages_fts (file_id, page_number, file_name, title, author, body_text, body_norm)
+                     VALUES (?1, ?2, '', '', '', ?3, ?4)",
                 )
                 .map_err(|e| format!("Prepare page FTS insert failed: {e}"))?;
 
             for (page_num, text) in &data.page_texts {
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
+                    let norm_body = normalize_for_search(trimmed, true);
                     fts_stmt
-                        .execute(params![file_id, *page_num, trimmed])
+                        .execute(params![file_id, *page_num, trimmed, norm_body])
                         .map_err(|e| format!("Insert page FTS row failed: {e}"))?;
                 }
             }
@@ -321,8 +390,8 @@ impl LibraryDb {
     /// Removes indexed entries whose files no longer exist on disk (keeping Favorites/Recents
     /// only if they still exist on disk).
     pub fn prune_missing_files(&self) -> Result<usize, String> {
-        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let candidates: Vec<(i64, String)> = {
+            let guard = self.read_conn.lock().unwrap_or_else(|e| e.into_inner());
             let mut stmt = guard
                 .prepare("SELECT id, path FROM files")
                 .map_err(|e| format!("Prepare prune scan failed: {e}"))?;
@@ -332,6 +401,7 @@ impl LibraryDb {
             rows.flatten().collect()
         };
 
+        // Run filesystem stat checks outside the DB write mutex so UI DB writes never stall.
         let missing_ids: Vec<i64> = candidates
             .into_iter()
             .filter(|(_, p)| !Path::new(p).is_file())
@@ -342,6 +412,7 @@ impl LibraryDb {
             return Ok(0);
         }
 
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = guard
             .transaction()
             .map_err(|e| format!("Start prune tx failed: {e}"))?;
@@ -416,6 +487,20 @@ impl LibraryDb {
             .map_err(|e| format!("Lookup old path failed: {e}"))?;
 
         if let Some(id) = existing_id {
+            // Remove any stale orphan row at the destination path so UNIQUE(path) never fails.
+            if new_norm != old_path {
+                if let Ok(Some(conflict_id)) = tx
+                    .query_row(
+                        "SELECT id FROM files WHERE path = ?1 AND id != ?2",
+                        params![new_norm, id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()
+                {
+                    let _ = tx.execute("DELETE FROM pages_fts WHERE file_id = ?1", params![conflict_id]);
+                    let _ = tx.execute("DELETE FROM files WHERE id = ?1", params![conflict_id]);
+                }
+            }
             tx.execute(
                 "UPDATE files SET path = ?1, parent_dir = ?2, file_name = ?3 WHERE id = ?4",
                 params![new_norm, new_parent, new_name, id],
@@ -423,13 +508,87 @@ impl LibraryDb {
             .map_err(|e| format!("Update renamed path failed: {e}"))?;
             tx.execute(
                 "UPDATE pages_fts SET file_name = ?1 WHERE file_id = ?2 AND page_number = 0",
-                params![new_name, id],
+                params![normalize_for_search(&new_name, true), id],
             )
             .map_err(|e| format!("Update FTS filename failed: {e}"))?;
         }
 
         tx.commit()
             .map_err(|e| format!("Commit rename DB tx failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Rewrites paths for all indexed PDFs inside a renamed folder so Favorites, Recents, and
+    /// full-text entries are preserved seamlessly across subfolder renames.
+    pub fn update_paths_after_folder_rename(
+        &self,
+        old_dir: &str,
+        new_dir: &Path,
+    ) -> Result<(), String> {
+        let old_trimmed = old_dir.trim_end_matches(['\\', '/']);
+        let new_trimmed = normalize_path_str(new_dir);
+        let new_trimmed = new_trimmed.trim_end_matches(['\\', '/']);
+        if old_trimmed.is_empty() || old_trimmed == new_trimmed {
+            return Ok(());
+        }
+
+        let escaped = escape_sqlite_like(old_trimmed);
+        let like_pattern = format!("{escaped}\\\\%");
+        let old_prefix = format!("{old_trimmed}\\");
+
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = guard
+                .prepare("SELECT id, path FROM files WHERE path LIKE ?1 ESCAPE '\\'")
+                .map_err(|e| format!("Prepare folder rename query failed: {e}"))?;
+            let mapped = stmt
+                .query_map(params![like_pattern], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| format!("Execute folder rename query failed: {e}"))?;
+            mapped.flatten().collect()
+        };
+
+        if rows.is_empty() {
+            return Ok(());
+        }
+
+        let tx = guard
+            .transaction()
+            .map_err(|e| format!("Start folder rename tx failed: {e}"))?;
+
+        for (id, old_file_path) in rows {
+            if !old_file_path
+                .get(..old_prefix.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(&old_prefix))
+            {
+                continue;
+            }
+            let suffix = &old_file_path[old_prefix.len()..];
+            let new_file_path = format!("{new_trimmed}\\{suffix}");
+            let new_parent = Path::new(&new_file_path)
+                .parent()
+                .map(normalize_path_str)
+                .unwrap_or_default();
+
+            if let Ok(Some(conflict_id)) = tx
+                .query_row(
+                    "SELECT id FROM files WHERE path = ?1 AND id != ?2",
+                    params![new_file_path, id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+            {
+                let _ = tx.execute("DELETE FROM pages_fts WHERE file_id = ?1", params![conflict_id]);
+                let _ = tx.execute("DELETE FROM files WHERE id = ?1", params![conflict_id]);
+            }
+
+            let _ = tx.execute(
+                "UPDATE files SET path = ?1, parent_dir = ?2 WHERE id = ?3",
+                params![new_file_path, new_parent, id],
+            );
+        }
+
+        tx.commit()
+            .map_err(|e| format!("Commit folder rename tx failed: {e}"))?;
         Ok(())
     }
 
@@ -475,8 +634,9 @@ impl LibraryDb {
 
         if updated == 0 {
             // File was opened outside linked folders (e.g. via Ctrl+O or Explorer "Open With").
-            // Insert lightweight metadata record so Recents & Favorites work seamlessly.
-            let (size, mtime) = file_size_and_mtime(path);
+            // Insert lightweight metadata + FTS row with `mtime_secs = -1` so filename search works
+            // immediately while the background indexer still populates full Page Text.
+            let (size, _) = file_size_and_mtime(path);
             let fp = compute_file_fingerprint(path).unwrap_or_default();
             let parent = path.parent().map(normalize_path_str).unwrap_or_default();
             let name = path
@@ -489,12 +649,92 @@ impl LibraryDb {
                     "INSERT INTO files (
                         path, parent_dir, file_name, file_size, mtime_secs, fingerprint,
                         is_encrypted, has_text_layer, is_valid, last_opened_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, 1, ?7)",
-                    params![norm, parent, name, size as i64, mtime, fp, now],
+                     ) VALUES (?1, ?2, ?3, ?4, -1, ?5, 0, 0, 1, ?6)",
+                    params![norm, parent, name, size as i64, fp, now],
                 )
                 .map_err(|e| format!("Insert recent external PDF failed: {e}"))?;
+            let file_id = guard.last_insert_rowid();
+            let _ = guard.execute(
+                "INSERT INTO pages_fts (file_id, page_number, file_name, title, author, body_text, body_norm)
+                 VALUES (?1, 0, ?2, '', '', '', '')",
+                params![file_id, normalize_for_search(&name, true)],
+            );
         }
         Ok(())
+    }
+
+    /// Returns all existing file paths tracked in Recents or Favorites so startup scans
+    /// can refresh their search index even when they live outside Linked Folders.
+    pub fn list_tracked_paths(&self) -> Vec<String> {
+        let guard = self.read_conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut stmt) = guard.prepare(
+            "SELECT path FROM files WHERE last_opened_at IS NOT NULL OR is_favorite = 1",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
+    }
+
+    /// Removes indexed entries that are neither in Recents nor Favorites and no longer reside
+    /// inside any currently linked folder, preventing ghost search hits after unlinking a folder
+    /// or removing items from Recents.
+    pub fn prune_untracked_outside_folders(
+        &self,
+        linked_folders: &[String],
+    ) -> Result<usize, String> {
+        let norm_roots: Vec<String> = linked_folders
+            .iter()
+            .map(|f| normalize_path_str(Path::new(f)).to_lowercase())
+            .collect();
+
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let candidates: Vec<(i64, String)> = {
+            let mut stmt = guard
+                .prepare("SELECT id, path FROM files WHERE is_favorite = 0 AND last_opened_at IS NULL")
+                .map_err(|e| format!("Prepare untracked prune failed: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| format!("Query untracked prune failed: {e}"))?;
+            rows.flatten().collect()
+        };
+
+        let stale_ids: Vec<i64> = candidates
+            .into_iter()
+            .filter(|(_, path)| {
+                let lower = path.to_lowercase();
+                !norm_roots.iter().any(|root| {
+                    if lower == *root {
+                        return true;
+                    }
+                    let prefix = if root.ends_with('\\') || root.ends_with('/') {
+                        root.clone()
+                    } else {
+                        format!("{root}\\")
+                    };
+                    lower.starts_with(&prefix)
+                })
+            })
+            .map(|(id, _)| id)
+            .collect();
+
+        if stale_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = guard
+            .transaction()
+            .map_err(|e| format!("Start untracked prune tx failed: {e}"))?;
+        for id in &stale_ids {
+            let _ = tx.execute("DELETE FROM pages_fts WHERE file_id = ?1", params![id]);
+            let _ = tx.execute("DELETE FROM files WHERE id = ?1", params![id]);
+        }
+        tx.commit()
+            .map_err(|e| format!("Commit untracked prune tx failed: {e}"))?;
+
+        Ok(stale_ids.len())
     }
 
     pub fn list_files_in_dir(&self, dir_path: &str) -> Result<Vec<IndexedPdfRecord>, String> {
@@ -614,43 +854,190 @@ impl LibraryDb {
 
     /// Instant full-text + filename/metadata search across indexed linked folders.
     pub fn search(&self, raw_query: &str, limit: usize) -> Result<Vec<LibrarySearchHit>, String> {
-        let Some(fts_expr) = build_safe_fts5_query(raw_query) else {
+        let norm_query = normalize_for_search(raw_query, true);
+        if norm_query.is_empty() {
             return Ok(Vec::new());
-        };
-
-        let raw_items: Vec<(IndexedPdfRecord, i64, String)> = {
-            let guard = self.read_conn.lock().unwrap_or_else(|e| e.into_inner());
-            let mut stmt = guard
-                .prepare(
-                    "SELECT
-                        f.id, f.path, f.parent_dir, f.file_name, f.file_size, f.mtime_secs,
-                        f.page_count, f.title, f.author, f.is_encrypted, f.has_text_layer,
-                        f.is_valid, f.is_favorite, f.last_opened_at,
-                        pages_fts.page_number,
-                        snippet(pages_fts, 5, '«', '»', '…', 18)
-                     FROM pages_fts
-                     JOIN files f ON f.id = pages_fts.file_id
-                     WHERE pages_fts MATCH ?1
-                     ORDER BY bm25(pages_fts, 0.0, 0.0, 5.0, 3.0, 2.0, 1.0)
-                     LIMIT ?2",
-                )
-                .map_err(|e| format!("Prepare FTS5 search failed: {e}"))?;
-
-            let rows = stmt
-                .query_map(params![fts_expr, (limit * 2) as i64], |row| {
-                    let rec = map_file_row(row)?;
-                    let page_num: i64 = row.get(14)?;
-                    let snippet: String = row.get(15)?;
-                    Ok((rec, page_num, snippet))
-                })
-                .map_err(|e| format!("Execute FTS5 search failed: {e}"))?;
-            rows.flatten().collect()
-        };
+        }
+        let rev_queries = visual_reversed_arabic_queries(&norm_query);
+        let fts_expr = build_safe_fts5_query(&norm_query);
 
         let mut hits = Vec::new();
         let mut seen_file_page = std::collections::HashSet::new();
 
-        for (rec, page_num, raw_snip) in raw_items {
+        // Pass 1: BM25-ranked FTS5 match across normalized metadata + page text.
+        if let Some(expr) = fts_expr {
+            let raw_items: Vec<(IndexedPdfRecord, i64, String, String)> = {
+                let guard = self.read_conn.lock().unwrap_or_else(|e| e.into_inner());
+                let mut stmt = guard
+                    .prepare(
+                        "SELECT
+                            f.id, f.path, f.parent_dir, f.file_name, f.file_size, f.mtime_secs,
+                            f.page_count, f.title, f.author, f.is_encrypted, f.has_text_layer,
+                            f.is_valid, f.is_favorite, f.last_opened_at,
+                            pages_fts.page_number,
+                            snippet(pages_fts, 5, char(30), char(31), '…', 18),
+                            pages_fts.body_text
+                         FROM pages_fts
+                         JOIN files f ON f.id = pages_fts.file_id
+                         WHERE pages_fts MATCH ?1
+                         ORDER BY bm25(pages_fts, 0.0, 0.0, 5.0, 3.0, 2.0, 1.0, 1.0)
+                         LIMIT ?2",
+                    )
+                    .map_err(|e| format!("Prepare FTS5 search failed: {e}"))?;
+
+                let rows = stmt
+                    .query_map(params![expr, (limit * 2) as i64], |row| {
+                        let rec = map_file_row(row)?;
+                        let page_num: i64 = row.get(14)?;
+                        let snippet: String = row.get(15)?;
+                        let body_text: String = row.get(16)?;
+                        Ok((rec, page_num, snippet, body_text))
+                    })
+                    .map_err(|e| format!("Execute FTS5 search failed: {e}"))?;
+                rows.flatten().collect()
+            };
+
+            for (rec, page_num, raw_snip, body_text) in raw_items {
+                if !Path::new(&rec.path).is_file() {
+                    continue;
+                }
+                let key = (rec.id, page_num);
+                if !seen_file_page.insert(key) {
+                    continue;
+                }
+                let matched_page = if page_num > 0 {
+                    Some(page_num as u32)
+                } else {
+                    None
+                };
+                let snippet = if page_num == 0 {
+                    rec.title
+                        .clone()
+                        .unwrap_or_else(|| "Matched filename / document metadata".to_string())
+                } else if raw_snip.contains('\u{001E}') {
+                    raw_snip
+                        .replace('\u{001E}', "«")
+                        .replace('\u{001F}', "»")
+                        .replace(['\r', '\n'], " ")
+                } else {
+                    build_highlighted_snippet(&body_text, &norm_query, &rev_queries)
+                };
+                hits.push(LibrarySearchHit {
+                    file: rec,
+                    matched_page,
+                    snippet,
+                });
+                if hits.len() >= limit {
+                    return Ok(hits);
+                }
+            }
+        }
+
+        // Pass 2: Normalized substring + visual-reversed Arabic fallback so prefixed Arabic words
+        // (e.g. searching "بحرين" finds "البحرين") and visually reversed Arabic PDFs also match.
+        let like_primary = format!("%{}%", escape_sqlite_like(&norm_query));
+        let like_rev1 = rev_queries
+            .first()
+            .map(|r| format!("%{}%", escape_sqlite_like(r)));
+        let like_rev2 = rev_queries
+            .get(1)
+            .map(|r| format!("%{}%", escape_sqlite_like(r)));
+
+        let fallback_items: Vec<(IndexedPdfRecord, i64, String)> = {
+            let guard = self.read_conn.lock().unwrap_or_else(|e| e.into_inner());
+            if let (Some(ref r1), Some(ref r2)) = (&like_rev1, &like_rev2) {
+                let mut stmt = guard
+                    .prepare(
+                        "SELECT
+                            f.id, f.path, f.parent_dir, f.file_name, f.file_size, f.mtime_secs,
+                            f.page_count, f.title, f.author, f.is_encrypted, f.has_text_layer,
+                            f.is_valid, f.is_favorite, f.last_opened_at,
+                            pages_fts.page_number,
+                            pages_fts.body_text
+                         FROM pages_fts
+                         JOIN files f ON f.id = pages_fts.file_id
+                         WHERE (pages_fts.page_number = 0 AND (
+                                    pages_fts.file_name LIKE ?1 ESCAPE '\\'
+                                 OR pages_fts.title LIKE ?1 ESCAPE '\\'
+                                 OR pages_fts.author LIKE ?1 ESCAPE '\\'
+                                ))
+                            OR (pages_fts.page_number > 0 AND (
+                                    pages_fts.body_norm LIKE ?1 ESCAPE '\\'
+                                 OR pages_fts.body_norm LIKE ?2 ESCAPE '\\'
+                                 OR pages_fts.body_norm LIKE ?3 ESCAPE '\\'
+                                ))
+                         ORDER BY pages_fts.page_number ASC
+                         LIMIT ?4",
+                    )
+                    .map_err(|e| format!("Prepare substring search failed: {e}"))?;
+                let rows = stmt
+                    .query_map(
+                        params![like_primary, r1, r2, (limit * 2) as i64],
+                        |row| Ok((map_file_row(row)?, row.get(14)?, row.get(15)?)),
+                    )
+                    .map_err(|e| format!("Execute substring search failed: {e}"))?;
+                rows.flatten().collect()
+            } else if let Some(ref r1) = like_rev1 {
+                let mut stmt = guard
+                    .prepare(
+                        "SELECT
+                            f.id, f.path, f.parent_dir, f.file_name, f.file_size, f.mtime_secs,
+                            f.page_count, f.title, f.author, f.is_encrypted, f.has_text_layer,
+                            f.is_valid, f.is_favorite, f.last_opened_at,
+                            pages_fts.page_number,
+                            pages_fts.body_text
+                         FROM pages_fts
+                         JOIN files f ON f.id = pages_fts.file_id
+                         WHERE (pages_fts.page_number = 0 AND (
+                                    pages_fts.file_name LIKE ?1 ESCAPE '\\'
+                                 OR pages_fts.title LIKE ?1 ESCAPE '\\'
+                                 OR pages_fts.author LIKE ?1 ESCAPE '\\'
+                                ))
+                            OR (pages_fts.page_number > 0 AND (
+                                    pages_fts.body_norm LIKE ?1 ESCAPE '\\'
+                                 OR pages_fts.body_norm LIKE ?2 ESCAPE '\\'
+                                ))
+                         ORDER BY pages_fts.page_number ASC
+                         LIMIT ?3",
+                    )
+                    .map_err(|e| format!("Prepare substring search failed: {e}"))?;
+                let rows = stmt
+                    .query_map(params![like_primary, r1, (limit * 2) as i64], |row| {
+                        Ok((map_file_row(row)?, row.get(14)?, row.get(15)?))
+                    })
+                    .map_err(|e| format!("Execute substring search failed: {e}"))?;
+                rows.flatten().collect()
+            } else {
+                let mut stmt = guard
+                    .prepare(
+                        "SELECT
+                            f.id, f.path, f.parent_dir, f.file_name, f.file_size, f.mtime_secs,
+                            f.page_count, f.title, f.author, f.is_encrypted, f.has_text_layer,
+                            f.is_valid, f.is_favorite, f.last_opened_at,
+                            pages_fts.page_number,
+                            pages_fts.body_text
+                         FROM pages_fts
+                         JOIN files f ON f.id = pages_fts.file_id
+                         WHERE (pages_fts.page_number = 0 AND (
+                                    pages_fts.file_name LIKE ?1 ESCAPE '\\'
+                                 OR pages_fts.title LIKE ?1 ESCAPE '\\'
+                                 OR pages_fts.author LIKE ?1 ESCAPE '\\'
+                                ))
+                            OR (pages_fts.page_number > 0 AND pages_fts.body_norm LIKE ?1 ESCAPE '\\')
+                         ORDER BY pages_fts.page_number ASC
+                         LIMIT ?2",
+                    )
+                    .map_err(|e| format!("Prepare substring search failed: {e}"))?;
+                let rows = stmt
+                    .query_map(params![like_primary, (limit * 2) as i64], |row| {
+                        Ok((map_file_row(row)?, row.get(14)?, row.get(15)?))
+                    })
+                    .map_err(|e| format!("Execute substring search failed: {e}"))?;
+                rows.flatten().collect()
+            }
+        };
+
+        for (rec, page_num, body_text) in fallback_items {
             if !Path::new(&rec.path).is_file() {
                 continue;
             }
@@ -663,12 +1050,12 @@ impl LibraryDb {
             } else {
                 None
             };
-            let snippet = if raw_snip.trim().is_empty() {
+            let snippet = if page_num == 0 {
                 rec.title
                     .clone()
                     .unwrap_or_else(|| "Matched filename / document metadata".to_string())
             } else {
-                raw_snip.replace(['\r', '\n'], " ")
+                build_highlighted_snippet(&body_text, &norm_query, &rev_queries)
             };
             hits.push(LibrarySearchHit {
                 file: rec,
@@ -682,6 +1069,87 @@ impl LibraryDb {
 
         Ok(hits)
     }
+}
+
+/// Builds a readable UTF-8 snippet around the first normalized (or visual-reversed Arabic) match
+/// inside `body_text`, wrapping the matched range with `«` and `»`.
+fn build_highlighted_snippet(
+    body_text: &str,
+    norm_query: &str,
+    rev_queries: &[String],
+) -> String {
+    let cleaned = body_text.replace(['\r', '\n'], " ");
+    let indexed: Vec<(usize, char)> = cleaned.char_indices().collect();
+    if indexed.is_empty() {
+        return String::new();
+    }
+
+    let (norm_chars, byte_offsets) = normalize_indexed_chars_for_search(&indexed, true);
+    let find_slice = |q: &str| -> Option<(usize, usize)> {
+        let q_chars: Vec<char> = q.chars().collect();
+        if q_chars.is_empty() || norm_chars.len() < q_chars.len() {
+            return None;
+        }
+        for i in 0..=(norm_chars.len() - q_chars.len()) {
+            if norm_chars[i..i + q_chars.len()] == q_chars[..] {
+                return Some((i, i + q_chars.len()));
+            }
+        }
+        None
+    };
+
+    let Some((m_start, m_end)) = find_slice(norm_query)
+        .or_else(|| rev_queries.iter().find_map(|rq| find_slice(rq)))
+    else {
+        let fallback: String = cleaned.chars().take(90).collect();
+        return fallback.trim().to_string();
+    };
+
+    let match_byte_start = byte_offsets[m_start];
+    let last_char_byte = byte_offsets[m_end - 1];
+    let mut match_byte_end = cleaned[last_char_byte..]
+        .chars()
+        .next()
+        .map(|c| last_char_byte + c.len_utf8())
+        .unwrap_or(cleaned.len());
+    // Keep trailing combining marks (e.g. Arabic shadda/harakat) attached inside `«...»`.
+    while let Some(next_ch) = cleaned[match_byte_end..].chars().next() {
+        if is_search_ignored_char(next_ch) {
+            match_byte_end += next_ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    let char_positions: Vec<usize> = cleaned.char_indices().map(|(b, _)| b).collect();
+    let start_char_idx = char_positions
+        .binary_search(&match_byte_start)
+        .unwrap_or(0);
+    let end_char_idx = char_positions
+        .binary_search(&match_byte_end)
+        .unwrap_or(char_positions.len());
+
+    let win_start_idx = start_char_idx.saturating_sub(32);
+    let win_end_idx = (end_char_idx + 44).min(char_positions.len());
+    let win_byte_start = char_positions.get(win_start_idx).copied().unwrap_or(0);
+    let win_byte_end = char_positions
+        .get(win_end_idx)
+        .copied()
+        .unwrap_or(cleaned.len());
+
+    let prefix_ellipsis = if win_start_idx > 0 { "…" } else { "" };
+    let suffix_ellipsis = if win_end_idx < char_positions.len() {
+        "…"
+    } else {
+        ""
+    };
+
+    format!(
+        "{prefix_ellipsis}{}«{}»{}{suffix_ellipsis}",
+        &cleaned[win_byte_start..match_byte_start],
+        &cleaned[match_byte_start..match_byte_end],
+        &cleaned[match_byte_end..win_byte_end]
+    )
 }
 
 fn map_file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedPdfRecord> {
@@ -966,5 +1434,71 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn matches_arabic_diacritics_presentation_forms_prefixed_and_reversed_text() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = LibraryDb::open(&tmp.path().join("index.db")).expect("open db");
+
+        let ar_pdf = tmp.path().join("calendar.pdf");
+        fs::write(&ar_pdf, b"%PDF-1.7 arabic").unwrap();
+
+        let visual_shaped = crate::pdf::rtl_shaping::prepare_line_for_pdfium("الشهادة الجامعية");
+        db.upsert_indexed_pdf(ExtractedPdfIndexData {
+            path: normalize_path_str(&ar_pdf),
+            parent_dir: normalize_path_str(tmp.path()),
+            file_name: "calendar.pdf".to_string(),
+            file_size: 15,
+            mtime_secs: 1700000020,
+            fingerprint: "fp_ar".to_string(),
+            page_count: Some(2),
+            title: None,
+            author: None,
+            is_encrypted: false,
+            is_valid: true,
+            page_texts: vec![
+                (1, "التقويم الأكاديمي\u{0651} - جامعة البحرين ٢٠٢٦".to_string()),
+                (2, visual_shaped.visual_text),
+            ],
+        })
+        .expect("upsert arabic pdf");
+
+        // 1. Bare alef + no shadda matches "الأكاديميّ"
+        let h1 = db.search("الاكاديمي", 10).expect("search academic");
+        assert_eq!(h1.len(), 1);
+        assert_eq!(h1[0].matched_page, Some(1));
+        assert!(h1[0].snippet.contains('«'));
+
+        // 2. Prefix-stripped substring "بحرين" matches "البحرين"
+        let h2 = db.search("بحرين", 10).expect("search bahrain");
+        assert_eq!(h2.len(), 1);
+        assert_eq!(h2[0].matched_page, Some(1));
+
+        // 3. ASCII year "2026" matches Arabic-Indic "٢٠٢٦"
+        let h3 = db.search("2026", 10).expect("search year");
+        assert_eq!(h3.len(), 1);
+        assert_eq!(h3[0].matched_page, Some(1));
+
+        // 4. Visual-order Presentation Forms Arabic on page 2 matches logical query "الجامعيه"
+        let h4 = db.search("الجامعيه", 10).expect("search visual rtl");
+        assert_eq!(h4.len(), 1);
+        assert_eq!(h4[0].matched_page, Some(2));
+
+        // 5. External recent opened via record_opened is immediately searchable and tracked
+        let ext_pdf = tmp.path().join("external_recent.pdf");
+        fs::write(&ext_pdf, b"%PDF-1.7 ext").unwrap();
+        db.record_opened(&ext_pdf).expect("record external recent");
+        assert_eq!(db.search("external_recent", 10).unwrap().len(), 1);
+        assert!(db
+            .list_tracked_paths()
+            .iter()
+            .any(|p| p.to_ascii_lowercase().ends_with("external_recent.pdf")));
+
+        // Removing from Recents and pruning untracked outside linked folders removes ghost search hits
+        db.remove_from_recents(&[normalize_path_str(&ext_pdf)])
+            .expect("remove ext recent");
+        assert_eq!(db.prune_untracked_outside_folders(&[]).unwrap(), 2);
+        assert!(db.search("external_recent", 10).unwrap().is_empty());
     }
 }

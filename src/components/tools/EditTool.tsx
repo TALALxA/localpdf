@@ -282,6 +282,7 @@ export function EditTool() {
 
   // Commit a discrete state transition onto the Undo stack
   const lastCoalesceRef = useRef<{ key: string; at: number } | null>(null);
+  const nextRevisionRef = useRef<number>(1);
 
   const commitSnapshot = useCallback(
     (updater: (prev: EditorSnapshot) => EditorSnapshot) => {
@@ -293,7 +294,7 @@ export function EditTool() {
         ],
         present: updater(h.present),
         future: [],
-        revision: h.revision + 1,
+        revision: nextRevisionRef.current++,
         savedRevision: h.savedRevision,
       }));
     },
@@ -319,7 +320,7 @@ export function EditTool() {
             ],
         present: updater(h.present),
         future: [],
-        revision: h.revision + 1,
+        revision: nextRevisionRef.current++,
         savedRevision: h.savedRevision,
       }));
     },
@@ -427,6 +428,23 @@ export function EditTool() {
     return () => window.removeEventListener('blur', cancelActivePointerGesture);
   }, [cancelActivePointerGesture]);
 
+  // Reset document-scoped state whenever switching to a different source PDF
+  const lastResetSourcePathRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (lastResetSourcePathRef.current !== sourcePath) {
+      lastResetSourcePathRef.current = sourcePath;
+      setSaveOutcome(null);
+      setPendingRecovery(null);
+      setFlattenForms(false);
+      setActivePage(0);
+      if (pageBitmapUrlRef.current) {
+        URL.revokeObjectURL(pageBitmapUrlRef.current);
+        pageBitmapUrlRef.current = null;
+      }
+      setPageBitmapUrl(null);
+    }
+  }, [sourcePath]);
+
   // Load PDF metadata, form fields, overlays & crash-recovery draft
   useEffect(() => {
     if (!sourcePath) {
@@ -441,6 +459,7 @@ export function EditTool() {
     let cancelled = false;
     setLoadingDoc(true);
     setSaveError(null);
+    setPendingRecovery(null);
 
     (async () => {
       try {
@@ -636,13 +655,40 @@ export function EditTool() {
 
     if (emptyUnselectedIds.length === 0) return;
     const dropSet = new Set(emptyUnselectedIds);
-    setHistory((h) => ({
-      ...h,
-      present: {
-        ...h.present,
-        addedTexts: h.present.addedTexts.filter((t) => !dropSet.has(t.id)),
-      },
-    }));
+    setHistory((h) => {
+      const cleanedTexts = h.present.addedTexts.filter(
+        (t) => !dropSet.has(t.id)
+      );
+      const lastPast = h.past[h.past.length - 1];
+      // If the empty text box was just created and immediately abandoned, pop that no-op step
+      // so `hasUnsavedChanges` does not stay stuck dirty.
+      if (
+        lastPast &&
+        h.future.length === 0 &&
+        lastPast.snapshot.addedTexts.length === cleanedTexts.length &&
+        lastPast.snapshot.addedImages === h.present.addedImages &&
+        lastPast.snapshot.annotations === h.present.annotations &&
+        lastPast.snapshot.formValues === h.present.formValues &&
+        lastPast.snapshot.addedTexts.every(
+          (item, i) => item.id === cleanedTexts[i].id && item.text === cleanedTexts[i].text
+        )
+      ) {
+        return {
+          past: h.past.slice(0, -1),
+          present: lastPast.snapshot,
+          future: [],
+          revision: lastPast.revision,
+          savedRevision: h.savedRevision,
+        };
+      }
+      return {
+        ...h,
+        present: {
+          ...h.present,
+          addedTexts: cleanedTexts,
+        },
+      };
+    });
   }, [selectedIds, editingTextId, present.addedTexts]);
 
   // Selected item lookups
@@ -708,7 +754,13 @@ export function EditTool() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (sigModalOpen || confirmReplaceOpen) return;
+      if (
+        sigModalOpen ||
+        confirmReplaceOpen ||
+        document.querySelector('[role="dialog"][aria-modal="true"]')
+      ) {
+        return;
+      }
 
       const target = e.target as HTMLElement | null;
       const inEditableField =
@@ -718,7 +770,10 @@ export function EditTool() {
           target.tagName === 'SELECT' ||
           target.isContentEditable);
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
+      const k = e.key.toLowerCase();
+
+      if (mod && (e.code === 'KeyS' || k === 's')) {
         e.preventDefault();
         void saveAsCopyRef.current();
         return;
@@ -759,19 +814,22 @@ export function EditTool() {
         return;
       }
 
-      if (e.ctrlKey || e.metaKey) {
-        const k = e.key.toLowerCase();
-        if (k === 'z' && !e.shiftKey) {
+      if (mod) {
+        if ((e.code === 'KeyZ' || k === 'z') && !e.shiftKey) {
           e.preventDefault();
           handleUndo();
           return;
         }
-        if (k === 'y' || (k === 'z' && e.shiftKey)) {
+        if (
+          e.code === 'KeyY' ||
+          k === 'y' ||
+          ((e.code === 'KeyZ' || k === 'z') && e.shiftKey)
+        ) {
           e.preventDefault();
           handleRedo();
           return;
         }
-        if (k === 'c' && selectedIds.size > 0) {
+        if ((e.code === 'KeyC' || k === 'c') && selectedIds.size > 0) {
           const payload = extractClipboardPayload(present, selectedIds);
           if (payload) {
             e.preventDefault();
@@ -779,7 +837,7 @@ export function EditTool() {
           }
           return;
         }
-        if (k === 'v' && clipboardRef.current) {
+        if ((e.code === 'KeyV' || k === 'v') && clipboardRef.current) {
           e.preventDefault();
           clipboardRef.current.pasteCount += 1;
           const mult = clipboardRef.current.pasteCount;
@@ -800,7 +858,7 @@ export function EditTool() {
           setSelectedIds(cloned.newIds);
           return;
         }
-        if (k === 'd' && selectedIds.size > 0) {
+        if ((e.code === 'KeyD' || k === 'd') && selectedIds.size > 0) {
           e.preventDefault();
           duplicateSelectedOverlays();
           return;
@@ -1126,7 +1184,7 @@ export function EditTool() {
             : h.past,
           present: nextPresent,
           future: shouldPushUndo ? [] : h.future,
-          revision: h.revision + 1,
+          revision: nextRevisionRef.current++,
           savedRevision: h.savedRevision,
         };
       });
@@ -1574,7 +1632,15 @@ export function EditTool() {
   };
 
   const handleSaveAsCopy = async () => {
-    if (!sourcePath || saving) return;
+    if (
+      !sourcePath ||
+      saving ||
+      !docInfo ||
+      docInfo.needsPassword ||
+      Boolean(docInfo.errorMessage)
+    ) {
+      return;
+    }
     const req = buildCommitRequest();
     if (!req) return;
 
@@ -1783,6 +1849,7 @@ export function EditTool() {
                   docPath={sourcePath}
                   password={passwordMemory}
                   pageIndex={p.pageIndex}
+                  reloadKey={reloadNonce}
                   active={activePage === p.pageIndex}
                   editBadgeCount={pageEditCounts[p.pageIndex] ?? 0}
                   onClick={() => {
@@ -1972,7 +2039,7 @@ export function EditTool() {
                       } ${
                         isSel
                           ? 'ring-2 ring-rose-500'
-                          : 'ring-1 ring-dashed ring-slate-400/60 hover:ring-rose-400'
+                          : 'border border-dashed border-slate-400/60 hover:border-rose-400'
                       }`}
                     >
                       <textarea
@@ -2038,7 +2105,7 @@ export function EditTool() {
                                 tb.height
                               )
                             }
-                            className="absolute -top-3.5 left-1/2 -translate-x-1/2 px-1.5 py-0.2 rounded-t bg-rose-600 text-white text-[9px] cursor-move whitespace-nowrap"
+                            className="absolute -top-3.5 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded-t bg-rose-600 text-white text-[9px] leading-none cursor-move whitespace-nowrap"
                           >
                             Move
                           </div>

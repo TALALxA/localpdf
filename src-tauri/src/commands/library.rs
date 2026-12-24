@@ -38,6 +38,9 @@ pub fn remove_linked_folder(
     folder_path: String,
 ) -> Result<AppSettings, String> {
     let updated = state.settings.remove_linked_folder(&folder_path)?;
+    let _ = state
+        .db
+        .prune_untracked_outside_folders(&updated.linked_folders);
     state.indexer.sync_watched_folders(&updated.linked_folders);
     Ok(updated)
 }
@@ -81,17 +84,27 @@ pub async fn remove_from_recents_cmd(
     paths: Vec<String>,
 ) -> Result<(), String> {
     let db = Arc::clone(&state.db);
-    tauri::async_runtime::spawn_blocking(move || db.remove_from_recents(&paths))
-        .await
-        .map_err(|e| format!("Remove recents worker error: {e}"))?
+    let linked = state.settings.get().linked_folders;
+    tauri::async_runtime::spawn_blocking(move || {
+        db.remove_from_recents(&paths)?;
+        let _ = db.prune_untracked_outside_folders(&linked);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Remove recents worker error: {e}"))?
 }
 
 #[tauri::command]
 pub async fn clear_recents_cmd(state: State<'_, AppState>) -> Result<(), String> {
     let db = Arc::clone(&state.db);
-    tauri::async_runtime::spawn_blocking(move || db.clear_all_recents())
-        .await
-        .map_err(|e| format!("Clear recents worker error: {e}"))?
+    let linked = state.settings.get().linked_folders;
+    tauri::async_runtime::spawn_blocking(move || {
+        db.clear_all_recents()?;
+        let _ = db.prune_untracked_outside_folders(&linked);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Clear recents worker error: {e}"))?
 }
 
 #[tauri::command]
@@ -111,13 +124,18 @@ pub async fn toggle_favorite_pdf(
 ) -> Result<bool, String> {
     let db = Arc::clone(&state.db);
     let engine = Arc::clone(&state.pdf_engine);
+    let linked = state.settings.get().linked_folders;
     tauri::async_runtime::spawn_blocking(move || {
         let p = Path::new(&path);
         if p.is_file() {
             let _ = crate::index::watcher::index_single_pdf_if_needed(p, &db, &engine);
         }
         let norm = crate::index::db::normalize_path_str(p);
-        db.toggle_favorite(&norm)
+        let is_fav = db.toggle_favorite(&norm)?;
+        if !is_fav {
+            let _ = db.prune_untracked_outside_folders(&linked);
+        }
+        Ok(is_fav)
     })
     .await
     .map_err(|e| format!("Toggle favorite worker error: {e}"))?

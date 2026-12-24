@@ -75,7 +75,7 @@ export const FONT_FAMILIES = [
   { value: 'mono', label: 'Monospace' },
 ];
 
-export interface MarkupToolOption {
+interface MarkupToolOption {
   id: MarkupSubTool;
   label: string;
   icon: typeof Highlighter;

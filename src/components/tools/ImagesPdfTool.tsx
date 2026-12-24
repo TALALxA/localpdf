@@ -209,12 +209,17 @@ export function ImagesPdfTool() {
   const navigate = useAppStore((s) => s.navigate);
   const queuedToolPaths = useAppStore((s) => s.queuedToolPaths);
   const queuedToolPassword = useAppStore((s) => s.queuedToolPassword);
+  const queuedToolSeq = useAppStore((s) => s.queuedToolSeq);
+  const clearQueuedToolPaths = useAppStore((s) => s.clearQueuedToolPaths);
 
   const [mode, setMode] = useState<'img2pdf' | 'pdf2img'>('img2pdf');
   const { message: toastMsg, show: showToast, dismiss: dismissToast } = useToast(3200);
 
   // Images -> PDF state
   const [images, setImages] = useState<QueuedImageCard[]>([]);
+  const imagesRef = useRef<QueuedImageCard[]>(images);
+  imagesRef.current = images;
+  const pdfLoadSeqRef = useRef(0);
   const [pageSize, setPageSize] = useState<'fit' | 'a4' | 'letter'>('a4');
   const [orientation, setOrientation] = useState<'auto' | 'portrait' | 'landscape'>('auto');
   const [marginPts, setMarginPts] = useState<number>(24);
@@ -243,31 +248,34 @@ export function ImagesPdfTool() {
   const addImages = useCallback(
     (paths: string[]) => {
       if (paths.length === 0) return;
+      const existing = new Set(imagesRef.current.map((i) => i.path.toLowerCase()));
+      const additions: QueuedImageCard[] = [];
       let duplicateName: string | null = null;
       let duplicateCount = 0;
 
-      setImages((prev) => {
-        const existing = new Set(prev.map((i) => i.path.toLowerCase()));
-        const additions: QueuedImageCard[] = [];
-        for (const p of paths) {
-          if (!isImagePath(p)) continue;
-          const lower = p.toLowerCase();
-          const name = p.split(/[\\/]/).pop() ?? p;
-          if (existing.has(lower)) {
-            duplicateCount += 1;
-            if (!duplicateName) duplicateName = name;
-            continue;
-          }
-          existing.add(lower);
-          additions.push({
-            id: `img-${imgCardCounter++}`,
-            path: p,
-            fileName: name,
-            rotationDegrees: 0,
-          });
+      for (const p of paths) {
+        if (!isImagePath(p)) continue;
+        const lower = p.toLowerCase();
+        const name = p.split(/[\\/]/).pop() ?? p;
+        if (existing.has(lower)) {
+          duplicateCount += 1;
+          if (!duplicateName) duplicateName = name;
+          continue;
         }
-        return additions.length > 0 ? [...prev, ...additions] : prev;
-      });
+        existing.add(lower);
+        additions.push({
+          id: `img-${imgCardCounter++}`,
+          path: p,
+          fileName: name,
+          rotationDegrees: 0,
+        });
+      }
+
+      if (additions.length > 0) {
+        const next = [...imagesRef.current, ...additions];
+        imagesRef.current = next;
+        setImages(next);
+      }
 
       if (duplicateCount === 1 && duplicateName) {
         showToast(`"${duplicateName}" is already in the list.`);
@@ -281,29 +289,41 @@ export function ImagesPdfTool() {
   );
 
   const loadPdfSource = useCallback(async (path: string, pwd?: string) => {
+    const seq = ++pdfLoadSeqRef.current;
     setExportResult(null);
     setExportError(null);
-    const info = await getPdfDocumentInfo(path, pwd, false);
-    setPdfDoc(info);
-    setPdfPassword(info.needsPassword ? undefined : pwd);
-    setUseSubfolder(info.pages.length > 3);
+    try {
+      const info = await getPdfDocumentInfo(path, pwd, false);
+      if (seq !== pdfLoadSeqRef.current) return;
+      setPdfDoc(info);
+      setPdfPassword(info.needsPassword ? undefined : pwd);
+      setUseSubfolder(info.pages.length > 3);
+      if (info.errorMessage && !info.needsPassword) {
+        setExportError(normalizeSaveError(info.errorMessage));
+      }
+    } catch (err) {
+      if (seq !== pdfLoadSeqRef.current) return;
+      setExportError(normalizeSaveError(err));
+    }
   }, []);
 
   // Route queued paths (images or PDF) from ToolHub / drag-and-drop
   useEffect(() => {
     if (queuedToolPaths.length === 0) return;
-    const imgPaths = queuedToolPaths.filter(isImagePath);
-    const pdfPaths = queuedToolPaths.filter((p) =>
-      p.toLowerCase().endsWith('.pdf')
-    );
+    const batch = [...queuedToolPaths];
+    const pwd = queuedToolPassword;
+    clearQueuedToolPaths();
+    const imgPaths = batch.filter(isImagePath);
+    const pdfPaths = batch.filter((p) => p.toLowerCase().endsWith('.pdf'));
     if (imgPaths.length > 0) {
       setMode('img2pdf');
       addImages(imgPaths);
     } else if (pdfPaths.length > 0) {
       setMode('pdf2img');
-      void loadPdfSource(pdfPaths[0], queuedToolPassword);
+      void loadPdfSource(pdfPaths[0], pwd);
     }
-  }, [queuedToolPaths, queuedToolPassword, addImages, loadPdfSource]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [queuedToolSeq]);
 
   // Listen to export progress
   useEffect(() => {
@@ -893,7 +913,11 @@ export function ImagesPdfTool() {
         </div>
       )}
 
-      {mode === 'pdf2img' && pdfDoc && !pdfDoc.needsPassword && (
+      {mode === 'pdf2img' &&
+        pdfDoc &&
+        !pdfDoc.needsPassword &&
+        !pdfDoc.errorMessage &&
+        pdfDoc.pages.length > 0 && (
         <div className="sticky bottom-0 z-20 border-t border-slate-200 dark:border-zinc-800 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-xs">
           <div className="max-w-5xl mx-auto px-6 py-3 flex items-center justify-between gap-3">
             <span className="text-xs text-slate-500 dark:text-zinc-400">

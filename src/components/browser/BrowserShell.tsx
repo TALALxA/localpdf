@@ -180,6 +180,7 @@ export function BrowserShell() {
   const [previewPath, setPreviewPath] = useState<string | null>(null);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const lastSelectIdxRef = useRef<number | null>(null);
+  const loadSeqRef = useRef(0);
 
   // Inline dialogs & confirmation modals
   const [creatingSubfolder, setCreatingSubfolder] = useState(false);
@@ -211,6 +212,7 @@ export function BrowserShell() {
   }, [activeView]);
 
   const loadContents = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setActionError(null);
     if (activeView === 'search') {
       const q = searchQuery.trim();
@@ -221,11 +223,15 @@ export function BrowserShell() {
       setLoading(true);
       try {
         const hits = await searchLibrary(q);
+        if (seq !== loadSeqRef.current) return;
         setSearchHits(hits);
       } catch (err) {
+        if (seq !== loadSeqRef.current) return;
         setActionError(String(err));
       } finally {
-        setLoading(false);
+        if (seq === loadSeqRef.current) {
+          setLoading(false);
+        }
       }
       return;
     }
@@ -234,22 +240,30 @@ export function BrowserShell() {
     try {
       if (activeView === 'folder' && selectedFolder) {
         const res = await browseFolder(selectedFolder);
+        if (seq !== loadSeqRef.current) return;
         setSubfolders(res.subfolders);
         setParentPath(res.parentPath);
         setFiles(res.files);
       } else if (activeView === 'recents') {
+        const list = await listRecentPdfs();
+        if (seq !== loadSeqRef.current) return;
         setSubfolders([]);
         setParentPath(null);
-        setFiles(await listRecentPdfs());
+        setFiles(list);
       } else if (activeView === 'favorites') {
+        const list = await listFavoritePdfs();
+        if (seq !== loadSeqRef.current) return;
         setSubfolders([]);
         setParentPath(null);
-        setFiles(await listFavoritePdfs());
+        setFiles(list);
       }
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setActionError(String(err));
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [activeView, selectedFolder, searchQuery]);
 
@@ -489,7 +503,13 @@ export function BrowserShell() {
   // Keyboard navigation across file list (Arrows, Enter, F2, Delete, Escape, Ctrl+A)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (pendingRecycleTargets || confirmClearRecentsOpen) return;
+      if (
+        pendingRecycleTargets ||
+        confirmClearRecentsOpen ||
+        document.querySelector('[role="dialog"][aria-modal="true"]')
+      ) {
+        return;
+      }
 
       const target = e.target as HTMLElement | null;
       const inEditable =
@@ -521,7 +541,8 @@ export function BrowserShell() {
 
       if (
         (e.ctrlKey || e.metaKey) &&
-        e.key.toLowerCase() === 'a' &&
+        !e.altKey &&
+        (e.code === 'KeyA' || e.key.toLowerCase() === 'a') &&
         activeView !== 'search' &&
         sortedFiles.length > 0
       ) {
@@ -551,7 +572,17 @@ export function BrowserShell() {
         // Avoid hijacking Enter when a specific button has focus
         if (target && target.tagName === 'BUTTON') return;
         e.preventDefault();
-        void openPdfInViewer(previewFile.path);
+        if (activeView === 'search') {
+          const hit = filteredSearchHits.find(
+            (h) => h.file.path === previewFile.path
+          );
+          void openPdfInViewer(previewFile.path, {
+            initialPage: hit?.matchedPage ? hit.matchedPage - 1 : 0,
+            initialSearch: searchQuery.trim(),
+          });
+        } else {
+          void openPdfInViewer(previewFile.path);
+        }
         return;
       }
 
@@ -591,6 +622,8 @@ export function BrowserShell() {
     renamingTarget,
     selectedPaths,
     activeView,
+    filteredSearchHits,
+    searchQuery,
     sortedFiles,
     displayedFiles,
     previewPath,

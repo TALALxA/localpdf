@@ -99,6 +99,7 @@ export function App() {
   // Global navigation shortcuts: Ctrl+B (Sidebar), Ctrl+1..4 (Views), Alt+Left (Back)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       const target = e.target as HTMLElement | null;
       const inEditable =
         target &&
@@ -109,7 +110,7 @@ export function App() {
 
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
         const key = e.key.toLowerCase();
-        if (key === 'b' && !inEditable) {
+        if ((e.code === 'KeyB' || key === 'b') && !inEditable) {
           e.preventDefault();
           useAppStore.getState().toggleSidebar();
           return;

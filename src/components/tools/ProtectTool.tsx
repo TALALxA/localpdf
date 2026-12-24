@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Eye,
@@ -35,6 +35,9 @@ export function ProtectTool() {
   const navigate = useAppStore((s) => s.navigate);
   const queuedToolPaths = useAppStore((s) => s.queuedToolPaths);
   const queuedToolPassword = useAppStore((s) => s.queuedToolPassword);
+  const queuedToolSeq = useAppStore((s) => s.queuedToolSeq);
+  const clearQueuedToolPaths = useAppStore((s) => s.clearQueuedToolPaths);
+  const loadSeqRef = useRef(0);
 
   const [mode, setMode] = useState<'protect' | 'unlock'>('protect');
   const [doc, setDoc] = useState<PdfDocumentInfo | null>(null);
@@ -50,15 +53,25 @@ export function ProtectTool() {
 
   const loadSource = useCallback(
     async (path: string, initialPwd?: string, preserveOutcome = false) => {
+      const seq = ++loadSeqRef.current;
       if (!preserveOutcome) {
         setOutcome(null);
       }
       setError(null);
-      const info = await getPdfDocumentInfo(path, initialPwd, false);
-      setDoc(info);
-      setExistingPassword(initialPwd ?? '');
-      setUserPassword('');
-      setConfirmPassword('');
+      try {
+        const info = await getPdfDocumentInfo(path, initialPwd, false);
+        if (seq !== loadSeqRef.current) return;
+        setDoc(info);
+        setExistingPassword(initialPwd ?? '');
+        setUserPassword('');
+        setConfirmPassword('');
+        if (info.errorMessage && !info.needsPassword) {
+          setError(normalizeSaveError(info.errorMessage));
+        }
+      } catch (err) {
+        if (seq !== loadSeqRef.current) return;
+        setError(normalizeSaveError(err));
+      }
     },
     []
   );
@@ -68,9 +81,13 @@ export function ProtectTool() {
       queuedToolPaths.length > 0 &&
       queuedToolPaths[0].toLowerCase().endsWith('.pdf')
     ) {
-      void loadSource(queuedToolPaths[0], queuedToolPassword);
+      const target = queuedToolPaths[0];
+      const pwd = queuedToolPassword;
+      clearQueuedToolPaths();
+      void loadSource(target, pwd);
     }
-  }, [queuedToolPaths, queuedToolPassword, loadSource]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [queuedToolSeq]);
 
   const handlePickPdf = async () => {
     const picked = await pickPdfFiles(false);
@@ -81,12 +98,14 @@ export function ProtectTool() {
 
   const canProtect =
     doc !== null &&
+    !doc.errorMessage &&
     !doc.isEncrypted &&
     userPassword.length > 0 &&
     userPassword === confirmPassword;
 
   const canUnlock =
     doc !== null &&
+    !doc.errorMessage &&
     doc.isEncrypted &&
     (!doc.needsPassword || existingPassword.length > 0);
 

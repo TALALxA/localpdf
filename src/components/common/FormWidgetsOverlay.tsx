@@ -1,6 +1,6 @@
 import type { PdfFormFieldInfo } from '../../lib/types';
 
-export interface FormFieldValueState {
+interface FormFieldValueState {
   textValue: string;
   checked: boolean;
 }

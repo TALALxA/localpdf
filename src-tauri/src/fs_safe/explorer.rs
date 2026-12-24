@@ -70,8 +70,10 @@ pub fn list_folder_contents(
             let norm_p = normalize_path_str(&p);
             let key = norm_p.to_ascii_lowercase();
             let (file_size, mtime_secs) = file_size_and_mtime(&p);
-            if let Some(existing) = by_lower_path.remove(&key) {
+            if let Some(mut existing) = by_lower_path.remove(&key) {
                 if existing.file_size != file_size || existing.mtime_secs != mtime_secs {
+                    existing.file_size = file_size;
+                    existing.mtime_secs = mtime_secs;
                     if let Some(idx) = indexer {
                         idx.enqueue_file(p);
                     }
@@ -191,7 +193,8 @@ pub fn rename_entry(path: &Path, new_name: &str, db: &LibraryDb) -> Result<Strin
 
     let target = parent.join(&clean_name);
     let old_norm = normalize_path_str(path);
-    let same_case_insensitive = old_norm.eq_ignore_ascii_case(&target.to_string_lossy());
+    let target_norm = normalize_path_str(&target);
+    let same_case_insensitive = old_norm.eq_ignore_ascii_case(&target_norm);
 
     if !same_case_insensitive && target.exists() {
         return Err(format!("'{clean_name}' already exists in this folder."));
@@ -206,11 +209,11 @@ pub fn rename_entry(path: &Path, new_name: &str, db: &LibraryDb) -> Result<Strin
     if was_file {
         let _ = db.update_path_after_rename_or_move(&old_norm, &target);
     } else {
-        // Subfolder renamed: prune old prefix; next browse/watch re-indexes new prefix cleanly
-        let _ = db.remove_by_path_prefix(&old_norm);
+        // Subfolder renamed: rewrite indexed child paths in-place so Favorites & Recents survive
+        let _ = db.update_paths_after_folder_rename(&old_norm, &target);
     }
 
-    Ok(normalize_path_str(&target))
+    Ok(target_norm)
 }
 
 pub fn move_pdfs_to_folder(

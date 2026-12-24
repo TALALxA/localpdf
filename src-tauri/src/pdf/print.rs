@@ -78,7 +78,6 @@ where
     use pdfium_render::prelude::*;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use std::ptr;
     use windows_sys::Win32::Foundation::{GlobalFree, HWND};
     use windows_sys::Win32::Graphics::Gdi::{
         DeleteDC, GetDeviceCaps, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
@@ -329,7 +328,6 @@ where
 
     let end_res = unsafe { EndDoc(handles.hdc) };
     handles.doc_started = false;
-    let _ = ptr::null::<u8>(); // silence unused warning if refactored
     if end_res <= 0 {
         return Err("Failed to finalize print job.".to_string());
     }

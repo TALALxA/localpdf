@@ -363,7 +363,12 @@ export function EditToolbar({
         {docInfo && !docInfo.isEncrypted && (
           <button
             type="button"
-            disabled={saving || !docInfo || docInfo.needsPassword}
+            disabled={
+              saving ||
+              !docInfo ||
+              docInfo.needsPassword ||
+              Boolean(docInfo.errorMessage)
+            }
             onClick={onConfirmReplace}
             className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 disabled:opacity-40"
             title="Safely replace original PDF (moves old version to Windows Recycle Bin)"
@@ -383,7 +388,12 @@ export function EditToolbar({
 
         <button
           type="button"
-          disabled={saving || !docInfo || docInfo.needsPassword}
+          disabled={
+            saving ||
+            !docInfo ||
+            docInfo.needsPassword ||
+            Boolean(docInfo.errorMessage)
+          }
           onClick={onSaveAsCopy}
           className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white disabled:opacity-40 transition-colors"
         >

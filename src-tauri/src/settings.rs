@@ -26,8 +26,6 @@ pub struct AppSettings {
     pub theme: ThemePreference,
     #[serde(default)]
     pub linked_folders: Vec<String>,
-    #[serde(default)]
-    pub default_save_dir: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -35,7 +33,6 @@ impl Default for AppSettings {
         Self {
             theme: ThemePreference::System,
             linked_folders: Vec::new(),
-            default_save_dir: None,
         }
     }
 }
@@ -43,6 +40,7 @@ impl Default for AppSettings {
 #[derive(Debug, Clone)]
 pub struct ResolvedDataDir {
     pub path: PathBuf,
+    #[cfg(test)]
     pub is_portable: bool,
 }
 
@@ -53,6 +51,7 @@ pub fn resolve_data_dir_from_exe(exe_dir: Option<&Path>) -> ResolvedDataDir {
         if dir.join("portable.marker").is_file() {
             return ResolvedDataDir {
                 path: dir.join("data"),
+                #[cfg(test)]
                 is_portable: true,
             };
         }
@@ -65,6 +64,7 @@ pub fn resolve_data_dir_from_exe(exe_dir: Option<&Path>) -> ResolvedDataDir {
 
     ResolvedDataDir {
         path: base.join("LocalPDF"),
+        #[cfg(test)]
         is_portable: false,
     }
 }

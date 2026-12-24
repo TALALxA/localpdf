@@ -6,7 +6,7 @@ import type {
   EditorSnapshot,
 } from './types';
 
-export interface NormBounds {
+interface NormBounds {
   left: number;
   top: number;
   right: number;
@@ -32,7 +32,7 @@ export function getFontCss(fontFamily: string): string {
   }
 }
 
-export function getAnnotationBounds(ann: AnnotationItem): NormBounds {
+function getAnnotationBounds(ann: AnnotationItem): NormBounds {
   if (ann.kind === 'textMarkup') {
     return {
       left: ann.left,
@@ -53,7 +53,7 @@ export function getAnnotationBounds(ann: AnnotationItem): NormBounds {
   return { left: b.minX, top: b.minY, right: b.maxX, bottom: b.maxY };
 }
 
-export function rectsIntersect(a: NormBounds, b: NormBounds): boolean {
+function rectsIntersect(a: NormBounds, b: NormBounds): boolean {
   return (
     a.left <= b.right &&
     a.right >= b.left &&

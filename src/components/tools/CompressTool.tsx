@@ -100,29 +100,28 @@ function SideBySideCompareModal({
     let cancelled = false;
     setLoading(true);
 
-    Promise.all([
+    Promise.allSettled([
       renderPdfPageBlobUrl(file.path, pageIdx, zoomPx, file.password),
       renderCompressedPreviewBlobUrl(analysis.previewId, pageIdx, zoomPx),
-    ])
-      .then(([oUrl, cUrl]) => {
-        if (cancelled) {
-          URL.revokeObjectURL(oUrl);
-          URL.revokeObjectURL(cUrl);
-          return;
-        }
-        const prevO = origUrlRef.current;
-        const prevC = compUrlRef.current;
-        origUrlRef.current = oUrl;
-        compUrlRef.current = cUrl;
-        setOrigUrl(oUrl);
-        setCompUrl(cUrl);
-        if (prevO && prevO !== oUrl) URL.revokeObjectURL(prevO);
-        if (prevC && prevC !== cUrl) URL.revokeObjectURL(prevC);
-        setLoading(false);
-      })
-      .catch(() => {
+    ]).then(([origRes, compRes]) => {
+      const oUrl = origRes.status === 'fulfilled' ? origRes.value : null;
+      const cUrl = compRes.status === 'fulfilled' ? compRes.value : null;
+      if (cancelled || !oUrl || !cUrl) {
+        if (oUrl) URL.revokeObjectURL(oUrl);
+        if (cUrl) URL.revokeObjectURL(cUrl);
         if (!cancelled) setLoading(false);
-      });
+        return;
+      }
+      const prevO = origUrlRef.current;
+      const prevC = compUrlRef.current;
+      origUrlRef.current = oUrl;
+      compUrlRef.current = cUrl;
+      setOrigUrl(oUrl);
+      setCompUrl(cUrl);
+      if (prevO && prevO !== oUrl) URL.revokeObjectURL(prevO);
+      if (prevC && prevC !== cUrl) URL.revokeObjectURL(prevC);
+      setLoading(false);
+    });
 
     return () => {
       cancelled = true;
@@ -299,6 +298,8 @@ function SideBySideCompareModal({
 export function CompressTool() {
   const queuedToolPaths = useAppStore((s) => s.queuedToolPaths);
   const queuedToolPassword = useAppStore((s) => s.queuedToolPassword);
+  const queuedToolSeq = useAppStore((s) => s.queuedToolSeq);
+  const clearQueuedToolPaths = useAppStore((s) => s.clearQueuedToolPaths);
   const navigate = useAppStore((s) => s.navigate);
   const openTool = useAppStore((s) => s.openTool);
 
@@ -388,12 +389,17 @@ export function CompressTool() {
       }
       loadedPathsRef.current.add(key);
       const pwd = i === 0 ? initialPassword : undefined;
-      const info = await getPdfDocumentInfo(p, pwd, false);
-      added.push({
-        path: p,
-        info,
-        password: info.needsPassword ? undefined : pwd,
-      });
+      try {
+        const info = await getPdfDocumentInfo(p, pwd, false);
+        added.push({
+          path: p,
+          info,
+          password: info.needsPassword ? undefined : pwd,
+        });
+      } catch (err) {
+        loadedPathsRef.current.delete(key);
+        setSaveError(normalizeSaveError(err));
+      }
     }
     if (skippedNames.length === 1) {
       showNotice(`"${skippedNames[0]}" is already in the list.`);
@@ -411,10 +417,13 @@ export function CompressTool() {
 
   useEffect(() => {
     if (queuedToolPaths.length > 0) {
-      void appendPaths(queuedToolPaths, queuedToolPassword);
+      const batch = [...queuedToolPaths];
+      const pwd = queuedToolPassword;
+      clearQueuedToolPaths();
+      void appendPaths(batch, pwd);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queuedToolPaths]);
+  }, [queuedToolSeq]);
 
   const activeMode: CompressionMode = useMemo(() => {
     if (presetTab === 'highQuality') return { kind: 'highQuality' };
@@ -994,7 +1003,7 @@ export function CompressTool() {
                       analysis.pageCount > 1 && (
                         <button
                           type="button"
-                          onClick={() => openTool('split', [f.path])}
+                          onClick={() => openTool('split', [f.path], f.password)}
                           className="mt-2 inline-flex items-center gap-1 text-[11px] font-medium text-rose-600 dark:text-rose-400 hover:underline"
                         >
                           <Scissors className="w-3 h-3" />

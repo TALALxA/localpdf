@@ -46,7 +46,6 @@ function isTauriRuntime(): boolean {
 const DEFAULT_BROWSER_SETTINGS: AppSettings = {
   theme: 'system',
   linkedFolders: [],
-  defaultSaveDir: null,
 };
 
 export async function getAppSettings(): Promise<AppSettings> {

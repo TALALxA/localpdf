@@ -110,7 +110,7 @@ export const PdfTextLayer = memo(function PdfTextLayer({
             fontFamily: 'sans-serif',
             whiteSpace: 'pre',
             color: 'transparent',
-            transformOrigin: span.dir === 'rtl' ? 'right top' : 'left top',
+            transformOrigin: 'left top',
             transform: Math.abs(scaleX - 1) > 0.02 ? `scaleX(${scaleX})` : undefined,
           }}
           className="selection:bg-sky-500/35 selection:text-transparent"

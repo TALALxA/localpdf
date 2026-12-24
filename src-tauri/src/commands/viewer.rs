@@ -15,57 +15,17 @@ pub async fn get_pdf_document_info(
 ) -> Result<PdfDocumentInfo, String> {
     let engine = Arc::clone(&state.pdf_engine);
     let db = Arc::clone(&state.db);
-    let linked_folders = state.settings.get().linked_folders;
+    let indexer = Arc::clone(&state.indexer);
     let should_record = record_recent.unwrap_or(true);
 
     tauri::async_runtime::spawn_blocking(move || {
         let p = Path::new(&path);
         let info = engine.get_document_info(p, password);
         if should_record && !info.needs_password && info.error_message.is_none() {
-            let norm_p = crate::index::db::normalize_path_str(p);
-            let norm_lower = norm_p.to_ascii_lowercase();
-            let inside_linked = linked_folders.iter().any(|folder| {
-                let norm_f = crate::index::db::normalize_path_str(Path::new(folder))
-                    .to_ascii_lowercase();
-                if norm_lower == norm_f {
-                    return true;
-                }
-                let prefix = if norm_f.ends_with('\\') || norm_f.ends_with('/') {
-                    norm_f
-                } else {
-                    format!("{norm_f}\\")
-                };
-                norm_lower.starts_with(&prefix)
-            });
-
-            if inside_linked {
-                let _ = crate::index::watcher::index_single_pdf_if_needed(p, &db, &engine);
-            } else if let Ok(fp) = crate::index::db::compute_file_fingerprint(p) {
-                let (file_size, mtime_secs) = crate::index::db::file_size_and_mtime(p);
-                let parent_dir = p
-                    .parent()
-                    .map(crate::index::db::normalize_path_str)
-                    .unwrap_or_default();
-                let file_name = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| norm_p.clone());
-                let _ = db.upsert_indexed_pdf(crate::index::db::ExtractedPdfIndexData {
-                    path: norm_p,
-                    parent_dir,
-                    file_name,
-                    file_size,
-                    mtime_secs,
-                    fingerprint: fp,
-                    page_count: Some(info.pages.len() as u32),
-                    title: info.title.clone(),
-                    author: info.author.clone(),
-                    is_encrypted: info.is_encrypted,
-                    is_valid: true,
-                    page_texts: Vec::new(),
-                });
-            }
+            // Record in Recents immediately (inserting a filename-searchable row if new) and
+            // enqueue full-text indexing on the background indexer so Viewer open never stalls.
             let _ = db.record_opened(p);
+            indexer.enqueue_file(p.to_path_buf());
         }
         info
     })

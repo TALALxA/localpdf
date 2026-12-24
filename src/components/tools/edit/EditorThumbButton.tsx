@@ -4,6 +4,7 @@ export function EditorThumbButton({
   docPath,
   password,
   pageIndex,
+  reloadKey,
   active,
   editBadgeCount,
   onClick,
@@ -11,6 +12,7 @@ export function EditorThumbButton({
   docPath: string;
   password?: string;
   pageIndex: number;
+  reloadKey?: number;
   active: boolean;
   editBadgeCount: number;
   onClick: () => void;
@@ -29,6 +31,7 @@ export function EditorThumbButton({
         docPath={docPath}
         password={password}
         pageIndex={pageIndex}
+        reloadKey={reloadKey}
         targetWidthPx={160}
         eager={pageIndex < 8}
         alt={`Page ${pageIndex + 1}`}

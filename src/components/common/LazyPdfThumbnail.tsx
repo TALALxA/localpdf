@@ -60,6 +60,11 @@ export function LazyPdfThumbnail({
   useEffect(() => {
     if (!nearViewport) return;
     let cancelled = false;
+    if (activeUrlRef.current) {
+      URL.revokeObjectURL(activeUrlRef.current);
+      activeUrlRef.current = null;
+    }
+    setBlobUrl(null);
 
     renderPdfPageBlobUrl(
       docPath,

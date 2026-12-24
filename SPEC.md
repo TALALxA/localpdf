@@ -97,8 +97,8 @@ flowchart TD
 ## 3. Functional Specification
 
 ### 3.1 Local Indexing & Search
-- Linking a folder indexes `.pdf` metadata (`path`, `size`, `mtime`, header/footer fingerprint, `page_count`, `title`, `author`, `is_encrypted`, `is_favorite`, `last_opened_at`) and per-page plain text in an SQLite FTS5 virtual table (`unicode61 remove_diacritics 2`).
-- Live filesystem events (`notify`) re-index modified files, prune deleted entries, and match fingerprints on renames/moves so `Favorites` and `Recents` stay linked.
+- Linking a folder indexes `.pdf` metadata (`path`, `size`, `mtime`, header/footer fingerprint, `page_count`, `title`, `author`, `is_encrypted`, `has_text_layer`, `is_favorite`, `last_opened_at`) and per-page text in an SQLite FTS5 virtual table (`unicode61 remove_diacritics 2`) alongside a normalized search column (`body_norm`) that folds Arabic Presentation Forms/Lam-Alef ligatures, strips harakat/tatweel, unifies `أ/إ/آ→ا`, `ة→ه`, `ى→ي`, and `٠-٩→0-9`, and supports substring and visual-RTL fallback matching. Opened PDFs in **Recents** and starred **Favorites** outside linked folders are indexed asynchronously so `Ctrl+K` search covers them without delaying Viewer load.
+- Live filesystem events (`notify`) re-index modified files, prune deleted or untracked entries after unlinking folders or clearing history, and preserve `Favorites` and `Recents` across file moves and subfolder renames.
 - **Safe History & Folder Actions:** Removing or clearing entries from **Recents** only clears history without touching files on disk, and **Favorites** only toggles star state; Recycle Bin deletion is restricted to real **Folders**.
 - **Privacy Rule for Encrypted PDFs:** Password-protected PDFs are indexed by filename and file size only (`is_encrypted = true`). Decrypted body text, page thumbnails, and crash-recovery drafts are never written to disk.
 
@@ -124,7 +124,7 @@ flowchart TD
 
 ### 3.6 Viewer Tabs, Text Selection & Native Windows Print
 - **Multi-PDF Viewer Tabs:** Open multiple PDFs concurrently (`Ctrl+Tab` / `Ctrl+Shift+Tab`, `Ctrl+W`, `Ctrl+O`, middle-click close) with deduplication by path, per-tab isolated scroll/zoom/spread/rotation/dark-reading/search/form state, an **Open Tabs** jump button in the Sidebar when navigating away, per-tab unsaved-form close guards, and immediate eviction of inactive tab bitmaps to bound RAM.
-- **Text Selection & Copy (`Ctrl+C`):** Extracts positioned text spans via PDFium (`page.text().segments()`) and renders a transparent selectable HTML text layer aligned inside each rotated/zoomed page slot.
+- **Text Selection & Copy (`Ctrl+C`) and Arabic-Aware In-Document Search (`Ctrl+F`):** Extracts positioned text spans via PDFium (`page.text().segments()`) for a transparent selectable HTML text layer aligned inside each rotated/zoomed page slot. Suppresses WebView2's native browser find bar globally and runs normalized full-document search (folding Arabic Presentation Forms, harakat, letter variants, Arabic-Indic digits, and visual-RTL glyph order) while merging per-character boxes into smooth per-line highlight rectangles; search inputs use `dir="auto"` for natural LTR/RTL drag selection and keyboard shortcuts match by physical key (`e.code`) for English and Arabic layouts.
 - **Native Windows Print (`Ctrl+P`):** Invokes the native Windows `PrintDlgW` dialog parented to the app window and spools pages asynchronously via PDFium-to-GDI `StretchDIBits` with auto-orientation matching and live progress events, keeping password-unlocked PDFs strictly in memory.
 
 ### 3.7 Images & PDF, Protect & Unlock, and Metadata & Privacy
@@ -149,7 +149,7 @@ By default, runtime state lives under `%LOCALAPPDATA%\LocalPDF\` (or `.\data\` b
 
 ```text
 LocalPDF/
-├── settings.json    # Theme preference, linked folder paths, default save directory
+├── settings.json    # Theme preference and linked folder paths
 ├── index.db         # SQLite metadata, favorites, recents, and FTS5 full-text index
 ├── signatures/      # Locally saved transparent PNG signatures
 └── recovery/        # Ephemeral crash-recovery edit drafts (cleared on save/discard)

@@ -10,6 +10,7 @@ use aes::cipher::block_padding::{NoPadding, Pkcs7};
 use aes::cipher::{BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit};
 use aes::{Aes128, Aes256};
 use lopdf::{dictionary, Document as LoDocument, Object, StringFormat};
+use pdfium_render::prelude::PdfDocumentMetadataTagType;
 use serde::Deserialize;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::fs;
@@ -265,9 +266,60 @@ pub fn decrypt_pdf_to_unencrypted_bytes(
             .copy_pages_from_document(&src_doc, &range, 0)
             .map_err(|e| friendly_pdfium_error(&e))?;
 
-        let bytes = dst_doc
+        // Snapshot source `/Info` metadata before saving so unlock/inspect/re-protect never
+        // drops document details or leaks default `PDFium` branding.
+        let tag_map: &[(PdfDocumentMetadataTagType, &[u8])] = &[
+            (PdfDocumentMetadataTagType::Title, b"Title"),
+            (PdfDocumentMetadataTagType::Author, b"Author"),
+            (PdfDocumentMetadataTagType::Subject, b"Subject"),
+            (PdfDocumentMetadataTagType::Keywords, b"Keywords"),
+            (PdfDocumentMetadataTagType::Creator, b"Creator"),
+            (PdfDocumentMetadataTagType::Producer, b"Producer"),
+            (PdfDocumentMetadataTagType::CreationDate, b"CreationDate"),
+            (PdfDocumentMetadataTagType::ModificationDate, b"ModDate"),
+        ];
+        let mut preserved_tags: Vec<(&[u8], String)> = Vec::new();
+        for &(tag_type, key) in tag_map {
+            if let Some(tag) = src_doc.metadata().get(tag_type) {
+                let val = tag.value().trim().to_string();
+                if !val.is_empty() {
+                    preserved_tags.push((key, val));
+                }
+            }
+        }
+
+        let mut bytes = dst_doc
             .save_to_bytes()
             .map_err(|e| friendly_pdfium_error(&e))?;
+
+        if let Ok(mut lo_doc) = LoDocument::load_mem(&bytes) {
+            let mut info_dict = lopdf::Dictionary::new();
+            for (key, val) in preserved_tags {
+                let obj = if val.is_ascii() {
+                    Object::String(val.into_bytes(), StringFormat::Literal)
+                } else {
+                    let mut utf16 = Vec::with_capacity(2 + val.len() * 2);
+                    utf16.extend_from_slice(&[0xFE, 0xFF]);
+                    for unit in val.encode_utf16() {
+                        utf16.extend_from_slice(&unit.to_be_bytes());
+                    }
+                    Object::String(utf16, StringFormat::Hexadecimal)
+                };
+                info_dict.set(key, obj);
+            }
+            if info_dict.is_empty() {
+                lo_doc.trailer.remove(b"Info");
+            } else {
+                let info_id = lo_doc.add_object(Object::Dictionary(info_dict));
+                lo_doc.trailer.set("Info", Object::Reference(info_id));
+            }
+            normalize_lopdf_for_save(&mut lo_doc);
+            let mut patched = Vec::with_capacity(bytes.len());
+            if lo_doc.save_to(&mut patched).is_ok() {
+                bytes = patched;
+            }
+        }
+
         Ok((bytes, page_count))
     })
 }
@@ -318,6 +370,7 @@ pub fn execute_protect_pdf(
     };
 
     let page_count = doc.get_pages().len() as u32;
+    crate::pdf::common::replace_pdfium_info_branding(&mut doc);
     encrypt_lopdf_aes256(&mut doc, &user_pw).map_err(SafeSaveError::io_error)?;
 
     let mut out_bytes = Vec::new();

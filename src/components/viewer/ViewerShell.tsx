@@ -455,10 +455,12 @@ function ViewerDocumentPane({ tab }: { tab: ViewerTabSession }) {
   const viewerPasswordMemory = tab.passwordMemory;
   const viewerInitialPage = tab.initialPage;
   const viewerInitialSearch = tab.initialSearch;
+  const viewerJumpNonce = tab.jumpNonce;
   const previousView = useAppStore((s) => s.preViewerView);
   const navigate = useAppStore((s) => s.navigate);
   const openTool = useAppStore((s) => s.openTool);
   const openPdfInViewer = useAppStore((s) => s.openPdfInViewer);
+  const consumeViewerTabJump = useAppStore((s) => s.consumeViewerTabJump);
   const bumpLibraryRefresh = useAppStore((s) => s.bumpLibraryRefresh);
   const updateViewerTabViewState = useAppStore(
     (s) => s.updateViewerTabViewState
@@ -466,6 +468,8 @@ function ViewerDocumentPane({ tab }: { tab: ViewerTabSession }) {
   const updateViewerTabFormDraft = useAppStore(
     (s) => s.updateViewerTabFormDraft
   );
+  const tabFormDraftRef = useRef(tab.formDraft);
+  tabFormDraftRef.current = tab.formDraft;
 
   const [passwordInput, setPasswordInput] = useState('');
   const [printing, setPrinting] = useState(false);
@@ -571,6 +575,7 @@ function ViewerDocumentPane({ tab }: { tab: ViewerTabSession }) {
   useEffect(() => {
     if (
       restoredScrollRef.current ||
+      viewerJumpNonce > 0 ||
       !viewerDoc ||
       viewerDoc.needsPassword ||
       viewerDoc.pages.length === 0
@@ -585,7 +590,7 @@ function ViewerDocumentPane({ tab }: { tab: ViewerTabSession }) {
         }
       });
     }
-  }, [viewerDoc, tab.viewState.scrollTop]);
+  }, [viewerDoc, viewerJumpNonce, tab.viewState.scrollTop]);
 
   // Listen for print progress updates while printing is active
   useEffect(() => {
@@ -725,39 +730,46 @@ function ViewerDocumentPane({ tab }: { tab: ViewerTabSession }) {
     return () => ro.disconnect();
   }, [drawerOpen, viewerDoc?.path]);
 
-  // Apply explicit initial page & initial search jumps (e.g. from Library Search)
-  const appliedJumpRef = useRef<string>('');
+  // Apply explicit initial page & initial search jumps (e.g. from Library Search) once,
+  // then clear them from the tab so subsequent tab switches never clobber user scroll position.
+  const appliedJumpNonceRef = useRef<number>(0);
   useEffect(() => {
-    if (!viewerDoc || viewerDoc.needsPassword || viewerDoc.pages.length === 0) {
+    if (
+      viewerJumpNonce <= 0 ||
+      appliedJumpNonceRef.current === viewerJumpNonce ||
+      !viewerDoc ||
+      viewerDoc.needsPassword ||
+      viewerDoc.pages.length === 0
+    ) {
       return;
     }
-    const jumpKey = `${viewerDoc.path}|${viewerInitialPage}|${viewerInitialSearch}`;
-    if (appliedJumpRef.current === jumpKey) return;
-    appliedJumpRef.current = jumpKey;
+    appliedJumpNonceRef.current = viewerJumpNonce;
 
     if (viewerInitialSearch.trim()) {
       setFindOpen(true);
       setFindQuery(viewerInitialSearch.trim());
     }
 
-    if (viewerInitialPage > 0) {
-      const target = Math.min(
-        viewerDoc.pages.length - 1,
-        Math.max(0, viewerInitialPage)
-      );
-      setCurrentPage(target);
-      setPageInputText(String(target + 1));
-      requestAnimationFrame(() => {
-        scrollToPage(target);
-      });
-    }
+    const target = Math.min(
+      viewerDoc.pages.length - 1,
+      Math.max(0, viewerInitialPage)
+    );
+    setCurrentPage(target);
+    setPageInputText(String(target + 1));
+    requestAnimationFrame(() => {
+      scrollToPage(target);
+    });
+    consumeViewerTabJump(tab.id);
   }, [
+    tab.id,
     viewerDoc?.path,
     viewerDoc?.needsPassword,
     viewerDoc?.pages.length,
     viewerInitialPage,
     viewerInitialSearch,
+    viewerJumpNonce,
     scrollToPage,
+    consumeViewerTabJump,
   ]);
 
   // Inspect interactive form fields when opening a document (unless already cached in tab.formDraft)
@@ -769,7 +781,7 @@ function ViewerDocumentPane({ tab }: { tab: ViewerTabSession }) {
       setFormValues({});
       return;
     }
-    if (tab.formDraft && tab.formDraft.fields.length > 0) {
+    if (tabFormDraftRef.current && tabFormDraftRef.current.fields.length > 0) {
       return;
     }
     let cancelled = false;
@@ -799,7 +811,6 @@ function ViewerDocumentPane({ tab }: { tab: ViewerTabSession }) {
     viewerDoc?.needsPassword,
     viewerDoc?.errorMessage,
     viewerPasswordMemory,
-    tab.formDraft,
   ]);
 
   const handleUpdateViewerFormField = useCallback(
@@ -958,6 +969,7 @@ function ViewerDocumentPane({ tab }: { tab: ViewerTabSession }) {
   // Keyboard shortcuts inside Viewer: navigation, zoom, search (Ctrl+F / F3 / Shift+F3)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       const target = e.target as HTMLElement | null;
       const inEditable =
         target &&
@@ -966,13 +978,13 @@ function ViewerDocumentPane({ tab }: { tab: ViewerTabSession }) {
           target.tagName === 'SELECT' ||
           target.isContentEditable);
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p') {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.code === 'KeyP' || e.key.toLowerCase() === 'p')) {
         e.preventDefault();
         void handlePrint();
         return;
       }
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.code === 'KeyF' || e.key.toLowerCase() === 'f')) {
         e.preventDefault();
         setFindOpen(true);
         requestAnimationFrame(() => {
@@ -1002,7 +1014,7 @@ function ViewerDocumentPane({ tab }: { tab: ViewerTabSession }) {
         return;
       }
 
-      if (e.ctrlKey || e.metaKey) {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
         if (e.key === '+' || e.key === '=') {
           e.preventDefault();
           adjustZoom(0.15);
@@ -1492,13 +1504,19 @@ function ViewerDocumentPane({ tab }: { tab: ViewerTabSession }) {
                 aria-label="Current page number"
                 value={pageInputText}
                 onChange={(e) => setPageInputText(e.target.value)}
+                onBlur={() => setPageInputText(String(currentPage + 1))}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
                     const parsed = parseInt(pageInputText, 10);
                     if (!Number.isNaN(parsed)) {
-                      scrollToPage(
-                        Math.min(totalPages - 1, Math.max(0, parsed - 1))
+                      const target = Math.min(
+                        totalPages - 1,
+                        Math.max(0, parsed - 1)
                       );
+                      scrollToPage(target);
+                      setPageInputText(String(target + 1));
+                    } else {
+                      setPageInputText(String(currentPage + 1));
                     }
                   }
                 }}
@@ -1709,11 +1727,12 @@ function ViewerDocumentPane({ tab }: { tab: ViewerTabSession }) {
 
       {/* Floating Ctrl+F Search Popover */}
       {findOpen && !viewerDoc.needsPassword && (
-        <div className="absolute top-14 right-5 z-30 p-2 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 shadow-lg flex items-center gap-1">
+        <div className="absolute top-14 right-5 z-30 p-2 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 shadow-lg flex items-center gap-1 select-none">
           <Search className="w-3.5 h-3.5 text-slate-400 ml-1 shrink-0" />
           <input
             ref={findInputRef}
             type="text"
+            dir="auto"
             aria-label="Find in PDF"
             value={findQuery}
             onChange={(e) => setFindQuery(e.target.value)}
@@ -1727,7 +1746,7 @@ function ViewerDocumentPane({ tab }: { tab: ViewerTabSession }) {
             }}
             placeholder="Find in PDF..."
             autoFocus
-            className="w-40 px-1.5 py-1 text-xs bg-transparent text-slate-900 dark:text-zinc-100 focus:outline-none"
+            className="w-40 px-1.5 py-1 text-xs bg-transparent text-slate-900 dark:text-zinc-100 select-text focus:outline-none"
           />
 
           <button
@@ -1891,6 +1910,7 @@ function ViewerDocumentPane({ tab }: { tab: ViewerTabSession }) {
               <div className="p-2 border-b border-slate-200 dark:border-zinc-800 space-y-1.5">
                 <input
                   type="text"
+                  dir="auto"
                   aria-label="Filter bookmarks"
                   value={bookmarkFilter}
                   onChange={(e) => setBookmarkFilter(e.target.value)}
@@ -2082,9 +2102,12 @@ export function ViewerShell() {
   const activeTab =
     viewerTabs.find((t) => t.id === activeViewerTabId) ?? viewerTabs[0] ?? null;
 
+  const openDialogBusyRef = useRef(false);
+
   // Multi-tab keyboard shortcuts: Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+W, Ctrl+O
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
       if (e.key === 'Tab' && viewerTabs.length > 1 && activeTab) {
         e.preventDefault();
@@ -2096,14 +2119,21 @@ export function ViewerShell() {
         return;
       }
       const lower = e.key.toLowerCase();
-      if (lower === 'w' && activeTab) {
+      if ((e.code === 'KeyW' || lower === 'w') && activeTab && !e.repeat) {
         e.preventDefault();
         closeViewerTab(activeTab.id);
         return;
       }
-      if (lower === 'o') {
+      if (
+        (e.code === 'KeyO' || lower === 'o') &&
+        !e.repeat &&
+        !openDialogBusyRef.current
+      ) {
         e.preventDefault();
-        void openNewViewerTabViaDialog();
+        openDialogBusyRef.current = true;
+        void openNewViewerTabViaDialog().finally(() => {
+          openDialogBusyRef.current = false;
+        });
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -2144,7 +2174,10 @@ export function ViewerShell() {
         onOpenNewTab={() => void openNewViewerTabViaDialog()}
       />
       <div className="flex-1 min-h-0 overflow-hidden">
-        <ViewerDocumentPane key={activeTab.id} tab={activeTab} />
+        <ViewerDocumentPane
+          key={`${activeTab.id}:${activeTab.reloadNonce}`}
+          tab={activeTab}
+        />
       </div>
     </div>
   );

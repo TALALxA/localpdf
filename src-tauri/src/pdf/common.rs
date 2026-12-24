@@ -78,6 +78,33 @@ pub fn replace_pdfium_info_branding(doc: &mut LoDocument) -> bool {
         _ => return false,
     };
 
+    // Inspect values (resolving indirect references cleanly before mutating)
+    let mut keys_to_replace: Vec<&'static [u8]> = Vec::new();
+    {
+        let dict_ref = match target_id {
+            Some(id) => doc.objects.get(&id).and_then(|o| o.as_dict().ok()),
+            None => doc.trailer.get(b"Info").ok().and_then(|o| o.as_dict().ok()),
+        };
+        let Some(info_dict) = dict_ref else {
+            return false;
+        };
+        for key in [b"Creator".as_slice(), b"Producer".as_slice()] {
+            if let Ok(val) = info_dict.get(key) {
+                let resolved = match val {
+                    Object::Reference(r) => doc.get_object(*r).ok(),
+                    other => Some(other),
+                };
+                if resolved.is_some_and(is_pdfium_branding_value) {
+                    keys_to_replace.push(key);
+                }
+            }
+        }
+    }
+
+    if keys_to_replace.is_empty() {
+        return false;
+    }
+
     let dict_opt = match target_id {
         Some(id) => doc.objects.get_mut(&id).and_then(|o| o.as_dict_mut().ok()),
         None => doc.trailer.get_mut(b"Info").ok().and_then(|o| o.as_dict_mut().ok()),
@@ -85,20 +112,13 @@ pub fn replace_pdfium_info_branding(doc: &mut LoDocument) -> bool {
     let Some(info_dict) = dict_opt else {
         return false;
     };
-
-    let mut changed = false;
-    for key in [b"Creator".as_slice(), b"Producer".as_slice()] {
-        if let Ok(val) = info_dict.get(key) {
-            if is_pdfium_branding_value(val) {
-                info_dict.set(
-                    key,
-                    Object::String(b"LocalPDF".to_vec(), StringFormat::Literal),
-                );
-                changed = true;
-            }
-        }
+    for key in keys_to_replace {
+        info_dict.set(
+            key,
+            Object::String(b"LocalPDF".to_vec(), StringFormat::Literal),
+        );
     }
-    changed
+    true
 }
 
 /// Rewrites `pdf_bytes` only when trailer `/Info` contains default `PDFium` `/Creator` or

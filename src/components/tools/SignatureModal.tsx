@@ -55,14 +55,19 @@ export function SignatureModal({
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     listSavedSignatures()
       .then((items) => {
+        if (cancelled) return;
         setSaved(items);
         if (items.length > 0) {
           setTab('saved');
         }
       })
       .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Ensure releasing the pointer outside the canvas or losing window focus always ends the stroke

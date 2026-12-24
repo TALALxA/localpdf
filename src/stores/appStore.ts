@@ -60,14 +60,15 @@ function defaultViewerTabViewState(
 }
 
 let tabIdCounter = 1;
+let jumpNonceCounter = 1;
 const tabOpenSeq = new Map<string, number>();
 
-export interface UnsavedWorkState {
+interface UnsavedWorkState {
   source: 'edit' | 'organize' | 'viewer';
   summary: string;
 }
 
-export interface PendingUnsavedAction {
+interface PendingUnsavedAction {
   confirmLabel: string;
   run: () => void;
 }
@@ -92,15 +93,10 @@ interface AppState {
   // Multi-PDF Viewer tab state (passwords stay strictly in memory & wipe on tab close)
   viewerTabs: ViewerTabSession[];
   activeViewerTabId: string | null;
-  // Derived convenience pointers synced with the active tab for backward compatibility
-  viewerDoc: PdfDocumentInfo | null;
-  viewerLoading: boolean;
-  viewerPasswordMemory: string | undefined;
-  viewerInitialPage: number;
-  viewerInitialSearch: string;
 
   queuedToolPaths: string[];
   queuedToolPassword: string | undefined;
+  queuedToolSeq: number;
   isDraggingFiles: boolean;
 
   initialize: () => Promise<void>;
@@ -114,14 +110,21 @@ interface AppState {
   cancelPendingUnsavedAction: () => void;
   navigate: (view: NavView, folder?: string | null) => void;
   openTool: (tool: ToolId, paths?: string[], password?: string) => void;
+  clearQueuedToolPaths: () => void;
   setSearchQuery: (q: string) => void;
   bumpLibraryRefresh: () => void;
   promptLinkFolder: () => Promise<void>;
   unlinkFolder: (path: string) => Promise<void>;
   openPdfInViewer: (
     path: string,
-    opts?: { password?: string; initialPage?: number; initialSearch?: string }
+    opts?: {
+      password?: string;
+      initialPage?: number;
+      initialSearch?: string;
+      forceReload?: boolean;
+    }
   ) => Promise<void>;
+  consumeViewerTabJump: (tabId: string) => void;
   switchViewerTab: (tabId: string) => void;
   closeViewerTab: (tabId: string) => void;
   updateViewerTabViewState: (
@@ -146,11 +149,6 @@ function syncActiveTabPointers(
   return {
     viewerTabs: tabs,
     activeViewerTabId: active ? active.id : null,
-    viewerDoc: active?.doc ?? null,
-    viewerLoading: active?.loading ?? false,
-    viewerPasswordMemory: active?.passwordMemory,
-    viewerInitialPage: active?.initialPage ?? 0,
-    viewerInitialSearch: active?.initialSearch ?? '',
   };
 }
 
@@ -172,14 +170,10 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   viewerTabs: [],
   activeViewerTabId: null,
-  viewerDoc: null,
-  viewerLoading: false,
-  viewerPasswordMemory: undefined,
-  viewerInitialPage: 0,
-  viewerInitialSearch: '',
 
   queuedToolPaths: [],
   queuedToolPassword: undefined,
+  queuedToolSeq: 0,
   isDraggingFiles: false,
 
   initialize: async () => {
@@ -254,7 +248,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     pending?.run();
   },
 
-  cancelPendingUnsavedAction: () => set({ pendingUnsavedAction: null }),
+  cancelPendingUnsavedAction: () =>
+    set((cur) => ({
+      pendingUnsavedAction: null,
+      // Clear transient viewer-close prompt state so Stay never leaves a phantom unsaved lock
+      unsavedWork:
+        cur.unsavedWork?.source === 'viewer' ? null : cur.unsavedWork,
+    })),
 
   navigate: (view, folder = null) => {
     const state = get();
@@ -270,7 +270,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     const execute = () =>
       set((cur) => ({
-        unsavedWork: cur.unsavedWork?.source === 'viewer' ? null : null,
+        unsavedWork: null,
         activeView: view,
         previousNonSearchView:
           view !== 'search' ? view : cur.previousNonSearchView,
@@ -298,13 +298,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       state.unsavedWork !== null && state.unsavedWork.source !== 'viewer';
 
     const execute = () =>
-      set(() => ({
+      set((cur) => ({
         unsavedWork: null,
         activeView: 'tool',
         previousNonSearchView: 'tool',
         activeTool: tool,
         queuedToolPaths: paths && paths.length > 0 ? paths : [],
         queuedToolPassword: paths && paths.length > 0 ? password : undefined,
+        queuedToolSeq: cur.queuedToolSeq + 1,
       }));
 
     if (shouldGuard) {
@@ -318,6 +319,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     execute();
   },
+
+  clearQueuedToolPaths: () =>
+    set({ queuedToolPaths: [], queuedToolPassword: undefined }),
 
   setSearchQuery: (q) => {
     const state = get();
@@ -414,14 +418,18 @@ export const useAppStore = create<AppState>((set, get) => ({
       opts?.initialPage !== undefined ||
       (opts?.initialSearch !== undefined && opts.initialSearch.trim().length > 0);
 
-    // Already open & unlocked (and not re-submitting a password): focus existing tab immediately
+    // Already open & unlocked (and not re-submitting a password or forcing reload): focus existing tab immediately
     if (
       existingTab &&
       existingTab.doc &&
       !existingTab.doc.needsPassword &&
       !existingTab.doc.errorMessage &&
-      opts?.password === undefined
+      opts?.password === undefined &&
+      !opts?.forceReload
     ) {
+      const nextJumpNonce = hasExplicitJump
+        ? jumpNonceCounter++
+        : existingTab.jumpNonce;
       set((cur) => {
         const nextPreViewer =
           cur.activeView !== 'viewer' && cur.activeView !== 'search'
@@ -437,6 +445,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                 ...t,
                 initialPage: hasExplicitJump ? targetPage : t.initialPage,
                 initialSearch: hasExplicitJump ? targetSearch : t.initialSearch,
+                jumpNonce: nextJumpNonce,
                 viewState: hasExplicitJump
                   ? {
                       ...t.viewState,
@@ -465,6 +474,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const tabId = existingTab ? existingTab.id : `tab-${tabIdCounter++}`;
     const seq = (tabOpenSeq.get(tabId) ?? 0) + 1;
     tabOpenSeq.set(tabId, seq);
+    const initialJumpNonce = hasExplicitJump ? jumpNonceCounter++ : 0;
 
     set((cur) => {
       const nextPreViewer =
@@ -479,9 +489,14 @@ export const useAppStore = create<AppState>((set, get) => ({
         ? {
             ...existingTab,
             loading: true,
-            passwordMemory: opts?.password ?? existingTab.passwordMemory,
+            passwordMemory: opts?.forceReload
+              ? opts?.password
+              : opts?.password ?? existingTab.passwordMemory,
             initialPage: targetPage,
             initialSearch: targetSearch,
+            jumpNonce: initialJumpNonce,
+            reloadNonce: existingTab.reloadNonce + (opts?.forceReload ? 1 : 0),
+            formDraft: opts?.forceReload ? null : existingTab.formDraft,
           }
         : {
             id: tabId,
@@ -491,6 +506,8 @@ export const useAppStore = create<AppState>((set, get) => ({
             passwordMemory: opts?.password,
             initialPage: targetPage,
             initialSearch: targetSearch,
+            jumpNonce: initialJumpNonce,
+            reloadNonce: 0,
             viewState: defaultViewerTabViewState(targetPage, targetSearch),
             formDraft: null,
           };
@@ -557,6 +574,16 @@ export const useAppStore = create<AppState>((set, get) => ({
         return syncActiveTabPointers(nextTabs, cur.activeViewerTabId);
       });
     }
+  },
+
+  consumeViewerTabJump: (tabId) => {
+    set((cur) => ({
+      viewerTabs: cur.viewerTabs.map((t) =>
+        t.id === tabId
+          ? { ...t, initialPage: 0, initialSearch: '', jumpNonce: 0 }
+          : t
+      ),
+    }));
   },
 
   switchViewerTab: (tabId) => {
@@ -655,11 +682,12 @@ export const useAppStore = create<AppState>((set, get) => ({
         activeTool === 'metadata'
       ) {
         const replaceTarget = () =>
-          set({
+          set((cur) => ({
             unsavedWork: null,
             queuedToolPaths: [paths[0]],
             queuedToolPassword: undefined,
-          });
+            queuedToolSeq: cur.queuedToolSeq + 1,
+          }));
         if (unsavedWork && unsavedWork.source !== 'viewer') {
           set({
             pendingUnsavedAction: {
@@ -676,6 +704,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             new Set([...state.queuedToolPaths, ...paths])
           ),
           queuedToolPassword: undefined,
+          queuedToolSeq: state.queuedToolSeq + 1,
         }));
       }
       return;
@@ -697,6 +726,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         queuedToolPaths: Array.from(
           new Set([...state.queuedToolPaths, ...paths])
         ),
+        queuedToolSeq: state.queuedToolSeq + 1,
       }));
     } else {
       get().openTool('images', paths);

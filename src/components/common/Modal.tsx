@@ -9,7 +9,7 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
 
-export interface ModalProps {
+interface ModalProps {
   onClose: () => void;
   labelledBy?: string;
   ariaLabel?: string;
@@ -117,7 +117,7 @@ export function Modal({
   );
 }
 
-export interface ConfirmModalProps {
+interface ConfirmModalProps {
   title: string;
   message: ReactNode;
   confirmLabel: string;

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Eraser,
@@ -34,6 +34,9 @@ export function MetadataTool() {
   const navigate = useAppStore((s) => s.navigate);
   const queuedToolPaths = useAppStore((s) => s.queuedToolPaths);
   const queuedToolPassword = useAppStore((s) => s.queuedToolPassword);
+  const queuedToolSeq = useAppStore((s) => s.queuedToolSeq);
+  const clearQueuedToolPaths = useAppStore((s) => s.clearQueuedToolPaths);
+  const loadSeqRef = useRef(0);
 
   const [doc, setDoc] = useState<PdfDocumentInfo | null>(null);
   const [meta, setMeta] = useState<PdfMetadataInfo | null>(null);
@@ -54,20 +57,27 @@ export function MetadataTool() {
 
   const loadSource = useCallback(
     async (path: string, pwd?: string, preserveOutcome = false) => {
+      const seq = ++loadSeqRef.current;
       if (!preserveOutcome) {
         setOutcome(null);
       }
       setError(null);
-      const info = await getPdfDocumentInfo(path, pwd, false);
-      setDoc(info);
-      if (info.needsPassword) {
-        setMeta(null);
-        setPassword(undefined);
-        return;
-      }
-      setPassword(pwd);
+      setMeta(null);
       try {
+        const info = await getPdfDocumentInfo(path, pwd, false);
+        if (seq !== loadSeqRef.current) return;
+        setDoc(info);
+        if (info.needsPassword || info.errorMessage) {
+          setMeta(null);
+          setPassword(undefined);
+          if (info.errorMessage && !info.needsPassword) {
+            setError(normalizeSaveError(info.errorMessage));
+          }
+          return;
+        }
+        setPassword(pwd);
         const m = await inspectPdfMetadata(path, pwd);
+        if (seq !== loadSeqRef.current) return;
         setMeta(m);
         setTitle(m.title);
         setAuthor(m.author);
@@ -77,6 +87,8 @@ export function MetadataTool() {
         setProducer(m.producer);
         setStripXmpAndHidden(m.hasHiddenMetadata);
       } catch (err) {
+        if (seq !== loadSeqRef.current) return;
+        setMeta(null);
         setError(normalizeSaveError(err));
       }
     },
@@ -88,9 +100,13 @@ export function MetadataTool() {
       queuedToolPaths.length > 0 &&
       queuedToolPaths[0].toLowerCase().endsWith('.pdf')
     ) {
-      void loadSource(queuedToolPaths[0], queuedToolPassword);
+      const target = queuedToolPaths[0];
+      const pwd = queuedToolPassword;
+      clearQueuedToolPaths();
+      void loadSource(target, pwd);
     }
-  }, [queuedToolPaths, queuedToolPassword, loadSource]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [queuedToolSeq]);
 
   const handlePickPdf = async () => {
     const picked = await pickPdfFiles(false);

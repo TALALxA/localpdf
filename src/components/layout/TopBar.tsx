@@ -13,17 +13,57 @@ export function TopBar() {
 
   const searchInputRef = useRef<HTMLInputElement>(null);
 
+  const openDialogBusyRef = useRef(false);
+
   useEffect(() => {
     const onKeyDown = async (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
+      const lower = e.key.toLowerCase();
+      const activeView = useAppStore.getState().activeView;
+
+      // Always suppress WebView2's native browser find/print shortcuts even behind modals.
+      if (mod && (e.code === 'KeyF' || lower === 'f')) {
+        e.preventDefault();
+        if (
+          activeView !== 'viewer' &&
+          !document.querySelector('[role="dialog"][aria-modal="true"]')
+        ) {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        }
+        return;
+      }
+      if (e.key === 'F3' && activeView !== 'viewer') {
+        e.preventDefault();
+        return;
+      }
+      if (mod && (e.code === 'KeyP' || lower === 'p') && activeView !== 'viewer') {
+        e.preventDefault();
+        return;
+      }
+
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+
+      if (mod && (e.code === 'KeyK' || lower === 'k')) {
         e.preventDefault();
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
+      } else if (
+        mod &&
+        (e.code === 'KeyO' || lower === 'o') &&
+        activeView !== 'viewer' &&
+        !e.repeat &&
+        !openDialogBusyRef.current
+      ) {
         e.preventDefault();
-        const picked = await pickPdfFiles(false);
-        if (picked[0]) {
-          await openPdfInViewer(picked[0]);
+        openDialogBusyRef.current = true;
+        try {
+          const picked = await pickPdfFiles(false);
+          if (picked[0]) {
+            await openPdfInViewer(picked[0]);
+          }
+        } finally {
+          openDialogBusyRef.current = false;
         }
       }
     };
@@ -53,11 +93,14 @@ export function TopBar() {
         <input
           ref={searchInputRef}
           type="text"
+          dir="auto"
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Escape' && searchQuery) {
-              setSearchQuery('');
+            if (e.key === 'Escape') {
+              if (searchQuery) {
+                setSearchQuery('');
+              }
               searchInputRef.current?.blur();
             }
           }}

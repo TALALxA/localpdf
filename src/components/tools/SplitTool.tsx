@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Check, FilePlus2, FolderOutput, Scissors } from 'lucide-react';
 import {
   getPdfDocumentInfo,
@@ -37,7 +37,10 @@ const PART_COLORS = [
 export function SplitTool() {
   const queuedToolPaths = useAppStore((s) => s.queuedToolPaths);
   const queuedToolPassword = useAppStore((s) => s.queuedToolPassword);
+  const queuedToolSeq = useAppStore((s) => s.queuedToolSeq);
+  const clearQueuedToolPaths = useAppStore((s) => s.clearQueuedToolPaths);
   const navigate = useAppStore((s) => s.navigate);
+  const loadSeqRef = useRef(0);
 
   const [docInfo, setDocInfo] = useState<PdfDocumentInfo | null>(null);
   const [password, setPassword] = useState<string | undefined>(undefined);
@@ -65,29 +68,43 @@ export function SplitTool() {
   const [saveError, setSaveError] = useState<SafeSaveError | null>(null);
 
   const loadPdf = async (path: string, pwd?: string) => {
-    const info = await getPdfDocumentInfo(path, pwd, false);
-    setDocInfo(info);
-    setPassword(info.needsPassword ? undefined : pwd);
+    const seq = ++loadSeqRef.current;
     setSingleOutcome(null);
     setMultiSummary(null);
     setSaveError(null);
-    setSelectedPages1Based(new Set());
-    setLastClickedPage1(null);
+    try {
+      const info = await getPdfDocumentInfo(path, pwd, false);
+      if (seq !== loadSeqRef.current) return;
+      setDocInfo(info);
+      setPassword(info.needsPassword ? undefined : pwd);
+      setSelectedPages1Based(new Set());
+      setLastClickedPage1(null);
 
-    if (!info.needsPassword && info.pages.length > 1) {
-      const mid = Math.max(1, Math.floor(info.pages.length / 2));
-      setRangeExpr(`1-${mid}, ${mid + 1}-${info.pages.length}`);
-    } else {
-      setRangeExpr('1');
+      if (info.errorMessage && !info.needsPassword) {
+        setSaveError(normalizeSaveError(info.errorMessage));
+      }
+
+      if (!info.needsPassword && !info.errorMessage && info.pages.length > 1) {
+        const mid = Math.max(1, Math.floor(info.pages.length / 2));
+        setRangeExpr(`1-${mid}, ${mid + 1}-${info.pages.length}`);
+      } else {
+        setRangeExpr('1');
+      }
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      setSaveError(normalizeSaveError(err));
     }
   };
 
   useEffect(() => {
     if (queuedToolPaths[0]) {
-      void loadPdf(queuedToolPaths[0], queuedToolPassword);
+      const target = queuedToolPaths[0];
+      const pwd = queuedToolPassword;
+      clearQueuedToolPaths();
+      void loadPdf(target, pwd);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queuedToolPaths[0], queuedToolPassword]);
+  }, [queuedToolSeq]);
 
   const handlePickPdf = async () => {
     const picked = await pickPdfFiles(false);

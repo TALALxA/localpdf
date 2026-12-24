@@ -26,8 +26,12 @@ export function QuickPreviewPane({ file, onClose }: QuickPreviewPaneProps) {
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const blobUrlRef = useRef<string | null>(null);
+  const lastFilePathRef = useRef(file.path);
+
+  const effectivePageIdx = lastFilePathRef.current === file.path ? pageIdx : 0;
 
   useEffect(() => {
+    lastFilePathRef.current = file.path;
     setPageIdx(0);
   }, [file.path]);
 
@@ -44,10 +48,14 @@ export function QuickPreviewPane({ file, onClose }: QuickPreviewPaneProps) {
       return;
     }
 
+    const clampedPage = Math.min(
+      Math.max(0, effectivePageIdx),
+      Math.max(0, file.pageCount - 1)
+    );
     let cancelled = false;
     setLoading(true);
 
-    renderPdfPageBlobUrl(file.path, pageIdx, 360)
+    renderPdfPageBlobUrl(file.path, clampedPage, 360)
       .then((url) => {
         if (cancelled) {
           URL.revokeObjectURL(url);
@@ -73,7 +81,7 @@ export function QuickPreviewPane({ file, onClose }: QuickPreviewPaneProps) {
     file.isEncrypted,
     file.isValid,
     file.pageCount,
-    pageIdx,
+    effectivePageIdx,
   ]);
 
   useEffect(() => {

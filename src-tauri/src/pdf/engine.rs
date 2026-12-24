@@ -198,7 +198,7 @@ impl PdfEngine {
         F: FnOnce(&Pdfium) -> Result<T, String>,
     {
         let dll = self.dll_path.as_ref().ok_or_else(|| {
-            "pdfium.dll was not found. Run `npm run setup:pdfium` first.".to_string()
+            "PDF rendering engine could not be initialized. Please reinstall LocalPDF.".to_string()
         })?;
         PriorityPdfiumGate::global().execute(dll, true, f)
     }
@@ -210,7 +210,7 @@ impl PdfEngine {
         F: FnOnce(&Pdfium) -> Result<T, String>,
     {
         let dll = self.dll_path.as_ref().ok_or_else(|| {
-            "pdfium.dll was not found. Run `npm run setup:pdfium` first.".to_string()
+            "PDF rendering engine could not be initialized. Please reinstall LocalPDF.".to_string()
         })?;
         PriorityPdfiumGate::global().execute(dll, false, f)
     }
@@ -225,14 +225,16 @@ impl PdfEngine {
             mtime_secs,
         };
 
-        if let Ok(mut guard) = self.stripped_cache.lock() {
+        {
+            let mut guard = self.stripped_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = guard.get(&key) {
                 return hit;
             }
         }
 
         let computed = strip_editable_overlay_from_path(pdf_path).map(Arc::new);
-        if let Ok(mut guard) = self.stripped_cache.lock() {
+        {
+            let mut guard = self.stripped_cache.lock().unwrap_or_else(|e| e.into_inner());
             guard.insert(key, computed.clone());
         }
         computed

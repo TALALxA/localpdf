@@ -54,3 +54,11 @@ body,
 .animate-card-insert {
   animation: card-insert-flash 1.6s ease-out forwards;
 }
+
+.no-scrollbar {
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}

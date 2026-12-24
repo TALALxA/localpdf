@@ -236,9 +236,12 @@ function SortableOrganizeTile({
 export function OrganizeTool() {
   const queuedToolPaths = useAppStore((s) => s.queuedToolPaths);
   const queuedToolPassword = useAppStore((s) => s.queuedToolPassword);
+  const queuedToolSeq = useAppStore((s) => s.queuedToolSeq);
+  const clearQueuedToolPaths = useAppStore((s) => s.clearQueuedToolPaths);
   const navigate = useAppStore((s) => s.navigate);
   const setUnsavedWork = useAppStore((s) => s.setUnsavedWork);
   const requestGuardedAction = useAppStore((s) => s.requestGuardedAction);
+  const loadSeqRef = useRef(0);
 
   const [history, setHistory] = useState<{
     past: OrganizeSnapshot[];
@@ -378,38 +381,55 @@ export function OrganizeTool() {
     }));
 
   const loadPrimaryPdf = async (path: string, password?: string) => {
-    const info = await getPdfDocumentInfo(path, password, false);
-    const entry: SourceEntry = {
-      sourceId: 'primary',
-      path,
-      password: info.needsPassword ? undefined : password,
-      info,
-    };
-    clearFeedbackTimers();
-    pendingScrollCardIdRef.current = null;
-    setHistory({
-      past: [],
-      present: {
-        sources: [entry],
-        cards: info.needsPassword ? [] : buildInitialCards(entry),
-      },
-      future: [],
-    });
-    setSelectedIds(new Set());
-    setLastClickedIdx(null);
-    setHighlightedIds(new Set());
-    setPendingInsertEncrypted(null);
-    setToast(null);
-    setSaveOutcome(null);
-    setSaveError(null);
+    const seq = ++loadSeqRef.current;
+    try {
+      const info = await getPdfDocumentInfo(path, password, false);
+      if (seq !== loadSeqRef.current) return;
+      const entry: SourceEntry = {
+        sourceId: 'primary',
+        path,
+        password: info.needsPassword ? undefined : password,
+        info,
+      };
+      clearFeedbackTimers();
+      pendingScrollCardIdRef.current = null;
+      setHistory({
+        past: [],
+        present: {
+          sources: [entry],
+          cards:
+            info.needsPassword || info.errorMessage
+              ? []
+              : buildInitialCards(entry),
+        },
+        future: [],
+      });
+      setSelectedIds(new Set());
+      setLastClickedIdx(null);
+      setHighlightedIds(new Set());
+      setPendingInsertEncrypted(null);
+      setToast(null);
+      setSaveOutcome(null);
+      setSaveError(
+        info.errorMessage && !info.needsPassword
+          ? normalizeSaveError(info.errorMessage)
+          : null
+      );
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      setSaveError(normalizeSaveError(err));
+    }
   };
 
   useEffect(() => {
     if (queuedToolPaths[0]) {
-      void loadPrimaryPdf(queuedToolPaths[0], queuedToolPassword);
+      const target = queuedToolPaths[0];
+      const pwd = queuedToolPassword;
+      clearQueuedToolPaths();
+      void loadPrimaryPdf(target, pwd);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queuedToolPaths[0], queuedToolPassword]);
+  }, [queuedToolSeq]);
 
   const primarySource = sources[0] ?? null;
 
@@ -617,7 +637,12 @@ export function OrganizeTool() {
   // Keyboard shortcuts: Ctrl+Z, Ctrl+Y, Ctrl+A, Delete, Escape, R / Shift+R
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (confirmReplaceOpen) return;
+      if (
+        confirmReplaceOpen ||
+        document.querySelector('[role="dialog"][aria-modal="true"]')
+      ) {
+        return;
+      }
       const target = e.target as HTMLElement | null;
       const inEditable =
         target &&
@@ -627,26 +652,31 @@ export function OrganizeTool() {
           target.isContentEditable);
       if (inEditable) return;
 
+      const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
+      const k = e.key.toLowerCase();
+
       if (e.key === 'Escape' && selectedIds.size > 0) {
         e.preventDefault();
         setSelectedIds(new Set());
         setLastClickedIdx(null);
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+      if (mod && (e.code === 'KeyZ' || k === 'z') && !e.shiftKey) {
         e.preventDefault();
         handleUndo();
         return;
       }
       if (
-        (e.ctrlKey || e.metaKey) &&
-        (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey))
+        mod &&
+        (e.code === 'KeyY' ||
+          k === 'y' ||
+          ((e.code === 'KeyZ' || k === 'z') && e.shiftKey))
       ) {
         e.preventDefault();
         handleRedo();
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && cards.length > 0) {
+      if (mod && (e.code === 'KeyA' || k === 'a') && cards.length > 0) {
         e.preventDefault();
         setSelectedIds(new Set(cards.map((c) => c.id)));
         return;
@@ -658,7 +688,13 @@ export function OrganizeTool() {
         }
         return;
       }
-      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'r' && selectedIds.size > 0) {
+      if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        (e.code === 'KeyR' || k === 'r') &&
+        selectedIds.size > 0
+      ) {
         e.preventDefault();
         rotateSelected(e.shiftKey ? -90 : 90);
       }

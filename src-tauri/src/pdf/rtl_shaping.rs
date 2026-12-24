@@ -67,7 +67,7 @@ fn is_strong_rtl_char(c: char) -> bool {
         | 0x0750..=0x077F // Arabic Supplement
         | 0x08A0..=0x08FF // Arabic Extended-A
         | 0xFB50..=0xFDFF // Arabic Presentation Forms-A
-        | 0xFE70..=0xFEFF // Arabic Presentation Forms-B
+        | 0xFE70..=0xFEFC // Arabic Presentation Forms-B (excluding U+FEFF BOM)
     ) && !is_transparent_combining(c)
         && !is_arabic_punctuation(c)
 }
@@ -651,6 +651,221 @@ fn reorder_bidi_visual(shaped_logical: &str, base_rtl: bool) -> String {
     result
 }
 
+// ============================================================================
+// Arabic & Unicode Search Normalization (Viewer Ctrl+F + Library FTS5)
+// ============================================================================
+
+pub(crate) fn is_search_ignored_char(c: char) -> bool {
+    is_transparent_combining(c)
+        || matches!(
+            c as u32,
+            0x00AD // Soft hyphen
+            | 0x0640 // Arabic Tatweel / Kashida
+            | 0x200B..=0x200F // Zero-width & directional marks
+            | 0x202A..=0x202E // BiDi embeddings/overrides
+            | 0x2066..=0x2069 // BiDi isolates
+            | 0xFE70..=0xFE7F // Arabic Presentation Forms-B spacing diacritics
+            | 0xFEFF // BOM / ZWNBSP
+        )
+}
+
+fn push_normalized_search_char(c: char, lowercase: bool, out: &mut Vec<char>) {
+    if is_search_ignored_char(c) {
+        return;
+    }
+    match c {
+        // Arabic Lam-Alef ligatures (Presentation Forms-B) -> ل + ا
+        '\u{FEF5}'..='\u{FEFC}' => {
+            out.push('\u{0644}');
+            out.push('\u{0627}');
+        }
+        // Allah ligature -> الله
+        '\u{FDF2}' => {
+            out.push('\u{0627}');
+            out.push('\u{0644}');
+            out.push('\u{0644}');
+            out.push('\u{0647}');
+        }
+        // Arabic Presentation Forms-B -> canonical Arabic search letters
+        '\u{FE80}' => out.push('\u{0621}'), // ء
+        '\u{FE81}'..='\u{FE84}' | '\u{FE87}'..='\u{FE88}' | '\u{FE8D}'..='\u{FE8E}' => {
+            out.push('\u{0627}') // آ أ إ ا -> ا
+        }
+        '\u{FE85}'..='\u{FE86}' => out.push('\u{0624}'), // ؤ
+        '\u{FE89}'..='\u{FE8C}' => out.push('\u{0626}'), // ئ
+        '\u{FE8F}'..='\u{FE92}' => out.push('\u{0628}'), // ب
+        '\u{FE93}'..='\u{FE94}' => out.push('\u{0647}'), // ة -> ه
+        '\u{FE95}'..='\u{FE98}' => out.push('\u{062A}'), // ت
+        '\u{FE99}'..='\u{FE9C}' => out.push('\u{062B}'), // ث
+        '\u{FE9D}'..='\u{FEA0}' => out.push('\u{062C}'), // ج
+        '\u{FEA1}'..='\u{FEA4}' => out.push('\u{062D}'), // ح
+        '\u{FEA5}'..='\u{FEA8}' => out.push('\u{062E}'), // خ
+        '\u{FEA9}'..='\u{FEAA}' => out.push('\u{062F}'), // د
+        '\u{FEAB}'..='\u{FEAC}' => out.push('\u{0630}'), // ذ
+        '\u{FEAD}'..='\u{FEAE}' => out.push('\u{0631}'), // ر
+        '\u{FEAF}'..='\u{FEB0}' => out.push('\u{0632}'), // ز
+        '\u{FEB1}'..='\u{FEB4}' => out.push('\u{0633}'), // س
+        '\u{FEB5}'..='\u{FEB8}' => out.push('\u{0634}'), // ش
+        '\u{FEB9}'..='\u{FEBC}' => out.push('\u{0635}'), // ص
+        '\u{FEBD}'..='\u{FEC0}' => out.push('\u{0636}'), // ض
+        '\u{FEC1}'..='\u{FEC4}' => out.push('\u{0637}'), // ط
+        '\u{FEC5}'..='\u{FEC8}' => out.push('\u{0638}'), // ظ
+        '\u{FEC9}'..='\u{FECC}' => out.push('\u{0639}'), // ع
+        '\u{FECD}'..='\u{FED0}' => out.push('\u{063A}'), // غ
+        '\u{FED1}'..='\u{FED4}' => out.push('\u{0641}'), // ف
+        '\u{FED5}'..='\u{FED8}' => out.push('\u{0642}'), // ق
+        '\u{FED9}'..='\u{FEDC}' => out.push('\u{0643}'), // ك
+        '\u{FEDD}'..='\u{FEE0}' => out.push('\u{0644}'), // ل
+        '\u{FEE1}'..='\u{FEE4}' => out.push('\u{0645}'), // م
+        '\u{FEE5}'..='\u{FEE8}' => out.push('\u{0646}'), // ن
+        '\u{FEE9}'..='\u{FEEC}' => out.push('\u{0647}'), // ه
+        '\u{FEED}'..='\u{FEEE}' => out.push('\u{0648}'), // و
+        '\u{FEEF}'..='\u{FEF4}' => out.push('\u{064A}'), // ى ي -> ي
+        // Arabic Presentation Forms-A (Persian / Urdu / Kurdish)
+        '\u{FB56}'..='\u{FB59}' => out.push('\u{067E}'), // پ
+        '\u{FB66}'..='\u{FB69}' => out.push('\u{0679}'), // ٹ
+        '\u{FB6A}'..='\u{FB6D}' => out.push('\u{06A4}'), // ڤ
+        '\u{FB7A}'..='\u{FB7D}' => out.push('\u{0686}'), // چ
+        '\u{FB88}'..='\u{FB89}' => out.push('\u{0688}'), // ڈ
+        '\u{FB8A}'..='\u{FB8B}' => out.push('\u{0698}'), // ژ
+        '\u{FB8C}'..='\u{FB8D}' => out.push('\u{0691}'), // ڑ
+        '\u{FB8E}'..='\u{FB91}' => out.push('\u{0643}'), // ک -> ك
+        '\u{FB92}'..='\u{FB95}' => out.push('\u{06AF}'), // گ
+        '\u{FB9E}'..='\u{FB9F}' => out.push('\u{06BA}'), // ں
+        '\u{FBA6}'..='\u{FBA9}' => out.push('\u{0647}'), // ہ -> ه
+        '\u{FBAA}'..='\u{FBAD}' => out.push('\u{06BE}'), // ھ
+        '\u{FBAE}'..='\u{FBAF}' => out.push('\u{06D2}'), // ے
+        '\u{FBFC}'..='\u{FBFF}' => out.push('\u{064A}'), // ی -> ي
+        // Standard Arabic / Persian variants
+        '\u{0622}' | '\u{0623}' | '\u{0625}' | '\u{0671}' => out.push('\u{0627}'), // آ أ إ ٱ -> ا
+        '\u{0629}' | '\u{06C1}' | '\u{06D5}' => out.push('\u{0647}'), // ة ہ ە -> ه
+        '\u{0649}' | '\u{06CC}' => out.push('\u{064A}'), // ى ی -> ي
+        '\u{06A9}' => out.push('\u{0643}'), // ک -> ك
+        // Arabic-Indic & Extended Arabic-Indic digits -> ASCII digits
+        '\u{0660}'..='\u{0669}' => {
+            if let Some(d) = char::from_u32('0' as u32 + (c as u32 - 0x0660)) {
+                out.push(d);
+            }
+        }
+        '\u{06F0}'..='\u{06F9}' => {
+            if let Some(d) = char::from_u32('0' as u32 + (c as u32 - 0x06F0)) {
+                out.push(d);
+            }
+        }
+        _ => {
+            if lowercase {
+                for lc in c.to_lowercase() {
+                    out.push(lc);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+    }
+}
+
+/// Normalizes text for search matching across Viewer `Ctrl+F` and Library FTS5 search:
+/// folds Arabic Presentation Forms & Lam-Alef ligatures, strips harakat/shadda/tatweel,
+/// unifies common Arabic letter variants (`أ/إ/آ→ا`, `ة→ه`, `ى→ي`, `٠-٩→0-9`),
+/// collapses whitespace runs to a single space, and optionally lowercases.
+pub fn normalize_for_search(input: &str, lowercase: bool) -> String {
+    let mut chars = Vec::with_capacity(input.len());
+    let mut tmp = Vec::with_capacity(4);
+    let mut prev_space = true;
+
+    for c in input.chars() {
+        if c.is_whitespace() {
+            if !prev_space {
+                chars.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        tmp.clear();
+        push_normalized_search_char(c, lowercase, &mut tmp);
+        if !tmp.is_empty() {
+            chars.extend_from_slice(&tmp);
+            prev_space = false;
+        }
+    }
+
+    if matches!(chars.last(), Some(' ')) {
+        chars.pop();
+    }
+    chars.into_iter().collect()
+}
+
+/// Normalizes indexed `(source_index, char)` pairs while tracking which `source_index`
+/// produced each normalized character. Used by Viewer `Ctrl+F` to map matches back to
+/// exact PDFium character bounding boxes.
+pub fn normalize_indexed_chars_for_search(
+    input: &[(usize, char)],
+    lowercase: bool,
+) -> (Vec<char>, Vec<usize>) {
+    let mut norm_chars = Vec::with_capacity(input.len());
+    let mut source_indices = Vec::with_capacity(input.len());
+    let mut tmp = Vec::with_capacity(4);
+    let mut prev_space = true;
+
+    for &(src_idx, c) in input {
+        if c.is_whitespace() {
+            if !prev_space {
+                norm_chars.push(' ');
+                source_indices.push(src_idx);
+                prev_space = true;
+            }
+            continue;
+        }
+        tmp.clear();
+        push_normalized_search_char(c, lowercase, &mut tmp);
+        for ch in &tmp {
+            norm_chars.push(*ch);
+            source_indices.push(src_idx);
+            prev_space = false;
+        }
+    }
+
+    if matches!(norm_chars.last(), Some(' ')) {
+        norm_chars.pop();
+        source_indices.pop();
+    }
+    (norm_chars, source_indices)
+}
+
+/// Returns visually reversed variants of a normalized Arabic query (preserving embedded
+/// multi-word LTR runs, dates/decimals, and mirrored brackets) so PDFs storing visual-order
+/// Arabic glyph streams still match, both when Lam-Alef (`لا`) is stored as separate glyphs
+/// and as a single ligature glyph.
+pub fn visual_reversed_arabic_queries(norm_query: &str) -> Vec<String> {
+    if !contains_rtl_script(norm_query) {
+        return Vec::new();
+    }
+    if norm_query.chars().count() <= 1 {
+        return Vec::new();
+    }
+
+    let mut variants = Vec::new();
+
+    // Variant 1: visual BiDi order with separate ل + ا glyphs
+    let v1 = reorder_bidi_visual(norm_query, true);
+    if v1 != norm_query {
+        variants.push(v1);
+    }
+
+    // Variant 2: visual BiDi order keeping `لا` atomic as a single Lam-Alef ligature glyph
+    if norm_query.contains("\u{0644}\u{0627}") {
+        let sentinel = '\u{FEFB}'; // Isolated Lam-Alef (strong RTL)
+        let collapsed = norm_query.replace("\u{0644}\u{0627}", &sentinel.to_string());
+        let v2 = reorder_bidi_visual(&collapsed, true)
+            .replace(sentinel, "\u{0644}\u{0627}");
+        if v2 != norm_query && !variants.contains(&v2) {
+            variants.push(v2);
+        }
+    }
+
+    variants
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -744,5 +959,46 @@ mod tests {
         let chars: Vec<char> = res.visual_text.chars().collect();
         assert_eq!(chars[0], '\u{FEF2}');
         assert_eq!(chars[1], '\u{0651}');
+    }
+
+    #[test]
+    fn normalizes_arabic_presentation_forms_diacritics_and_variants_for_search() {
+        // Real PDF text with shadda, hamza, Lam-Alef ligature, and Arabic-Indic year
+        let pdf_text = "التقويم الأكاديمي\u{0651} - جامعة البحرين ٢٠٢٦";
+        let norm_pdf = normalize_for_search(pdf_text, true);
+        let norm_query = normalize_for_search("الاكاديمي", true);
+        assert!(
+            norm_pdf.contains(&norm_query),
+            "Expected '{norm_pdf}' to contain '{norm_query}'"
+        );
+        assert!(norm_pdf.contains("2026"));
+
+        // Shaped visual output from prepare_line_for_pdfium should normalize and match via visual reversal
+        let shaped = prepare_line_for_pdfium("الأكاديمي 2026");
+        let norm_shaped = normalize_for_search(&shaped.visual_text, true);
+        let rev_queries = visual_reversed_arabic_queries(&normalize_for_search("الاكاديمي 2026", true));
+        assert!(
+            rev_queries.iter().any(|rq| norm_shaped.contains(rq)),
+            "Expected shaped '{norm_shaped}' to contain one of reversed variants {rev_queries:?}"
+        );
+
+        // Mixed-script LTR runs, dates, and brackets should match their visual-order output
+        for sample in [
+            "تقرير LocalPDF 2026",
+            "العام 2026/2027",
+            "جامعة (2026)",
+        ] {
+            let visual = prepare_line_for_pdfium(sample).visual_text;
+            let norm_vis = normalize_for_search(&visual, true);
+            let revs = visual_reversed_arabic_queries(&normalize_for_search(sample, true));
+            assert!(
+                revs.iter().any(|rq| norm_vis.contains(rq)),
+                "Expected visual '{norm_vis}' for '{sample}' to match one of {revs:?}"
+            );
+        }
+
+        // U+FEFF BOM in an English line must NOT trigger RTL detection
+        let bom_ltr = prepare_line_for_pdfium("\u{FEFF}Invoice 2026");
+        assert!(!bom_ltr.is_rtl);
     }
 }

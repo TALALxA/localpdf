@@ -242,7 +242,10 @@ export function SaveSuccessBanner({
           ) : multiSummary ? (
             <>
               <p className="text-xs font-semibold text-slate-900 dark:text-zinc-100 truncate">
-                Saved {multiSummary.count} split PDF files
+                Saved {multiSummary.count}{' '}
+                {currentTool === 'compress'
+                  ? 'compressed PDF files'
+                  : 'split PDF files'}
               </p>
               <p className="text-[11px] text-slate-600 dark:text-zinc-300 mt-0.5 truncate">
                 Output folder: {multiSummary.outputDir}
@@ -256,7 +259,9 @@ export function SaveSuccessBanner({
         {outcome && (
           <button
             type="button"
-            onClick={() => openPdfInViewer(outcome.savedPath)}
+            onClick={() =>
+              openPdfInViewer(outcome.savedPath, { forceReload: true })
+            }
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-700 text-white"
           >
             <Eye className="w-3.5 h-3.5" />
