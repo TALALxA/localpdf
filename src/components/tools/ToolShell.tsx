@@ -16,6 +16,15 @@ const CompressTool = lazy(() =>
 const EditTool = lazy(() =>
   import('./EditTool').then((m) => ({ default: m.EditTool }))
 );
+const ImagesPdfTool = lazy(() =>
+  import('./ImagesPdfTool').then((m) => ({ default: m.ImagesPdfTool }))
+);
+const ProtectTool = lazy(() =>
+  import('./ProtectTool').then((m) => ({ default: m.ProtectTool }))
+);
+const MetadataTool = lazy(() =>
+  import('./MetadataTool').then((m) => ({ default: m.MetadataTool }))
+);
 
 function ToolFallback() {
   return (
@@ -37,6 +46,9 @@ export function ToolShell() {
       {activeTool === 'split' && <SplitTool />}
       {activeTool === 'compress' && <CompressTool />}
       {activeTool === 'edit' && <EditTool />}
+      {activeTool === 'images' && <ImagesPdfTool />}
+      {activeTool === 'protect' && <ProtectTool />}
+      {activeTool === 'metadata' && <MetadataTool />}
     </Suspense>
   );
 }

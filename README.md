@@ -20,26 +20,33 @@ Download the latest Windows 10 / 11 (x64) release from the [Releases](https://gi
 
 ## Features
 
-- **Read & Search**
-  - Clean continuous page viewer with zoom (`Fit Width`, `Fit Page`, `Ctrl+Wheel`), page thumbnails, document outline bookmarks, and `Ctrl+F` search highlighting.
-  - Link folders on your computer (`Documents`, `Downloads`, etc.) to browse subfolders, star **Favorites**, jump to **Recents**, preview pages in a side panel, and search across both file names and document text (`Ctrl+K`).
+- **Read, Search & Print**
+  - **Multi-PDF Tabbed Viewer:** Open multiple PDFs side-by-side in tabs (`Ctrl+Tab` / `Ctrl+W` / `Ctrl+O`, middle-click close) with independent page, scroll, zoom, spread, rotation, dark reading mode, and form-edit state.
+  - **Select & Copy Text (`Ctrl+C`) + Native Windows Print (`Ctrl+P`):** Drag-select and copy text (including English and Arabic/RTL) directly from pages, and print offline through the native Windows Print dialog without creating temporary files.
+  - Continuous viewer with zoom (`Fit Width`, `Fit Page`, `Ctrl+Wheel`), two-page spread, temporary view rotation, dark reading mode, filterable outline bookmarks, and case-sensitive / whole-word `Ctrl+F` search highlighting.
+  - Link folders on your computer (`Documents`, `Downloads`, etc.) to browse subfolders with sorting and clickable breadcrumbs, star **Favorites**, jump to **Recents**, preview pages in a side panel, and search across file names and document text (`Ctrl+K`).
   - Supports opening PDFs directly from Windows File Explorer (`Open with -> LocalPDF`).
 
 - **Merge, Split & Organize Pages**
-  - **Merge PDF:** Combine multiple PDFs in file order, filter page ranges per file, or expand into a visual page grid to mix and rotate individual pages across documents.
-  - **Split PDF:** Extract custom page ranges (as separate files or a single combined PDF), split every *N* pages, or separate pages into individual files.
-  - **Organize Pages:** Drag thumbnails to reorder, click pages to select or deselect individually (or `Shift+Click` for ranges), rotate or delete pages with quick Undo, insert blank pages or pages from another PDF (auto-scrolled and highlighted), with pinned action and save bars.
+  - **Merge PDF:** Combine multiple PDFs in file order, filter page ranges per file, or expand into a visual page grid to mix and rotate individual pages across documents (preserving merged bookmarks and form fields).
+  - **Split PDF:** Extract custom page ranges (with presets like Split in Half / Odd / Even), split every *N* pages, or separate selected pages into individual files.
+  - **Organize Pages:** Drag thumbnails to reorder, select with checkboxes or `Shift+Click`, rotate (CW / `Shift` CCW), duplicate, extract selected pages, delete with multi-step Undo/Redo (`Ctrl+Z` / `Ctrl+Y`), and insert blank pages or external PDFs.
 
 - **Compress PDF**
   - Choose between **High Quality**, **Balanced**, **Maximum**, or **Target Size** (such as `< 2 MB`) while keeping text sharp and searchable, starting compression on demand with instant cancellation.
-  - Compare **Before** and **After** visual quality side by side before saving, or compress multiple files in batch.
+  - Compare **Before** and **After** visual quality side by side with synchronized scrolling before saving, or compress multiple files in batch.
 
 - **Edit PDF, Sign & Fill Forms**
-  - **Add & Replace Text:** Add new text boxes anywhere, or drag **Cover & Text** over existing text (on both digital and scanned PDFs) to match the paper background color and type replacement text on top, with built-in Arabic/RTL shaping and bidirectional text support.
-  - **Signatures & Images:** Draw a smooth handwritten signature, upload a photo of a signature on paper (with automatic background removal), or place images and stamps.
-  - **Markup & Forms:** Highlight, underline, strikethrough, draw freehand ink or shapes (`Box`, `Circle`, `Line`, `Arrow`), and fill interactive PDF form fields (with an option to flatten fields on save).
-  - **Re-Editable Layers:** Click any inserted text, cover box, signature, image, highlight, drawing, or shape to move, resize, edit, or delete it anytime — even after reopening a PDF saved by LocalPDF.
-  - Full multi-step Undo/Redo (`Ctrl+Z` / `Ctrl+Y`) and automatic crash-recovery drafts.
+  - **Add & Replace Text:** Add new text boxes anywhere (with Left/Center/Right alignment), or drag **Cover & Text** over existing text (on both digital and scanned PDFs) to match the paper background color and type replacement text on top, with built-in Arabic/Persian/Urdu RTL shaping and bidirectional text support.
+  - **Signatures & Images:** Draw a smooth handwritten signature (with stroke undo and saved signature renaming), upload a photo of a signature on paper (with automatic background removal), or place images and stamps.
+  - **Markup & Forms:** Highlight, underline, strikethrough, draw freehand ink or shapes (`Box`, `Circle` with optional fill, `Line`, `Arrow`), and fill interactive PDF form fields (with an option to flatten fields on save).
+  - **Re-Editable Layers & Productivity:** Multi-select (`Shift+Click` or marquee drag), nudge with arrow keys, copy/paste/duplicate (`Ctrl+C`/`V`/`D`), resize from any corner, and re-edit items anytime — even after reopening a PDF saved by LocalPDF.
+  - Full multi-step Undo/Redo (`Ctrl+Z` / `Ctrl+Y`), unsaved-changes guard on navigation/close, and automatic crash-recovery drafts.
+
+- **Images, Security & Privacy**
+  - **Images & PDF:** Combine JPG, PNG (with transparency), and WebP images into a PDF (with drag-to-reorder, EXIF orientation, lossless JPEG passthrough, and A4/Letter/Fit layouts), or export PDF pages to PNG, JPG, or WebP at 150 or 300 DPI.
+  - **Protect & Unlock PDF:** Lock PDFs offline with strong **AES-256** password protection or remove existing passwords.
+  - **Metadata & Privacy:** View and edit PDF properties (Title, Author, Subject, Keywords, Creator, Producer) or clear all properties and hidden document details before sharing.
 
 - **Safe File Handling**
   - All tools default to **Save as Copy** with automatic collision-safe naming (`_edited.pdf`, `_compressed.pdf`, `_merged.pdf`).
@@ -109,17 +116,18 @@ localpdf/
 │   │   ├── layout/             # Navigation sidebar and search header
 │   │   ├── hub/                # Tools dashboard
 │   │   ├── browser/            # Folder browser, search results, quick preview
-│   │   ├── viewer/             # Document viewer, search, and form filling
-│   │   └── tools/              # Merge, Split, Compress, Organize, and Edit tools
+│   │   ├── viewer/             # Multi-tab document viewer, text layer, search, print, forms
+│   │   └── tools/              # Merge, Split, Compress, Organize, Edit, Images, Protect, Metadata
 │   ├── lib/                    # Typed IPC client and shared data models
 │   └── stores/                 # Application state
 └── src-tauri/                  # Rust backend
     ├── resources/              # Local build input location for pdfium.dll (gitignored)
+    ├── nsis/ & wix/            # NSIS & MSI installer uninstall cleanup hooks
     ├── src/
-    │   ├── commands/           # IPC command handlers
+    │   ├── commands/           # Domain-split IPC handlers (library, viewer, tools, editor)
     │   ├── fs_safe/            # Atomic save transactions and Recycle Bin actions
     │   ├── index/              # SQLite FTS5 full-text index and folder watcher
-    │   └── pdf/                # Rendering, merge/split, compression, text/form editing
+    │   └── pdf/                # Rendering, printing, merge/split, compression, images, AES-256, metadata, editor
     └── tests/                  # End-to-end integration tests
 ```
 

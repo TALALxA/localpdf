@@ -153,11 +153,11 @@ pub fn execute_commit_pdf_edits(
             let mut loaded_doc = if let Some(ref stripped) = stripped_source_bytes {
                 pdfium
                     .load_pdf_from_byte_slice(stripped, None)
-                    .map_err(|e| format!("Failed opening stripped base PDF for editing: {e}"))?
+                    .map_err(|e| crate::pdf::common::friendly_pdfium_error(&e))?
             } else {
                 pdfium
                     .load_pdf_from_file(src_path, pwd_ref)
-                    .map_err(|e| format!("Failed opening PDF for editing: {e}"))?
+                    .map_err(|e| crate::pdf::common::friendly_pdfium_error(&e))?
             };
             let mut doc = if pwd_ref.is_some() {
                 let mut clean_doc = pdfium
@@ -205,7 +205,7 @@ pub fn execute_commit_pdf_edits(
             .with_pdfium(|pdfium| {
                 let mut doc = pdfium
                     .load_pdf_from_byte_slice(&edited_bytes, None)
-                    .map_err(|e| format!("Failed reloading PDF for flattening: {e}"))?;
+                    .map_err(|e| crate::pdf::common::friendly_pdfium_error(&e))?;
                 let count = doc.pages().len();
                 for idx in 0..count {
                     if let Ok(mut page) = doc.pages_mut().get(idx) {
@@ -280,6 +280,10 @@ pub fn execute_commit_pdf_edits(
         };
         edited_bytes = embed_editable_overlay(&edited_bytes, &overlay_pdf_bytes, &overlay_state)
             .map_err(SafeSaveError::io_error)?;
+    }
+
+    if let Some(branded) = crate::pdf::common::replace_pdfium_branding_in_bytes(&edited_bytes) {
+        edited_bytes = branded;
     }
 
     // Commit atomically (`.tmp` write, fsync, PDFium verify, lock check, Recycle Bin swap)

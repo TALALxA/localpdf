@@ -174,13 +174,22 @@ fn arabic_forms(c: char) -> Option<ArabicForms> {
         '\u{0648}' => ('\u{FEED}', '\u{FEEE}', None, None), // و
         '\u{0649}' => ('\u{FEEF}', '\u{FEF0}', None, None), // ى
         '\u{064A}' => ('\u{FEF1}', '\u{FEF2}', Some('\u{FEF3}'), Some('\u{FEF4}')), // ي
-        // Common Persian / Urdu letters present in Windows system fonts
+        // Common Persian / Urdu / Kurdish letters present in Windows system fonts
+        '\u{0679}' => ('\u{FB66}', '\u{FB67}', Some('\u{FB68}'), Some('\u{FB69}')), // ٹ (Urdu Tteh)
         '\u{067E}' => ('\u{FB56}', '\u{FB57}', Some('\u{FB58}'), Some('\u{FB59}')), // پ
         '\u{0686}' => ('\u{FB7A}', '\u{FB7B}', Some('\u{FB7C}'), Some('\u{FB7D}')), // چ
-        '\u{0698}' => ('\u{FB8A}', '\u{FB8B}', None, None), // ژ
+        '\u{0688}' => ('\u{FB88}', '\u{FB89}', None, None),                         // ڈ (Urdu Ddal)
+        '\u{0691}' => ('\u{FB8C}', '\u{FB8D}', None, None),                         // ڑ (Urdu Rreh)
+        '\u{0698}' => ('\u{FB8A}', '\u{FB8B}', None, None),                         // ژ
+        '\u{06A4}' => ('\u{FB6A}', '\u{FB6B}', Some('\u{FB6C}'), Some('\u{FB6D}')), // ڤ (Veh)
         '\u{06A9}' => ('\u{FB8E}', '\u{FB8F}', Some('\u{FB90}'), Some('\u{FB91}')), // ک
         '\u{06AF}' => ('\u{FB92}', '\u{FB93}', Some('\u{FB94}'), Some('\u{FB95}')), // گ
+        '\u{06BA}' => ('\u{FB9E}', '\u{FB9F}', None, None),                         // ں (Urdu Noon Ghunna)
+        '\u{06BE}' => ('\u{FBAA}', '\u{FBAB}', Some('\u{FBAC}'), Some('\u{FBAD}')), // ھ (Urdu Doachashmee Heh)
+        '\u{06C1}' => ('\u{FBA6}', '\u{FBA7}', Some('\u{FBA8}'), Some('\u{FBA9}')), // ہ (Urdu Heh Goal)
         '\u{06CC}' => ('\u{FBFC}', '\u{FBFD}', Some('\u{FBFE}'), Some('\u{FBFF}')), // ی
+        '\u{06D2}' => ('\u{FBAE}', '\u{FBAF}', None, None),                         // ے (Urdu Yeh Barree)
+        '\u{06D5}' => ('\u{FEE9}', '\u{FEEA}', None, None),                         // ە (Kurdish Ae)
         _ => return None,
     };
     Some(ArabicForms {

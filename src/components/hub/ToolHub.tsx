@@ -2,8 +2,11 @@ import {
   Combine,
   FileDown,
   FilePenLine,
+  ImagePlus,
   LayoutPanelTop,
+  Lock,
   Scissors,
+  ShieldCheck,
 } from 'lucide-react';
 import type { ToolId } from '../../lib/types';
 import { useAppStore } from '../../stores/appStore';
@@ -73,6 +76,39 @@ const TOOL_CARDS: ToolCardSpec[] = [
     hoverBorder: 'hover:border-violet-500/60 dark:hover:border-violet-500/60',
     hoverTitle: 'group-hover:text-violet-600 dark:group-hover:text-violet-400',
     icon: FilePenLine,
+  },
+  {
+    id: 'images',
+    title: 'Images & PDF',
+    description:
+      'Combine JPG, PNG, or WebP images into a PDF, or export pages as images.',
+    accent:
+      'bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border-indigo-500/20',
+    hoverBorder: 'hover:border-indigo-500/60 dark:hover:border-indigo-500/60',
+    hoverTitle: 'group-hover:text-indigo-600 dark:group-hover:text-indigo-400',
+    icon: ImagePlus,
+  },
+  {
+    id: 'protect',
+    title: 'Protect & Unlock',
+    description:
+      'Lock PDFs with a password or remove an existing password.',
+    accent:
+      'bg-teal-500/10 text-teal-600 dark:text-teal-400 border-teal-500/20',
+    hoverBorder: 'hover:border-teal-500/60 dark:hover:border-teal-500/60',
+    hoverTitle: 'group-hover:text-teal-600 dark:group-hover:text-teal-400',
+    icon: Lock,
+  },
+  {
+    id: 'metadata',
+    title: 'Metadata & Privacy',
+    description:
+      'Edit document properties or remove hidden author and app details.',
+    accent:
+      'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/20',
+    hoverBorder: 'hover:border-amber-500/60 dark:hover:border-amber-500/60',
+    hoverTitle: 'group-hover:text-amber-600 dark:group-hover:text-amber-400',
+    icon: ShieldCheck,
   },
 ];
 

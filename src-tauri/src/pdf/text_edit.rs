@@ -61,11 +61,11 @@ pub fn sample_region_background_hex(
         let doc = if let Some(ref clean_bytes) = stripped_bytes {
             pdfium
                 .load_pdf_from_byte_slice(clean_bytes.as_slice(), None)
-                .map_err(|e| format!("Failed opening PDF for sampling: {e}"))?
+                .map_err(|e| crate::pdf::common::friendly_pdfium_error(&e))?
         } else {
             pdfium
                 .load_pdf_from_file(pdf_path, pwd_ref)
-                .map_err(|e| format!("Failed opening PDF for sampling: {e}"))?
+                .map_err(|e| crate::pdf::common::friendly_pdfium_error(&e))?
         };
         let idx_u16 =
             u16::try_from(page_index).map_err(|_| "Page index out of bounds".to_string())?;

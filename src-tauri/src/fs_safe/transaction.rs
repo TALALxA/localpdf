@@ -184,6 +184,16 @@ pub fn commit_pdf_bytes_safely(
     mode: SaveMode,
     pdf_engine: &PdfEngine,
 ) -> Result<SafeSaveOutcome, SafeSaveError> {
+    commit_pdf_bytes_safely_with_password(pdf_bytes, expected_pages, mode, pdf_engine, None)
+}
+
+pub fn commit_pdf_bytes_safely_with_password(
+    pdf_bytes: &[u8],
+    expected_pages: u32,
+    mode: SaveMode,
+    pdf_engine: &PdfEngine,
+    verify_password: Option<&str>,
+) -> Result<SafeSaveOutcome, SafeSaveError> {
     if expected_pages == 0 {
         return Err(SafeSaveError::verify_failed(
             "Refusing to save a PDF with 0 pages.",
@@ -262,8 +272,8 @@ pub fn commit_pdf_bytes_safely(
     // Verify output PDF integrity via PDFium before touching the target path
     let verify_res = pdf_engine.with_pdfium(|pdfium| {
         let doc = pdfium
-            .load_pdf_from_file(&tmp_path, None)
-            .map_err(|e| format!("Output PDF verification failed to parse file: {e}"))?;
+            .load_pdf_from_file(&tmp_path, verify_password)
+            .map_err(|e| crate::pdf::common::friendly_pdfium_error(&e))?;
         let actual_pages = u32::from(doc.pages().len());
         if actual_pages != expected_pages {
             return Err(format!(

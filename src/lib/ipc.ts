@@ -9,7 +9,11 @@ import type {
   CompressionAnalysisItem,
   CompressionMode,
   EditableOverlayState,
+  ExportImagesProgressPayload,
+  ExportPdfImagesRequest,
+  ExportPdfImagesResult,
   FolderContents,
+  ImagesToPdfRequest,
   InDocSearchMatch,
   IndexedPdfRecord,
   LibrarySearchHit,
@@ -18,6 +22,11 @@ import type {
   PdfDocumentInfo,
   PdfEditCommitRequest,
   PdfFormFieldInfo,
+  PdfMetadataInfo,
+  PdfPageTextSpan,
+  PrintDocumentOutcome,
+  PrintProgressPayload,
+  ProtectPdfRequest,
   RecoveryDraftEnvelope,
   SafeSaveError,
   SafeSaveOutcome,
@@ -26,6 +35,8 @@ import type {
   SplitExecutionResult,
   SplitModeSpec,
   ThemePreference,
+  UnlockPdfRequest,
+  UpdatePdfMetadataRequest,
 } from './types';
 
 function isTauriRuntime(): boolean {
@@ -226,6 +237,130 @@ export async function searchInPdf(
     matchCase: opts?.matchCase ?? false,
     wholeWord: opts?.wholeWord ?? false,
   });
+}
+
+export async function getPdfPageTextLayer(
+  path: string,
+  pageIndex: number,
+  password?: string
+): Promise<PdfPageTextSpan[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<PdfPageTextSpan[]>('get_pdf_page_text_layer_cmd', {
+    path,
+    pageIndex,
+    password: password ?? null,
+  });
+}
+
+export async function printPdfDocument(
+  path: string,
+  password?: string
+): Promise<PrintDocumentOutcome> {
+  if (!isTauriRuntime()) {
+    return { printedPages: 0, cancelled: true };
+  }
+  return invoke<PrintDocumentOutcome>('print_pdf_cmd', {
+    path,
+    password: password ?? null,
+  });
+}
+
+export async function subscribePrintProgress(
+  onProgress: (payload: PrintProgressPayload) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<PrintProgressPayload>('print-progress', (event) => {
+    if (event.payload) onProgress(event.payload);
+  });
+}
+
+// --- Images <-> PDF, Password Protect/Unlock & Metadata ---
+
+export async function pickImageFiles(
+  multiple = true,
+  title = 'Select Images'
+): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  const selected = await open({
+    multiple,
+    directory: false,
+    title,
+    filters: [
+      {
+        name: 'Images (JPG, PNG, WebP)',
+        extensions: ['jpg', 'jpeg', 'png', 'webp'],
+      },
+    ],
+  });
+  if (!selected) return [];
+  return Array.isArray(selected) ? selected : [selected];
+}
+
+export async function renderImageThumbnailBlobUrl(
+  path: string,
+  maxDim = 240
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error('Image preview requires the desktop runtime.');
+  }
+  const raw = await invoke<ArrayBuffer | Uint8Array>(
+    'render_image_thumbnail_png_cmd',
+    { path, maxDim }
+  );
+  const blob = new Blob([toBlobArrayBuffer(raw)], { type: 'image/png' });
+  return URL.createObjectURL(blob);
+}
+
+export async function imagesToPdf(
+  request: ImagesToPdfRequest
+): Promise<SafeSaveOutcome> {
+  return invoke<SafeSaveOutcome>('images_to_pdf_cmd', { request });
+}
+
+export async function exportPdfToImages(
+  request: ExportPdfImagesRequest
+): Promise<ExportPdfImagesResult> {
+  return invoke<ExportPdfImagesResult>('export_pdf_to_images_cmd', { request });
+}
+
+export async function subscribeExportImagesProgress(
+  onProgress: (payload: ExportImagesProgressPayload) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<ExportImagesProgressPayload>(
+    'export-images-progress',
+    (event) => {
+      if (event.payload) onProgress(event.payload);
+    }
+  );
+}
+
+export async function protectPdf(
+  request: ProtectPdfRequest
+): Promise<SafeSaveOutcome> {
+  return invoke<SafeSaveOutcome>('protect_pdf_cmd', { request });
+}
+
+export async function unlockPdf(
+  request: UnlockPdfRequest
+): Promise<SafeSaveOutcome> {
+  return invoke<SafeSaveOutcome>('unlock_pdf_cmd', { request });
+}
+
+export async function inspectPdfMetadata(
+  path: string,
+  password?: string
+): Promise<PdfMetadataInfo> {
+  return invoke<PdfMetadataInfo>('inspect_pdf_metadata_cmd', {
+    path,
+    password: password ?? null,
+  });
+}
+
+export async function updatePdfMetadata(
+  request: UpdatePdfMetadataRequest
+): Promise<SafeSaveOutcome> {
+  return invoke<SafeSaveOutcome>('update_pdf_metadata_cmd', { request });
 }
 
 // --- Safe Save, Merge, Organize & Split ---
@@ -542,12 +677,20 @@ export async function subscribeLibraryUpdated(
   });
 }
 
+const IMAGE_DROP_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp'];
+
+function isSupportedImagePath(p: string): boolean {
+  const lower = p.toLowerCase();
+  return IMAGE_DROP_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+
 export async function subscribeNativeFileDrop(handlers: {
   onHoverChange: (hovering: boolean) => void;
   onDropPdfPaths: (paths: string[]) => void;
+  onDropImagePaths?: (paths: string[]) => void;
   onDropNonPdf?: (rejectedCount: number) => void;
 }): Promise<UnlistenFn> {
-  if (!isTauriRuntime()) return () => { };
+  if (!isTauriRuntime()) return () => {};
   return getCurrentWebview().onDragDropEvent((event) => {
     const payload = event.payload;
     if (payload.type === 'enter' || payload.type === 'over') {
@@ -556,12 +699,23 @@ export async function subscribeNativeFileDrop(handlers: {
       handlers.onHoverChange(false);
     } else if (payload.type === 'drop') {
       handlers.onHoverChange(false);
-      const pdfs = payload.paths.filter((p) =>
-        p.toLowerCase().endsWith('.pdf')
-      );
-      const rejected = payload.paths.length - pdfs.length;
+      const pdfs: string[] = [];
+      const images: string[] = [];
+      let rejected = 0;
+      for (const p of payload.paths) {
+        if (p.toLowerCase().endsWith('.pdf')) {
+          pdfs.push(p);
+        } else if (handlers.onDropImagePaths && isSupportedImagePath(p)) {
+          images.push(p);
+        } else {
+          rejected += 1;
+        }
+      }
       if (pdfs.length > 0) {
         handlers.onDropPdfPaths(pdfs);
+      }
+      if (images.length > 0 && handlers.onDropImagePaths) {
+        handlers.onDropImagePaths(images);
       }
       if (rejected > 0 && handlers.onDropNonPdf) {
         handlers.onDropNonPdf(rejected);

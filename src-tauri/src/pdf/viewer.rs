@@ -1,5 +1,7 @@
 use crate::index::db::{file_size_and_mtime, normalize_path_str};
-use crate::pdf::common::{encode_rgba_to_png_fast, zeroize_optional_password};
+use crate::pdf::common::{
+    encode_rgba_to_png_fast, friendly_pdfium_error, zeroize_optional_password,
+};
 use crate::pdf::engine::PdfEngine;
 use pdfium_render::prelude::*;
 use serde::Serialize;
@@ -135,6 +137,18 @@ pub struct InDocSearchMatch {
     pub rects: Vec<NormalizedRect>,
 }
 
+/// A positioned text segment on a PDF page for native drag-selection and `Ctrl+C` copy.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfPageTextSpan {
+    pub text: String,
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub dir: &'static str,
+}
+
 impl PdfEngine {
     /// Opens a PDF and extracts full viewer metadata: per-page dimensions, rotation,
     /// and the recursive bookmarks/outline tree.
@@ -240,7 +254,7 @@ impl PdfEngine {
                     author: None,
                     pages: Vec::new(),
                     bookmarks: Vec::new(),
-                    error_message: Some(format!("Unable to open PDF: {err}")),
+                    error_message: Some(friendly_pdfium_error(&err)),
                 }),
             }
         });
@@ -327,11 +341,11 @@ impl PdfEngine {
             let doc = if let Some(ref clean_bytes) = stripped_bytes {
                 pdfium
                     .load_pdf_from_byte_slice(clean_bytes.as_slice(), None)
-                    .map_err(|e| format!("Failed to load stripped PDF for rendering: {e}"))?
+                    .map_err(|e| friendly_pdfium_error(&e))?
             } else {
                 pdfium
                     .load_pdf_from_file(pdf_path, pwd_ref)
-                    .map_err(|e| format!("Failed to load PDF for rendering: {e}"))?
+                    .map_err(|e| friendly_pdfium_error(&e))?
             };
 
             let idx_u16 = u16::try_from(page_index)
@@ -400,7 +414,7 @@ impl PdfEngine {
             let pwd_ref = zeroizing_pwd.as_ref().map(|z| z.as_str());
             let doc = pdfium
                 .load_pdf_from_file(pdf_path, pwd_ref)
-                .map_err(|e| format!("Failed to open PDF for search: {e}"))?;
+                .map_err(|e| friendly_pdfium_error(&e))?;
 
             let mut matches = Vec::new();
             let search_opts = PdfSearchOptions::new()
@@ -451,6 +465,74 @@ impl PdfEngine {
             }
 
             Ok(matches)
+        })
+    }
+
+    /// Extracts positioned text spans for a single page in top-left normalized `[0.0..1.0]`
+    /// coordinates so the Viewer can render a transparent selectable HTML text layer.
+    pub fn extract_page_text_spans(
+        &self,
+        pdf_path: &Path,
+        page_index: u32,
+        password: Option<String>,
+    ) -> Result<Vec<PdfPageTextSpan>, String> {
+        if !pdf_path.is_file() {
+            return Err("PDF file does not exist.".to_string());
+        }
+
+        let zeroizing_pwd = zeroize_optional_password(password);
+
+        self.with_pdfium(|pdfium| {
+            let pwd_ref = zeroizing_pwd.as_ref().map(|z| z.as_str());
+            let doc = pdfium
+                .load_pdf_from_file(pdf_path, pwd_ref)
+                .map_err(|e| friendly_pdfium_error(&e))?;
+
+            let idx_u16 = u16::try_from(page_index)
+                .map_err(|_| format!("Page index {page_index} out of bounds."))?;
+            let page = doc
+                .pages()
+                .get(idx_u16)
+                .map_err(|e| format!("Failed to load page {}: {e}", page_index + 1))?;
+
+            let page_w = page.width().value.max(1.0);
+            let page_h = page.height().value.max(1.0);
+
+            let Ok(text_page) = page.text() else {
+                return Ok(Vec::new());
+            };
+
+            let mut spans = Vec::new();
+            for segment in text_page.segments().iter() {
+                let raw_text = segment.text();
+                if raw_text.trim().is_empty() {
+                    continue;
+                }
+                let b = segment.bounds();
+                let left = (b.left().value / page_w).clamp(0.0, 1.0);
+                let right = (b.right().value / page_w).clamp(0.0, 1.0);
+                let top = (1.0 - (b.top().value / page_h)).clamp(0.0, 1.0);
+                let bottom = (1.0 - (b.bottom().value / page_h)).clamp(0.0, 1.0);
+
+                let width = (right - left).max(0.002);
+                let height = (bottom - top).max(0.006);
+                let dir = if crate::pdf::rtl_shaping::contains_rtl_script(&raw_text) {
+                    "rtl"
+                } else {
+                    "ltr"
+                };
+
+                spans.push(PdfPageTextSpan {
+                    text: raw_text,
+                    left,
+                    top,
+                    width,
+                    height,
+                    dir,
+                });
+            }
+
+            Ok(spans)
         })
     }
 }
@@ -599,5 +681,13 @@ mod tests {
                 .len(),
             1
         );
+
+        // Verify normalized text-span extraction for native Viewer text selection
+        let spans = engine
+            .extract_page_text_spans(&pdf_path, 0, None)
+            .expect("extract page text spans");
+        assert!(!spans.is_empty());
+        assert!(spans.iter().any(|s| s.text.contains("LocalPDF")));
+        assert!(spans.iter().all(|s| s.width > 0.0 && s.height > 0.0 && s.dir == "ltr"));
     }
 }

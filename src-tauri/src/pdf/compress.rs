@@ -438,7 +438,8 @@ pub fn compress_pdf_in_memory_cancellable(
 
     // Baseline fallback bytes (if encrypted, we use normalized unlocked bytes; otherwise exact raw_disk_bytes)
     let baseline_bytes = if was_encrypted {
-        normalized_pdfium_bytes
+        crate::pdf::common::replace_pdfium_branding_in_bytes(&normalized_pdfium_bytes)
+            .unwrap_or(normalized_pdfium_bytes)
     } else {
         raw_disk_bytes
     };
@@ -1139,6 +1140,9 @@ fn optimize_pdf_structure(
     cancel.check()?;
     // Deduplicate byte-identical stream objects (e.g. repeated company logo across 25 pages)
     deduplicate_identical_streams(doc, cancel)?;
+
+    cancel.check()?;
+    crate::pdf::common::replace_pdfium_info_branding(doc);
 
     cancel.check()?;
     // Prune all unreferenced objects (including stripped `/Thumb`, `/Metadata`, and deduplicated streams)

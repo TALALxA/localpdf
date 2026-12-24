@@ -42,6 +42,7 @@ export function App() {
   const setDraggingFiles = useAppStore((s) => s.setDraggingFiles);
   const openPdfInViewer = useAppStore((s) => s.openPdfInViewer);
   const handleDroppedPdfs = useAppStore((s) => s.handleDroppedPdfs);
+  const handleDroppedImages = useAppStore((s) => s.handleDroppedImages);
   const bumpLibraryRefresh = useAppStore((s) => s.bumpLibraryRefresh);
   const unsavedWork = useAppStore((s) => s.unsavedWork);
   const pendingUnsavedAction = useAppStore((s) => s.pendingUnsavedAction);
@@ -181,11 +182,14 @@ export function App() {
       onDropPdfPaths: (paths) => {
         void handleDroppedPdfs(paths);
       },
+      onDropImagePaths: (paths) => {
+        handleDroppedImages(paths);
+      },
       onDropNonPdf: (rejected) => {
         showGlobalToast(
           rejected === 1
-            ? 'Skipped 1 non-PDF file. Only PDF files are supported.'
-            : `Skipped ${rejected} non-PDF files. Only PDF files are supported.`
+            ? 'Skipped 1 unsupported file. Drop PDF or JPG/PNG/WebP images.'
+            : `Skipped ${rejected} unsupported files. Drop PDF or JPG/PNG/WebP images.`
         );
       },
     }).then((fn) => {
@@ -194,7 +198,7 @@ export function App() {
     });
 
     void subscribeWindowCloseRequested(
-      () => useAppStore.getState().unsavedWork !== null,
+      () => useAppStore.getState().hasAnyUnsavedWorkForClose().dirty,
       (proceedClose) => {
         useAppStore
           .getState()
@@ -215,6 +219,7 @@ export function App() {
   }, [
     openPdfInViewer,
     handleDroppedPdfs,
+    handleDroppedImages,
     setDraggingFiles,
     bumpLibraryRefresh,
     showGlobalToast,
@@ -254,7 +259,7 @@ export function App() {
             <div className="px-6 py-4 rounded-xl bg-white dark:bg-zinc-900 shadow-lg border border-rose-500/30 flex items-center gap-3">
               <FileUp className="w-5 h-5 text-rose-600 dark:text-rose-400" />
               <span className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-                Drop PDF files here
+                Drop PDF or image files here
               </span>
             </div>
           </div>

@@ -7,14 +7,19 @@ $ErrorActionPreference = 'Stop'
 $ReleaseTag = 'chromium/8193'
 $DownloadUrl = "https://github.com/bblanchon/pdfium-binaries/releases/download/$ReleaseTag/pdfium-win-x64.tgz"
 $ExpectedSha256 = '7AF887B8D1644395B5B2F536C67E58C8901E6CD5D3AE78B6D1AA94E6CB92017F'
+$ExpectedDllSha256 = 'C77F05E64E9F096BF2F1259CB0223510463C895232E4AA4ECA210A4F5C972341'
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $ResourcesDir = Join-Path $RepoRoot 'src-tauri\resources'
 $TargetDll = Join-Path $ResourcesDir 'pdfium.dll'
 
 if ((Test-Path $TargetDll) -and -not $Force) {
-    Write-Host "[setup-pdfium] pdfium.dll already exists at $TargetDll (use -Force to re-download)." -ForegroundColor Green
-    exit 0
+    $CachedDllHash = (Get-FileHash -Path $TargetDll -Algorithm SHA256).Hash.ToUpperInvariant()
+    if ($CachedDllHash -eq $ExpectedDllSha256) {
+        Write-Host "[setup-pdfium] Verified existing pdfium.dll ($CachedDllHash)." -ForegroundColor Green
+        exit 0
+    }
+    Write-Warning "[setup-pdfium] Existing pdfium.dll checksum mismatch ($CachedDllHash); re-downloading verified binary..."
 }
 
 New-Item -ItemType Directory -Force -Path $ResourcesDir | Out-Null

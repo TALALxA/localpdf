@@ -28,11 +28,13 @@ import {
   Maximize2,
   Minus,
   Plus,
+  Printer,
   RotateCcw,
   RotateCw,
   Save,
   Scissors,
   Search,
+  ShieldCheck,
   Star,
   X,
 } from 'lucide-react';
@@ -42,9 +44,11 @@ import {
   inspectPdfFormFields,
   listFavoritePdfs,
   pickSavePdfDestination,
+  printPdfDocument,
   renderPdfPageBlobUrl,
   revealInExplorer,
   searchInPdf,
+  subscribePrintProgress,
   suggestOutputCopyPath,
   toggleFavoritePdf,
 } from '../../lib/ipc';
@@ -54,10 +58,14 @@ import type {
   PdfBookmarkNode,
   PdfFormFieldInfo,
   PdfPageDimension,
+  ViewerTabSession,
 } from '../../lib/types';
 import { useAppStore } from '../../stores/appStore';
 import { FormWidgetsOverlay } from '../common/FormWidgetsOverlay';
 import { LazyPdfThumbnail } from '../common/LazyPdfThumbnail';
+import { ToastBanner, useToast } from '../common/ToastBanner';
+import { PdfTextLayer } from './PdfTextLayer';
+import { ViewerTabBar } from './ViewerTabBar';
 
 const EMPTY_PAGE_MATCHES: PageSearchOverlayMatch[] = [];
 const EMPTY_PAGE_FORMS: PdfFormFieldInfo[] = [];
@@ -182,7 +190,7 @@ const PdfPageSlot = memo(function PdfPageSlot({
         width: `${outerW}px`,
         height: `${outerH}px`,
       }}
-      className="relative bg-white shadow-md rounded-xs overflow-hidden select-none border border-slate-200/80 dark:border-zinc-800 shrink-0"
+      className="relative bg-white shadow-md rounded-xs overflow-hidden border border-slate-200/80 dark:border-zinc-800 shrink-0"
     >
       <div
         style={{
@@ -206,13 +214,23 @@ const PdfPageSlot = memo(function PdfPageSlot({
                 ? { filter: 'invert(0.88) hue-rotate(180deg)' }
                 : undefined
             }
-            className="w-full h-full block object-fill"
+            className="w-full h-full block object-fill select-none pointer-events-none"
           />
         ) : (
-          <div className="w-full h-full flex items-center justify-center text-xs text-slate-400">
+          <div className="w-full h-full flex items-center justify-center text-xs text-slate-400 select-none">
             Page {page.pageIndex + 1}
           </div>
         )}
+
+        {/* Transparent Selectable Text Layer (Ctrl+C copy, zoom & rotation aligned) */}
+        <PdfTextLayer
+          docPath={docPath}
+          pageIndex={page.pageIndex}
+          password={password}
+          innerWidthPx={innerW}
+          innerHeightPx={innerH}
+          inRenderWindow={inRenderWindow}
+        />
 
         {/* Ctrl+F Search Match Highlight Overlays */}
         {pageMatches.map(({ globalMatchIndex, match }) => {
@@ -431,30 +449,51 @@ function BookmarkTreeItem({
   );
 }
 
-export function ViewerShell() {
-  const viewerDoc = useAppStore((s) => s.viewerDoc);
-  const viewerLoading = useAppStore((s) => s.viewerLoading);
-  const viewerPasswordMemory = useAppStore((s) => s.viewerPasswordMemory);
-  const viewerInitialPage = useAppStore((s) => s.viewerInitialPage);
-  const viewerInitialSearch = useAppStore((s) => s.viewerInitialSearch);
+function ViewerDocumentPane({ tab }: { tab: ViewerTabSession }) {
+  const viewerDoc = tab.doc;
+  const viewerLoading = tab.loading;
+  const viewerPasswordMemory = tab.passwordMemory;
+  const viewerInitialPage = tab.initialPage;
+  const viewerInitialSearch = tab.initialSearch;
   const previousView = useAppStore((s) => s.preViewerView);
   const navigate = useAppStore((s) => s.navigate);
   const openTool = useAppStore((s) => s.openTool);
   const openPdfInViewer = useAppStore((s) => s.openPdfInViewer);
   const bumpLibraryRefresh = useAppStore((s) => s.bumpLibraryRefresh);
-  const setUnsavedWork = useAppStore((s) => s.setUnsavedWork);
+  const updateViewerTabViewState = useAppStore(
+    (s) => s.updateViewerTabViewState
+  );
+  const updateViewerTabFormDraft = useAppStore(
+    (s) => s.updateViewerTabFormDraft
+  );
 
   const [passwordInput, setPasswordInput] = useState('');
+  const [printing, setPrinting] = useState(false);
+  const {
+    message: viewerToast,
+    show: showViewerToast,
+    dismiss: dismissViewerToast,
+  } = useToast(4200);
 
-  // Zoom, reading mode & layout state
-  const [zoomScale, setZoomScale] = useState(1.15);
-  const [fitMode, setFitMode] = useState<'custom' | 'width' | 'page'>('width');
-  const [twoPageSpread, setTwoPageSpread] = useState(false);
-  const [viewRotation, setViewRotation] = useState<0 | 90 | 180 | 270>(0);
-  const [darkReadingMode, setDarkReadingMode] = useState(false);
+  // Zoom, reading mode & layout state initialized from this tab's saved viewState
+  const [zoomScale, setZoomScale] = useState(tab.viewState.zoomScale);
+  const [fitMode, setFitMode] = useState<'custom' | 'width' | 'page'>(
+    tab.viewState.fitMode
+  );
+  const [twoPageSpread, setTwoPageSpread] = useState(
+    tab.viewState.twoPageSpread
+  );
+  const [viewRotation, setViewRotation] = useState<0 | 90 | 180 | 270>(
+    tab.viewState.viewRotation
+  );
+  const [darkReadingMode, setDarkReadingMode] = useState(
+    tab.viewState.darkReadingMode
+  );
   const [viewportSize, setViewportSize] = useState({ width: 900, height: 700 });
-  const [currentPage, setCurrentPage] = useState(0);
-  const [pageInputText, setPageInputText] = useState('1');
+  const [currentPage, setCurrentPage] = useState(tab.viewState.currentPage);
+  const [pageInputText, setPageInputText] = useState(
+    String(tab.viewState.currentPage + 1)
+  );
 
   // Favorite & Document Info popover
   const [isFavorite, setIsFavorite] = useState(false);
@@ -462,9 +501,9 @@ export function ViewerShell() {
   const infoPopoverRef = useRef<HTMLDivElement | null>(null);
 
   // Left drawer (Thumbnails / Bookmarks)
-  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(tab.viewState.drawerOpen);
   const [drawerTab, setDrawerTab] = useState<'thumbnails' | 'bookmarks'>(
-    'thumbnails'
+    tab.viewState.drawerTab === 'outline' ? 'bookmarks' : 'thumbnails'
   );
   const [bookmarkFilter, setBookmarkFilter] = useState('');
   const [bookmarkExpandOverride, setBookmarkExpandOverride] = useState<{
@@ -473,22 +512,28 @@ export function ViewerShell() {
   } | null>(null);
 
   // Ctrl+F in-document search state
-  const [findOpen, setFindOpen] = useState(false);
-  const [findQuery, setFindQuery] = useState('');
-  const [findMatchCase, setFindMatchCase] = useState(false);
-  const [findWholeWord, setFindWholeWord] = useState(false);
+  const [findOpen, setFindOpen] = useState(tab.viewState.findOpen);
+  const [findQuery, setFindQuery] = useState(tab.viewState.findQuery);
+  const [findMatchCase, setFindMatchCase] = useState(
+    tab.viewState.findMatchCase
+  );
+  const [findWholeWord, setFindWholeWord] = useState(
+    tab.viewState.findWholeWord
+  );
   const [findMatches, setFindMatches] = useState<InDocSearchMatch[]>([]);
   const [activeMatchIdx, setActiveMatchIdx] = useState(0);
   const [findSearching, setFindSearching] = useState(false);
 
-  // In-viewer form field state
-  const [formFields, setFormFields] = useState<PdfFormFieldInfo[]>([]);
+  // In-viewer form field state (restored from tab.formDraft if user switched tabs)
+  const [formFields, setFormFields] = useState<PdfFormFieldInfo[]>(
+    tab.formDraft?.fields ?? []
+  );
   const [initialFormValues, setInitialFormValues] = useState<
     Record<string, { textValue: string; checked: boolean }>
-  >({});
+  >(tab.formDraft?.initialValues ?? {});
   const [formValues, setFormValues] = useState<
     Record<string, { textValue: string; checked: boolean }>
-  >({});
+  >(tab.formDraft?.values ?? {});
   const [flattenOnViewerSave, setFlattenOnViewerSave] = useState(false);
   const [savingFilledForm, setSavingFilledForm] = useState(false);
   const [savedFormNotice, setSavedFormNotice] = useState<string | null>(null);
@@ -496,6 +541,92 @@ export function ViewerShell() {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const pageElementsRef = useRef<Map<number, HTMLDivElement>>(new Map());
+  const latestViewStateRef = useRef(tab.viewState);
+  latestViewStateRef.current = {
+    currentPage,
+    scrollTop: scrollContainerRef.current?.scrollTop ?? tab.viewState.scrollTop,
+    zoomScale,
+    fitMode,
+    twoPageSpread,
+    viewRotation,
+    darkReadingMode,
+    drawerOpen,
+    drawerTab: drawerTab === 'bookmarks' ? 'outline' : 'thumbs',
+    findOpen,
+    findQuery,
+    findMatchCase,
+    findWholeWord,
+  };
+
+  // Persist tab viewState back to store whenever switching away / unmounting
+  useEffect(() => {
+    const tabId = tab.id;
+    return () => {
+      updateViewerTabViewState(tabId, latestViewStateRef.current);
+    };
+  }, [tab.id, updateViewerTabViewState]);
+
+  // Restore saved scroll offset when returning to a previously scrolled tab
+  const restoredScrollRef = useRef(false);
+  useEffect(() => {
+    if (
+      restoredScrollRef.current ||
+      !viewerDoc ||
+      viewerDoc.needsPassword ||
+      viewerDoc.pages.length === 0
+    ) {
+      return;
+    }
+    restoredScrollRef.current = true;
+    if (tab.viewState.scrollTop > 0 && scrollContainerRef.current) {
+      requestAnimationFrame(() => {
+        if (scrollContainerRef.current) {
+          scrollContainerRef.current.scrollTop = tab.viewState.scrollTop;
+        }
+      });
+    }
+  }, [viewerDoc, tab.viewState.scrollTop]);
+
+  // Listen for print progress updates while printing is active
+  useEffect(() => {
+    if (!printing) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void subscribePrintProgress((p) => {
+      showViewerToast(`Printing page ${p.currentPage} of ${p.totalPages}...`);
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [printing, showViewerToast]);
+
+  const handlePrint = useCallback(async () => {
+    if (!viewerDoc || viewerDoc.needsPassword || viewerDoc.pages.length === 0 || printing) {
+      return;
+    }
+    setPrinting(true);
+    try {
+      const outcome = await printPdfDocument(
+        viewerDoc.path,
+        viewerPasswordMemory
+      );
+      if (!outcome.cancelled && outcome.printedPages > 0) {
+        showViewerToast(
+          `Sent ${outcome.printedPages} ${
+            outcome.printedPages === 1 ? 'page' : 'pages'
+          } to printer.`
+        );
+      }
+    } catch (err) {
+      showViewerToast(`Print failed: ${String(err)}`);
+    } finally {
+      setPrinting(false);
+    }
+  }, [viewerDoc, viewerPasswordMemory, printing, showViewerToast]);
 
   const registerPageEl = useCallback(
     (pageIndex: number, el: HTMLDivElement | null) => {
@@ -557,7 +688,6 @@ export function ViewerShell() {
   // Sync favorite status when document changes
   useEffect(() => {
     setInfoOpen(false);
-    setViewRotation(0);
     setBookmarkFilter('');
     if (!viewerDoc) {
       setIsFavorite(false);
@@ -595,28 +725,28 @@ export function ViewerShell() {
     return () => ro.disconnect();
   }, [drawerOpen, viewerDoc?.path]);
 
-  // Apply initial page & initial search when opening a document
+  // Apply explicit initial page & initial search jumps (e.g. from Library Search)
+  const appliedJumpRef = useRef<string>('');
   useEffect(() => {
     if (!viewerDoc || viewerDoc.needsPassword || viewerDoc.pages.length === 0) {
       return;
     }
-    const target = Math.min(
-      viewerDoc.pages.length - 1,
-      Math.max(0, viewerInitialPage)
-    );
-    setCurrentPage(target);
-    setPageInputText(String(target + 1));
+    const jumpKey = `${viewerDoc.path}|${viewerInitialPage}|${viewerInitialSearch}`;
+    if (appliedJumpRef.current === jumpKey) return;
+    appliedJumpRef.current = jumpKey;
 
     if (viewerInitialSearch.trim()) {
       setFindOpen(true);
       setFindQuery(viewerInitialSearch.trim());
-    } else {
-      setFindOpen(false);
-      setFindQuery('');
-      setFindMatches([]);
     }
 
-    if (target > 0) {
+    if (viewerInitialPage > 0) {
+      const target = Math.min(
+        viewerDoc.pages.length - 1,
+        Math.max(0, viewerInitialPage)
+      );
+      setCurrentPage(target);
+      setPageInputText(String(target + 1));
       requestAnimationFrame(() => {
         scrollToPage(target);
       });
@@ -630,13 +760,16 @@ export function ViewerShell() {
     scrollToPage,
   ]);
 
-  // Inspect interactive form fields when opening a document
+  // Inspect interactive form fields when opening a document (unless already cached in tab.formDraft)
   useEffect(() => {
     setSavedFormNotice(null);
     if (!viewerDoc || viewerDoc.needsPassword || viewerDoc.errorMessage) {
       setFormFields([]);
       setInitialFormValues({});
       setFormValues({});
+      return;
+    }
+    if (tab.formDraft && tab.formDraft.fields.length > 0) {
       return;
     }
     let cancelled = false;
@@ -666,6 +799,7 @@ export function ViewerShell() {
     viewerDoc?.needsPassword,
     viewerDoc?.errorMessage,
     viewerPasswordMemory,
+    tab.formDraft,
   ]);
 
   const handleUpdateViewerFormField = useCallback(
@@ -723,23 +857,26 @@ export function ViewerShell() {
     return updates;
   }, [formFields, formValues, initialFormValues]);
 
-  // Register unsaved form edits with app-wide close/navigation guard
+  // Sync form draft state into this tab so tab switches preserve form edits and close guards work per-tab
   useEffect(() => {
-    if (modifiedFormUpdates.length > 0 && viewerDoc) {
-      setUnsavedWork({
-        source: 'viewer',
-        summary: `You have ${modifiedFormUpdates.length} unsaved form field ${
-          modifiedFormUpdates.length === 1 ? 'change' : 'changes'
-        } in "${viewerDoc.fileName}".`,
-      });
-    } else {
-      setUnsavedWork(null);
+    if (!viewerDoc || viewerDoc.needsPassword || formFields.length === 0) {
+      return;
     }
-  }, [modifiedFormUpdates.length, viewerDoc, setUnsavedWork]);
-
-  useEffect(() => {
-    return () => setUnsavedWork(null);
-  }, [setUnsavedWork]);
+    updateViewerTabFormDraft(tab.id, {
+      fields: formFields,
+      values: formValues,
+      initialValues: initialFormValues,
+      dirty: modifiedFormUpdates.length > 0,
+    });
+  }, [
+    tab.id,
+    viewerDoc,
+    formFields,
+    formValues,
+    initialFormValues,
+    modifiedFormUpdates.length,
+    updateViewerTabFormDraft,
+  ]);
 
   const handleSaveFilledFormCopy = async () => {
     if (!viewerDoc || modifiedFormUpdates.length === 0) return;
@@ -829,6 +966,12 @@ export function ViewerShell() {
           target.tagName === 'SELECT' ||
           target.isContentEditable);
 
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        void handlePrint();
+        return;
+      }
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         setFindOpen(true);
@@ -906,6 +1049,7 @@ export function ViewerShell() {
     twoPageSpread,
     currentPage,
     scrollToPage,
+    handlePrint,
   ]);
 
   // Run Ctrl+F search across open PDF
@@ -1305,6 +1449,19 @@ export function ViewerShell() {
                       </dd>
                     </div>
                   </dl>
+                  <div className="pt-2 border-t border-slate-100 dark:border-zinc-800">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInfoOpen(false);
+                        openTool('metadata', [viewerDoc.path], viewerPasswordMemory);
+                      }}
+                      className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-300 transition-colors"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      <span>Edit Metadata & Privacy</span>
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -1481,6 +1638,18 @@ export function ViewerShell() {
               }`}
             >
               <Search className="w-3.5 h-3.5" />
+            </button>
+
+            {/* Native Windows Print (Ctrl+P) */}
+            <button
+              type="button"
+              disabled={printing}
+              onClick={() => void handlePrint()}
+              aria-label="Print PDF"
+              title="Print PDF (Ctrl+P)"
+              className="p-1.5 rounded-lg bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300 hover:text-slate-900 dark:hover:text-zinc-100 disabled:opacity-45 transition-colors"
+            >
+              <Printer className="w-3.5 h-3.5" />
             </button>
           </div>
         )}
@@ -1894,6 +2063,88 @@ export function ViewerShell() {
             </div>
           )}
         </div>
+      </div>
+      <ToastBanner message={viewerToast} onDismiss={dismissViewerToast} />
+    </div>
+  );
+}
+
+export function ViewerShell() {
+  const viewerTabs = useAppStore((s) => s.viewerTabs);
+  const activeViewerTabId = useAppStore((s) => s.activeViewerTabId);
+  const switchViewerTab = useAppStore((s) => s.switchViewerTab);
+  const closeViewerTab = useAppStore((s) => s.closeViewerTab);
+  const openNewViewerTabViaDialog = useAppStore(
+    (s) => s.openNewViewerTabViaDialog
+  );
+  const navigate = useAppStore((s) => s.navigate);
+
+  const activeTab =
+    viewerTabs.find((t) => t.id === activeViewerTabId) ?? viewerTabs[0] ?? null;
+
+  // Multi-tab keyboard shortcuts: Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+W, Ctrl+O
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (e.key === 'Tab' && viewerTabs.length > 1 && activeTab) {
+        e.preventDefault();
+        const curIdx = viewerTabs.findIndex((t) => t.id === activeTab.id);
+        const delta = e.shiftKey ? -1 : 1;
+        const nextIdx =
+          (curIdx + delta + viewerTabs.length) % viewerTabs.length;
+        switchViewerTab(viewerTabs[nextIdx].id);
+        return;
+      }
+      const lower = e.key.toLowerCase();
+      if (lower === 'w' && activeTab) {
+        e.preventDefault();
+        closeViewerTab(activeTab.id);
+        return;
+      }
+      if (lower === 'o') {
+        e.preventDefault();
+        void openNewViewerTabViaDialog();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    viewerTabs,
+    activeTab,
+    switchViewerTab,
+    closeViewerTab,
+    openNewViewerTabViaDialog,
+  ]);
+
+  if (!activeTab) {
+    return (
+      <div className="h-full flex flex-col items-center justify-center p-8 text-center">
+        <FileText className="w-10 h-10 text-slate-400 mb-3" />
+        <p className="text-sm text-slate-600 dark:text-zinc-400">
+          No PDF currently open.
+        </p>
+        <button
+          type="button"
+          onClick={() => navigate('hub')}
+          className="mt-4 px-4 py-2 rounded-lg text-sm font-medium bg-rose-600 text-white"
+        >
+          Back to Tools
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="h-full flex flex-col overflow-hidden">
+      <ViewerTabBar
+        tabs={viewerTabs}
+        activeTabId={activeTab.id}
+        onSelectTab={switchViewerTab}
+        onCloseTab={closeViewerTab}
+        onOpenNewTab={() => void openNewViewerTabViaDialog()}
+      />
+      <div className="flex-1 min-h-0 overflow-hidden">
+        <ViewerDocumentPane key={activeTab.id} tab={activeTab} />
       </div>
     </div>
   );

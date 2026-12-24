@@ -47,6 +47,10 @@
       "nsis": {
         "installerIcon": "icons/icon.ico",
         "installerHooks": "nsis/hooks.nsh"
+      },
+      "wix": {
+        "fragmentPaths": ["wix/cleanup.wxs"],
+        "componentRefs": ["LocalPdfRuntimeDataCleanup"]
       }
     },
     "fileAssociations": [

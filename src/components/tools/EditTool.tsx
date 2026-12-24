@@ -1,35 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlignCenter,
-  AlignLeft,
-  AlignRight,
   ArrowLeft,
-  Bold,
-  CheckSquare,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  Copy,
-  Eraser,
   FilePenLine,
   FilePlus2,
-  Highlighter,
   History,
-  ImagePlus,
-  Italic,
-  LayoutPanelLeft,
-  Maximize2,
-  Minus,
-  MousePointer,
-  PenTool,
-  Plus,
-  Redo2,
-  RotateCw,
-  Save,
-  Trash2,
-  Type,
-  Undo2,
-  X,
 } from 'lucide-react';
 import {
   clearRecoveryDraft,
@@ -65,6 +39,8 @@ import {
   SaveErrorBanner,
   SaveSuccessBanner,
 } from './ToolCommon';
+import { EditInspectorBar } from './edit/EditInspectorBar';
+import { EditToolbar } from './edit/EditToolbar';
 import { EditVectorOverlay } from './edit/EditVectorOverlay';
 import { EditorThumbButton } from './edit/EditorThumbButton';
 import {
@@ -72,7 +48,6 @@ import {
   CornerResizeHandles,
   makeId,
   measureImageDimensions,
-  rotateDataUrl90Cw,
 } from './edit/geometry';
 import {
   cloneClipboardOntoPage,
@@ -83,11 +58,7 @@ import {
   type OverlayClipboardPayload,
 } from './edit/selectionOps';
 import {
-  ALL_MARKUP_TOOLS,
-  COLOR_PRESETS,
   EMPTY_SNAPSHOT,
-  FONT_FAMILIES,
-  MARKUP_GROUPS,
   MAX_HISTORY_STEPS,
   type EditorPrimaryMode,
   type EditorSnapshot,
@@ -1716,931 +1687,87 @@ export function EditTool() {
   return (
     <div className="h-full flex flex-col overflow-hidden bg-slate-100 dark:bg-zinc-950">
       {/* Top Primary Editor Bar */}
-      <div className="px-3.5 py-2 bg-white dark:bg-zinc-900 border-b border-slate-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2 shrink-0">
-        {/* Left: Back, Sidebar toggle, Filename, Page stepper, Undo/Redo */}
-        <div className="flex items-center gap-1.5 min-w-0">
-          <button
-            type="button"
-            onClick={() => navigate('hub')}
-            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800"
-            title="Back to Tools"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Tools</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setSidebarOpen((v) => !v)}
-            aria-label="Toggle page thumbnails"
-            aria-expanded={sidebarOpen}
-            className={`p-1.5 rounded-lg transition-colors ${
-              sidebarOpen
-                ? 'bg-slate-200/80 dark:bg-zinc-800 text-slate-900 dark:text-zinc-100'
-                : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-zinc-800'
-            }`}
-            title="Toggle page thumbnails"
-          >
-            <LayoutPanelLeft className="w-4 h-4" />
-          </button>
-
-          <span
-            className="text-xs font-semibold text-slate-800 dark:text-zinc-100 truncate max-w-[130px] lg:max-w-[200px] px-1"
-            title={docInfo?.fileName}
-          >
-            {docInfo?.fileName ?? 'Loading...'}
-          </span>
-
-          {totalPages > 1 && (
-            <div className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-lg bg-slate-100 dark:bg-zinc-800 text-[11px] shrink-0">
-              <button
-                type="button"
-                disabled={activePage <= 0}
-                onClick={() => {
-                  setActivePage((p) => Math.max(0, p - 1));
-                  setSelectedIds(new Set());
-                }}
-                aria-label="Previous page"
-                title="Previous page"
-                className="p-0.5 rounded hover:text-rose-600 disabled:opacity-35"
-              >
-                <ChevronLeft className="w-3.5 h-3.5" />
-              </button>
-              <span className="tabular-nums font-medium px-0.5 text-slate-700 dark:text-zinc-200">
-                {activePage + 1}/{totalPages}
-              </span>
-              <button
-                type="button"
-                disabled={activePage >= totalPages - 1}
-                onClick={() => {
-                  setActivePage((p) => Math.min(totalPages - 1, p + 1));
-                  setSelectedIds(new Set());
-                }}
-                aria-label="Next page"
-                title="Next page"
-                className="p-0.5 rounded hover:text-rose-600 disabled:opacity-35"
-              >
-                <ChevronRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
-
-          <div className="h-4 w-px bg-slate-200 dark:bg-zinc-800 mx-0.5" />
-
-          <button
-            type="button"
-            disabled={past.length === 0}
-            onClick={handleUndo}
-            aria-label="Undo"
-            title="Undo (Ctrl+Z)"
-            className="p-1.5 rounded-lg text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-35"
-          >
-            <Undo2 className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            disabled={future.length === 0}
-            onClick={handleRedo}
-            aria-label="Redo"
-            title="Redo (Ctrl+Y)"
-            className="p-1.5 rounded-lg text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-35"
-          >
-            <Redo2 className="w-4 h-4" />
-          </button>
-        </div>
-
-        {/* Center: Clean Mode Switcher */}
-        {docInfo && !docInfo.needsPassword && !docInfo.errorMessage && (
-          <div className="flex items-center gap-1 bg-slate-100 dark:bg-zinc-800/90 p-1 rounded-xl text-xs">
-            <button
-              type="button"
-              onClick={() => setMode('select')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-medium transition-colors ${
-                mode === 'select'
-                  ? 'bg-white dark:bg-zinc-900 text-slate-900 dark:text-zinc-100 shadow-2xs'
-                  : 'text-slate-600 dark:text-zinc-300 hover:text-slate-900'
-              }`}
-              title="Select, move, resize items, and fill form fields"
-            >
-              <MousePointer className="w-3.5 h-3.5" />
-              <span>
-                Select
-                {formFields.length > 0 ? ` / Forms (${formFields.length})` : ''}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setMode('addText');
-                setSelectedIds(new Set());
-              }}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-medium transition-colors ${
-                mode === 'addText'
-                  ? 'bg-white dark:bg-zinc-900 text-rose-600 dark:text-rose-400 shadow-2xs'
-                  : 'text-slate-600 dark:text-zinc-300 hover:text-slate-900'
-              }`}
-              title="Click or drag on page to add new text"
-            >
-              <Type className="w-3.5 h-3.5" />
-              <span>Add Text</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setMode('coverText');
-                setSelectedIds(new Set());
-              }}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-medium transition-colors ${
-                mode === 'coverText'
-                  ? 'bg-white dark:bg-zinc-900 text-rose-600 dark:text-rose-400 shadow-2xs'
-                  : 'text-slate-600 dark:text-zinc-300 hover:text-slate-900'
-              }`}
-              title="Drag over any area to match the page background and type replacement text over it"
-            >
-              <Eraser className="w-3.5 h-3.5" />
-              <span>Cover & Text</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setSigModalOpen(true)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-medium text-slate-600 dark:text-zinc-300 hover:bg-white/60 dark:hover:bg-zinc-900/60"
-              title="Add signature"
-            >
-              <PenTool className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
-              <span>Sign</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleInsertLocalImage}
-              aria-label="Insert local image"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-medium text-slate-600 dark:text-zinc-300 hover:bg-white/60 dark:hover:bg-zinc-900/60"
-              title="Insert local image or stamp"
-            >
-              <ImagePlus className="w-3.5 h-3.5" />
-              <span className="hidden lg:inline">Image</span>
-            </button>
-
-            <div ref={markupMenuRef} className="relative">
-              {(() => {
-                const activeMarkupMeta =
-                  ALL_MARKUP_TOOLS.find((t) => t.id === markupTool) ??
-                  ALL_MARKUP_TOOLS[0];
-                const ActiveMarkupIcon =
-                  mode === 'markup' ? activeMarkupMeta.icon : Highlighter;
-                return (
-                  <button
-                    type="button"
-                    aria-haspopup="menu"
-                    aria-expanded={markupMenuOpen}
-                    onClick={() => setMarkupMenuOpen((open) => !open)}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-medium transition-colors ${
-                      mode === 'markup' || markupMenuOpen
-                        ? 'bg-white dark:bg-zinc-900 text-rose-600 dark:text-rose-400 shadow-2xs'
-                        : 'text-slate-600 dark:text-zinc-300 hover:text-slate-900'
-                    }`}
-                    title="Highlight, Underline, Strikethrough, Pen & Shapes"
-                  >
-                    <ActiveMarkupIcon className="w-3.5 h-3.5" />
-                    <span>
-                      {mode === 'markup' ? activeMarkupMeta.label : 'Markup'}
-                    </span>
-                    <ChevronDown
-                      className={`w-3 h-3 transition-transform ${
-                        markupMenuOpen ? 'rotate-180' : ''
-                      }`}
-                    />
-                  </button>
-                );
-              })()}
-
-              {markupMenuOpen && (
-                <div
-                  role="menu"
-                  aria-label="Markup tools"
-                  className="absolute right-0 top-full mt-1.5 w-48 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 shadow-xl py-1.5 z-50"
-                >
-                  {MARKUP_GROUPS.map((group, groupIdx) => (
-                    <div
-                      key={group.label}
-                      className={
-                        groupIdx > 0
-                          ? 'mt-1 pt-1 border-t border-slate-100 dark:border-zinc-800'
-                          : ''
-                      }
-                    >
-                      <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-zinc-500">
-                        {group.label}
-                      </div>
-                      {group.items.map((item) => {
-                        const Icon = item.icon;
-                        const isActive =
-                          mode === 'markup' && markupTool === item.id;
-                        return (
-                          <button
-                            key={item.id}
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              setMode('markup');
-                              setMarkupTool(item.id);
-                              setSelectedIds(new Set());
-                              setMarkupMenuOpen(false);
-                            }}
-                            className={`w-full px-3 py-1.5 text-left text-xs flex items-center gap-2 transition-colors ${
-                              isActive
-                                ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400 font-semibold'
-                                : 'text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800'
-                            }`}
-                          >
-                            <Icon className="w-3.5 h-3.5 shrink-0" />
-                            <span>{item.label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* Right: Always-visible Zoom + Fit + Replace + Save as Copy */}
-        <div className="flex items-center gap-1.5">
-          <div className="flex items-center gap-0.5 bg-slate-100 dark:bg-zinc-800 rounded-lg px-1 py-0.5 text-xs">
-            <button
-              type="button"
-              onClick={() => adjustEditorZoom(-0.15)}
-              aria-label="Zoom out"
-              className="p-1 rounded hover:bg-white dark:hover:bg-zinc-700"
-              title="Zoom out"
-            >
-              <Minus className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                setFitMode((m) => (m === 'width' ? 'page' : 'width'))
-              }
-              title="Toggle Fit Width / Fit Page"
-              className="px-1.5 py-0.5 rounded hover:bg-white dark:hover:bg-zinc-700 tabular-nums text-[11px] font-medium text-slate-700 dark:text-zinc-200 inline-flex items-center gap-1"
-            >
-              <Maximize2 className="w-3 h-3" />
-              <span>
-                {fitMode === 'width'
-                  ? 'Fit W'
-                  : fitMode === 'page'
-                    ? 'Fit P'
-                    : `${Math.round(effectiveZoom * 100)}%`}
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => adjustEditorZoom(0.15)}
-              aria-label="Zoom in"
-              className="p-1 rounded hover:bg-white dark:hover:bg-zinc-700"
-              title="Zoom in"
-            >
-              <Plus className="w-3.5 h-3.5" />
-            </button>
-          </div>
-
-          {docInfo && !docInfo.isEncrypted && (
-            <button
-              type="button"
-              disabled={saving || !docInfo || docInfo.needsPassword}
-              onClick={() => setConfirmReplaceOpen(true)}
-              className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 disabled:opacity-40"
-              title="Safely replace original PDF (moves old version to Windows Recycle Bin)"
-            >
-              Replace
-            </button>
-          )}
-
-          {docInfo?.isEncrypted && !docInfo.needsPassword && (
-            <span
-              className="hidden sm:inline text-[11px] text-amber-600 dark:text-amber-400 font-medium"
-              title="Original password-protected PDF is kept untouched; Save as Copy writes an unlocked copy"
-            >
-              Saves unlocked copy
-            </span>
-          )}
-
-          <button
-            type="button"
-            disabled={saving || !docInfo || docInfo.needsPassword}
-            onClick={handleSaveAsCopy}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white disabled:opacity-40 transition-colors"
-          >
-            <Save className="w-3.5 h-3.5" />
-            <span>{saving ? 'Saving...' : 'Save as Copy'}</span>
-          </button>
-        </div>
-      </div>
+      <EditToolbar
+        docInfo={docInfo}
+        sidebarOpen={sidebarOpen}
+        onToggleSidebar={() => setSidebarOpen((v) => !v)}
+        activePage={activePage}
+        totalPages={totalPages}
+        onPrevPage={() => {
+          setActivePage((p) => Math.max(0, p - 1));
+          setSelectedIds(new Set());
+        }}
+        onNextPage={() => {
+          setActivePage((p) => Math.min(totalPages - 1, p + 1));
+          setSelectedIds(new Set());
+        }}
+        canUndo={past.length > 0}
+        canRedo={future.length > 0}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
+        mode={mode}
+        onSelectMode={(nextMode) => {
+          setMode(nextMode);
+          if (nextMode !== 'select') setSelectedIds(new Set());
+        }}
+        formFieldCount={formFields.length}
+        onOpenSignatureModal={() => setSigModalOpen(true)}
+        onInsertLocalImage={handleInsertLocalImage}
+        markupTool={markupTool}
+        markupMenuOpen={markupMenuOpen}
+        onToggleMarkupMenu={() => setMarkupMenuOpen((open) => !open)}
+        onChooseMarkupTool={(tool) => {
+          setMode('markup');
+          setMarkupTool(tool);
+          setSelectedIds(new Set());
+          setMarkupMenuOpen(false);
+        }}
+        markupMenuRef={markupMenuRef}
+        fitMode={fitMode}
+        effectiveZoom={effectiveZoom}
+        onZoomDelta={adjustEditorZoom}
+        onToggleFitMode={() =>
+          setFitMode((m) => (m === 'width' ? 'page' : 'width'))
+        }
+        saving={saving}
+        onConfirmReplace={() => setConfirmReplaceOpen(true)}
+        onSaveAsCopy={handleSaveAsCopy}
+        onBackToTools={() => navigate('hub')}
+      />
 
       {/* Fixed-Height Single-Row Contextual Sub-Toolbar */}
       {docInfo && !docInfo.needsPassword && !docInfo.errorMessage && (
-        <div className="h-10 px-4 bg-slate-50 dark:bg-zinc-900/75 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between gap-3 text-xs shrink-0 overflow-x-auto">
-          <div className="flex items-center gap-2 whitespace-nowrap min-w-0">
-            {selectedIds.size > 1 ? (
-              /* Multi-Selection Inspector */
-              <div className="flex items-center gap-2">
-                <span className="font-semibold text-slate-800 dark:text-zinc-100">
-                  {selectedIds.size} items selected
-                </span>
-                <span className="text-[11px] text-slate-500 dark:text-zinc-400">
-                  Drag or use arrow keys to move together
-                </span>
-                <button
-                  type="button"
-                  onClick={duplicateSelectedOverlays}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-200"
-                  title="Duplicate selected items (Ctrl+D)"
-                >
-                  <Copy className="w-3 h-3" />
-                  <span>Duplicate</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={deleteSelectedOverlays}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-500/10 text-rose-600 hover:bg-rose-500/20"
-                >
-                  <Trash2 className="w-3 h-3" />
-                  <span>Delete ({selectedIds.size})</span>
-                </button>
-              </div>
-            ) : selectedTextItem ? (
-              /* Selected Text Box Inspector */
-              <div className="flex items-center gap-1.5">
-                <select
-                  aria-label="Font family"
-                  value={selectedTextItem.fontFamily}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    commitSnapshot((prev) => ({
-                      ...prev,
-                      addedTexts: prev.addedTexts.map((t) =>
-                        t.id === selectedTextItem.id
-                          ? { ...t, fontFamily: val }
-                          : t
-                      ),
-                    }));
-                  }}
-                  className="px-2 py-0.5 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700"
-                >
-                  {FONT_FAMILIES.map((f) => (
-                    <option key={f.value} value={f.value}>
-                      {f.label}
-                    </option>
-                  ))}
-                </select>
-
-                <input
-                  type="number"
-                  aria-label="Font size in points"
-                  min={6}
-                  max={96}
-                  value={selectedFontSizeInput}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    setSelectedFontSizeInput(raw);
-                    const parsed = Number(raw);
-                    if (Number.isFinite(parsed) && parsed >= 6 && parsed <= 96) {
-                      commitCoalescedSnapshot(
-                        `fs_${selectedTextItem.id}`,
-                        (prev) => ({
-                          ...prev,
-                          addedTexts: prev.addedTexts.map((t) =>
-                            t.id === selectedTextItem.id
-                              ? { ...t, fontSizePts: parsed }
-                              : t
-                          ),
-                        })
-                      );
-                    }
-                  }}
-                  onBlur={() => {
-                    const parsed = Number(selectedFontSizeInput);
-                    const clamped = Number.isFinite(parsed) && parsed > 0
-                      ? Math.max(6, Math.min(96, Math.round(parsed)))
-                      : Math.round(selectedTextItem.fontSizePts);
-                    setSelectedFontSizeInput(String(clamped));
-                    if (clamped !== selectedTextItem.fontSizePts) {
-                      commitSnapshot((prev) => ({
-                        ...prev,
-                        addedTexts: prev.addedTexts.map((t) =>
-                          t.id === selectedTextItem.id
-                            ? { ...t, fontSizePts: clamped }
-                            : t
-                        ),
-                      }));
-                    }
-                  }}
-                  className="w-14 px-1.5 py-0.5 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700"
-                />
-
-                <button
-                  type="button"
-                  aria-label="Bold"
-                  aria-pressed={selectedTextItem.bold}
-                  onClick={() =>
-                    commitSnapshot((prev) => ({
-                      ...prev,
-                      addedTexts: prev.addedTexts.map((t) =>
-                        t.id === selectedTextItem.id
-                          ? { ...t, bold: !t.bold }
-                          : t
-                      ),
-                    }))
-                  }
-                  className={`p-1 rounded border ${
-                    selectedTextItem.bold
-                      ? 'bg-rose-600 text-white border-rose-600'
-                      : 'bg-white dark:bg-zinc-800 border-slate-200 dark:border-zinc-700'
-                  }`}
-                  title="Bold"
-                >
-                  <Bold className="w-3.5 h-3.5" />
-                </button>
-
-                <button
-                  type="button"
-                  aria-label="Italic"
-                  aria-pressed={selectedTextItem.italic}
-                  onClick={() =>
-                    commitSnapshot((prev) => ({
-                      ...prev,
-                      addedTexts: prev.addedTexts.map((t) =>
-                        t.id === selectedTextItem.id
-                          ? { ...t, italic: !t.italic }
-                          : t
-                      ),
-                    }))
-                  }
-                  className={`p-1 rounded border ${
-                    selectedTextItem.italic
-                      ? 'bg-rose-600 text-white border-rose-600'
-                      : 'bg-white dark:bg-zinc-800 border-slate-200 dark:border-zinc-700'
-                  }`}
-                  title="Italic"
-                >
-                  <Italic className="w-3.5 h-3.5" />
-                </button>
-
-                {/* Left / Center / Right Text Alignment */}
-                <div className="inline-flex items-center rounded border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 overflow-hidden">
-                  {(
-                    [
-                      ['left', 'Align left', AlignLeft],
-                      ['center', 'Align center', AlignCenter],
-                      ['right', 'Align right', AlignRight],
-                    ] as const
-                  ).map(([alignVal, label, Icon]) => {
-                    const active = selectedTextItem.align === alignVal;
-                    return (
-                      <button
-                        key={alignVal}
-                        type="button"
-                        aria-label={label}
-                        aria-pressed={active}
-                        title={label}
-                        onClick={() =>
-                          commitSnapshot((prev) => ({
-                            ...prev,
-                            addedTexts: prev.addedTexts.map((t) =>
-                              t.id === selectedTextItem.id
-                                ? { ...t, align: active ? null : alignVal }
-                                : t
-                            ),
-                          }))
-                        }
-                        className={`p-1 ${
-                          active
-                            ? 'bg-rose-600 text-white'
-                            : 'text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-700'
-                        }`}
-                      >
-                        <Icon className="w-3.5 h-3.5" />
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <input
-                  type="color"
-                  aria-label="Text color"
-                  value={selectedTextItem.colorHex}
-                  onChange={(e) => {
-                    const hex = e.target.value;
-                    commitSnapshot((prev) => ({
-                      ...prev,
-                      addedTexts: prev.addedTexts.map((t) =>
-                        t.id === selectedTextItem.id
-                          ? { ...t, colorHex: hex }
-                          : t
-                      ),
-                    }));
-                  }}
-                  title="Text color"
-                  className="w-6 h-6 rounded cursor-pointer border-0 bg-transparent"
-                />
-
-                {selectedTextItem.coverBackgroundHex && (
-                  <label className="inline-flex items-center gap-1 text-[11px] text-slate-500">
-                    <span>Cover:</span>
-                    <input
-                      type="color"
-                      aria-label="Cover background color"
-                      value={selectedTextItem.coverBackgroundHex}
-                      onChange={(e) => {
-                        const hex = e.target.value;
-                        commitSnapshot((prev) => ({
-                          ...prev,
-                          addedTexts: prev.addedTexts.map((t) =>
-                            t.id === selectedTextItem.id
-                              ? { ...t, coverBackgroundHex: hex }
-                              : t
-                          ),
-                        }));
-                      }}
-                      title="Sampled cover mask color"
-                      className="w-6 h-6 rounded cursor-pointer border-0 bg-transparent"
-                    />
-                  </label>
-                )}
-
-                <button
-                  type="button"
-                  onClick={duplicateSelectedOverlays}
-                  aria-label="Duplicate text box"
-                  title="Duplicate (Ctrl+D)"
-                  className="p-1 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-300"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={deleteSelectedOverlays}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-500/10 text-rose-600 hover:bg-rose-500/20"
-                >
-                  <Trash2 className="w-3 h-3" />
-                  <span>Delete</span>
-                </button>
-              </div>
-            ) : selectedImageItem ? (
-              /* Selected Image / Signature Inspector */
-              <div className="flex items-center gap-2">
-                <span className="text-[11px] font-medium text-slate-600 dark:text-zinc-300">
-                  {selectedImageItem.isSignature ? 'Signature' : 'Image'}
-                </span>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const targetId = selectedImageItem.id;
-                    const rotatedUrl = await rotateDataUrl90Cw(
-                      selectedImageItem.imageSource
-                    );
-                    const pageW = Math.max(1, activePageMeta.widthPts);
-                    const pageH = Math.max(1, activePageMeta.heightPts);
-                    const oldWPts = selectedImageItem.width * pageW;
-                    const oldHPts = selectedImageItem.height * pageH;
-                    let newWNorm = oldHPts / pageW;
-                    let newHNorm = oldWPts / pageH;
-                    if (newWNorm > 0.92) {
-                      const s = 0.92 / newWNorm;
-                      newWNorm = 0.92;
-                      newHNorm *= s;
-                    }
-                    if (newHNorm > 0.92) {
-                      const s = 0.92 / newHNorm;
-                      newHNorm = 0.92;
-                      newWNorm *= s;
-                    }
-                    commitSnapshot((prev) => ({
-                      ...prev,
-                      addedImages: prev.addedImages.map((img) =>
-                        img.id === targetId
-                          ? {
-                              ...img,
-                              imageSource: rotatedUrl,
-                              width: newWNorm,
-                              height: newHNorm,
-                              left: Math.min(img.left, 1 - newWNorm),
-                              top: Math.min(img.top, 1 - newHNorm),
-                              rotationDegrees: 0,
-                            }
-                          : img
-                      ),
-                    }));
-                  }}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700"
-                >
-                  <RotateCw className="w-3 h-3" />
-                  <span>Rotate 90°</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={duplicateSelectedOverlays}
-                  title="Duplicate (Ctrl+D)"
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700"
-                >
-                  <Copy className="w-3 h-3" />
-                  <span>Duplicate</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={deleteSelectedOverlays}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-500/10 text-rose-600 hover:bg-rose-500/20"
-                >
-                  <Trash2 className="w-3 h-3" />
-                  <span>Delete</span>
-                </button>
-              </div>
-            ) : selectedAnnotationItem ? (
-              /* Selected Annotation / Shape / Ink Inspector */
-              <div className="flex items-center gap-2">
-                <div className="flex items-center gap-1">
-                  {COLOR_PRESETS.map((hex) => {
-                    const currentHex =
-                      selectedAnnotationItem.kind === 'shape'
-                        ? selectedAnnotationItem.strokeColorHex
-                        : selectedAnnotationItem.colorHex;
-                    return (
-                      <button
-                        key={hex}
-                        type="button"
-                        aria-label={`Set color ${hex}`}
-                        onClick={() => {
-                          const id = selectedAnnotationItem.id;
-                          commitSnapshot((prev) => ({
-                            ...prev,
-                            annotations: prev.annotations.map((a) => {
-                              if (a.id !== id) return a;
-                              if (a.kind === 'shape') {
-                                return { ...a, strokeColorHex: hex };
-                              }
-                              return { ...a, colorHex: hex };
-                            }),
-                          }));
-                        }}
-                        style={{ backgroundColor: hex }}
-                        className={`w-4 h-4 rounded-full ${
-                          currentHex.toLowerCase() === hex.toLowerCase()
-                            ? 'ring-2 ring-offset-1 ring-rose-500 dark:ring-offset-zinc-900'
-                            : ''
-                        }`}
-                      />
-                    );
-                  })}
-                </div>
-
-                {/* Shape Fill Color Toggle for Boxes & Circles */}
-                {selectedAnnotationItem.kind === 'shape' &&
-                  (selectedAnnotationItem.shapeType === 'rectangle' ||
-                    selectedAnnotationItem.shapeType === 'ellipse') && (
-                    <div className="inline-flex items-center gap-1 pl-2 border-l border-slate-200 dark:border-zinc-700 text-[11px] text-slate-600 dark:text-zinc-300">
-                      <span>Fill:</span>
-                      {selectedAnnotationItem.fillColorHex ? (
-                        <>
-                          <input
-                            type="color"
-                            aria-label="Shape fill color"
-                            value={selectedAnnotationItem.fillColorHex}
-                            onChange={(e) => {
-                              const hex = e.target.value;
-                              const id = selectedAnnotationItem.id;
-                              commitSnapshot((prev) => ({
-                                ...prev,
-                                annotations: prev.annotations.map((a) =>
-                                  a.id === id && a.kind === 'shape'
-                                    ? { ...a, fillColorHex: hex }
-                                    : a
-                                ),
-                              }));
-                            }}
-                            className="w-5 h-5 rounded cursor-pointer border-0 bg-transparent"
-                          />
-                          <button
-                            type="button"
-                            aria-label="Clear shape fill"
-                            title="Remove fill"
-                            onClick={() => {
-                              const id = selectedAnnotationItem.id;
-                              commitSnapshot((prev) => ({
-                                ...prev,
-                                annotations: prev.annotations.map((a) =>
-                                  a.id === id && a.kind === 'shape'
-                                    ? { ...a, fillColorHex: null }
-                                    : a
-                                ),
-                              }));
-                            }}
-                            className="p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200"
-                          >
-                            <X className="w-3 h-3" />
-                          </button>
-                        </>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const id = selectedAnnotationItem.id;
-                            commitSnapshot((prev) => ({
-                              ...prev,
-                              annotations: prev.annotations.map((a) =>
-                                a.id === id && a.kind === 'shape'
-                                  ? { ...a, fillColorHex: '#FEF08A' }
-                                  : a
-                              ),
-                            }));
-                          }}
-                          className="px-1.5 py-0.5 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-[11px] hover:border-rose-500/60"
-                        >
-                          Add fill
-                        </button>
-                      )}
-                    </div>
-                  )}
-
-                {(selectedAnnotationItem.kind === 'freehandInk' ||
-                  selectedAnnotationItem.kind === 'shape') && (
-                  <label className="inline-flex items-center gap-1 text-[11px] text-slate-500">
-                    <span>Width:</span>
-                    <select
-                      aria-label="Stroke width"
-                      value={selectedAnnotationItem.strokeWidthPts}
-                      onChange={(e) => {
-                        const width = Number(e.target.value);
-                        const id = selectedAnnotationItem.id;
-                        commitSnapshot((prev) => ({
-                          ...prev,
-                          annotations: prev.annotations.map((a) =>
-                            a.id === id &&
-                            (a.kind === 'freehandInk' || a.kind === 'shape')
-                              ? { ...a, strokeWidthPts: width }
-                              : a
-                          ),
-                        }));
-                      }}
-                      className="px-1.5 py-0.5 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700"
-                    >
-                      <option value={1.2}>Thin</option>
-                      <option value={2.2}>Medium</option>
-                      <option value={4.0}>Thick</option>
-                    </select>
-                  </label>
-                )}
-
-                <button
-                  type="button"
-                  onClick={duplicateSelectedOverlays}
-                  aria-label="Duplicate item"
-                  title="Duplicate (Ctrl+D)"
-                  className="p-1 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-300"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={deleteSelectedOverlays}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-500/10 text-rose-600 hover:bg-rose-500/20"
-                >
-                  <Trash2 className="w-3 h-3" />
-                  <span>Delete</span>
-                </button>
-              </div>
-            ) : mode === 'select' ? (
-              <span className="text-[11px] text-slate-600 dark:text-zinc-300">
-                {formFields.length > 0
-                  ? 'Click or drag to select items, or click a form field to fill it.'
-                  : 'Click or drag to select inserted items. Shift+Click selects multiple.'}
-              </span>
-            ) : mode === 'addText' || mode === 'coverText' ? (
-              <div className="flex items-center gap-2">
-                <span className="text-[11px] text-slate-500 hidden sm:inline">
-                  {mode === 'coverText'
-                    ? 'Drag over text to cover and replace:'
-                    : 'Click or drag on page to add text:'}
-                </span>
-                <select
-                  aria-label="Default font family"
-                  value={defaultFontFamily}
-                  onChange={(e) => setDefaultFontFamily(e.target.value)}
-                  className="px-2 py-0.5 rounded-md bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-xs"
-                >
-                  {FONT_FAMILIES.map((f) => (
-                    <option key={f.value} value={f.value}>
-                      {f.label}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  type="number"
-                  aria-label="Default font size in points"
-                  min={6}
-                  max={96}
-                  value={defaultFontSizeInput}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    setDefaultFontSizeInput(raw);
-                    const parsed = Number(raw);
-                    if (Number.isFinite(parsed) && parsed >= 6 && parsed <= 96) {
-                      setDefaultFontSize(parsed);
-                    }
-                  }}
-                  onBlur={() => {
-                    const parsed = Number(defaultFontSizeInput);
-                    const clamped =
-                      Number.isFinite(parsed) && parsed > 0
-                        ? Math.max(6, Math.min(96, Math.round(parsed)))
-                        : defaultFontSize;
-                    setDefaultFontSize(clamped);
-                    setDefaultFontSizeInput(String(clamped));
-                  }}
-                  className="w-14 px-2 py-0.5 rounded-md bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-xs"
-                  title="Font size (pt)"
-                />
-                <div className="flex items-center gap-1">
-                  {COLOR_PRESETS.slice(0, 5).map((hex) => (
-                    <button
-                      key={hex}
-                      type="button"
-                      aria-label={`Select text color ${hex}`}
-                      onClick={() => setActiveColor(hex)}
-                      style={{ backgroundColor: hex }}
-                      className={`w-4 h-4 rounded-full ${
-                        activeColor === hex
-                          ? 'ring-2 ring-offset-1 ring-rose-500 dark:ring-offset-zinc-900'
-                          : ''
-                      }`}
-                    />
-                  ))}
-                </div>
-              </div>
-            ) : (
-              /* Active Markup Tool Options */
-              <div className="flex items-center gap-2">
-                <span className="text-[11px] text-slate-500">Color:</span>
-
-                <div className="flex items-center gap-1">
-                  {COLOR_PRESETS.map((hex) => (
-                    <button
-                      key={hex}
-                      type="button"
-                      aria-label={`Select markup color ${hex}`}
-                      onClick={() => setMarkupColor(hex)}
-                      style={{ backgroundColor: hex }}
-                      className={`w-4 h-4 rounded-full ${
-                        markupColor === hex
-                          ? 'ring-2 ring-offset-1 ring-rose-500 dark:ring-offset-zinc-900'
-                          : ''
-                      }`}
-                    />
-                  ))}
-                </div>
-
-                {(markupTool === 'pen' ||
-                  markupTool === 'rectangle' ||
-                  markupTool === 'ellipse' ||
-                  markupTool === 'line' ||
-                  markupTool === 'arrow') && (
-                  <label className="inline-flex items-center gap-1 text-[11px] text-slate-500">
-                    <span>Width:</span>
-                    <select
-                      aria-label="Default stroke width"
-                      value={strokeWidthPts}
-                      onChange={(e) => setStrokeWidthPts(Number(e.target.value))}
-                      className="px-1.5 py-0.5 rounded bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700"
-                    >
-                      <option value={1.2}>Thin</option>
-                      <option value={2.2}>Medium</option>
-                      <option value={4.0}>Thick</option>
-                    </select>
-                  </label>
-                )}
-              </div>
-            )}
-          </div>
-
-          {formFields.length > 0 && (
-            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none whitespace-nowrap shrink-0 text-[11px] font-medium text-slate-700 dark:text-zinc-200">
-              <input
-                type="checkbox"
-                checked={flattenForms}
-                onChange={(e) => setFlattenForms(e.target.checked)}
-                className="rounded accent-rose-600"
-              />
-              <CheckSquare className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
-              <span>Flatten forms</span>
-            </label>
-          )}
-        </div>
+        <EditInspectorBar
+          selectedCount={selectedIds.size}
+          selectedTextItem={selectedTextItem ?? null}
+          selectedImageItem={selectedImageItem ?? null}
+          selectedAnnotationItem={selectedAnnotationItem ?? null}
+          activePageWidthPts={activePageMeta.widthPts}
+          activePageHeightPts={activePageMeta.heightPts}
+          mode={mode}
+          formFieldCount={formFields.length}
+          selectedFontSizeInput={selectedFontSizeInput}
+          onSelectedFontSizeInputChange={setSelectedFontSizeInput}
+          defaultFontFamily={defaultFontFamily}
+          onDefaultFontFamilyChange={setDefaultFontFamily}
+          defaultFontSize={defaultFontSize}
+          defaultFontSizeInput={defaultFontSizeInput}
+          onDefaultFontSizeChange={setDefaultFontSize}
+          onDefaultFontSizeInputChange={setDefaultFontSizeInput}
+          activeColor={activeColor}
+          onActiveColorChange={setActiveColor}
+          markupTool={markupTool}
+          markupColor={markupColor}
+          onMarkupColorChange={setMarkupColor}
+          strokeWidthPts={strokeWidthPts}
+          onStrokeWidthPtsChange={setStrokeWidthPts}
+          flattenForms={flattenForms}
+          onFlattenFormsChange={setFlattenForms}
+          commitSnapshot={commitSnapshot}
+          commitCoalescedSnapshot={commitCoalescedSnapshot}
+          onDuplicateSelected={duplicateSelectedOverlays}
+          onDeleteSelected={deleteSelectedOverlays}
+        />
       )}
 
       {/* Main Body: Left Page Strip + Interactive Page Canvas */}

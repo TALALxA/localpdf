@@ -5,6 +5,7 @@ import {
   getAppSettings,
   getPdfDocumentInfo,
   pickFolder,
+  pickPdfFiles,
   removeLinkedFolder,
   setThemePreference,
 } from '../lib/ipc';
@@ -13,6 +14,9 @@ import type {
   PdfDocumentInfo,
   ThemePreference,
   ToolId,
+  ViewerTabFormDraft,
+  ViewerTabSession,
+  ViewerTabViewState,
 } from '../lib/types';
 
 export function applyThemeToDom(theme: ThemePreference): void {
@@ -34,7 +38,29 @@ function isSameOrChildPath(candidate: string, root: string): boolean {
   );
 }
 
-let viewerOpenSeq = 0;
+function defaultViewerTabViewState(
+  initialPage = 0,
+  initialSearch = ''
+): ViewerTabViewState {
+  return {
+    currentPage: Math.max(0, initialPage),
+    scrollTop: 0,
+    zoomScale: 1.15,
+    fitMode: 'width',
+    twoPageSpread: false,
+    viewRotation: 0,
+    darkReadingMode: false,
+    drawerOpen: false,
+    drawerTab: 'thumbs',
+    findOpen: initialSearch.trim().length > 0,
+    findQuery: initialSearch.trim(),
+    findMatchCase: false,
+    findWholeWord: false,
+  };
+}
+
+let tabIdCounter = 1;
+const tabOpenSeq = new Map<string, number>();
 
 export interface UnsavedWorkState {
   source: 'edit' | 'organize' | 'viewer';
@@ -59,11 +85,14 @@ interface AppState {
   searchQuery: string;
   libraryRefreshTick: number;
 
-  // Unsaved-changes guard shared across Edit PDF, Organize Pages, and Viewer forms
+  // Unsaved-changes guard for Edit PDF, Organize Pages, and Viewer tab/window close
   unsavedWork: UnsavedWorkState | null;
   pendingUnsavedAction: PendingUnsavedAction | null;
 
-  // Viewer state (session password stays strictly in memory and resets on document change)
+  // Multi-PDF Viewer tab state (passwords stay strictly in memory & wipe on tab close)
+  viewerTabs: ViewerTabSession[];
+  activeViewerTabId: string | null;
+  // Derived convenience pointers synced with the active tab for backward compatibility
   viewerDoc: PdfDocumentInfo | null;
   viewerLoading: boolean;
   viewerPasswordMemory: string | undefined;
@@ -79,6 +108,7 @@ interface AppState {
   toggleSidebar: () => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
   setUnsavedWork: (work: UnsavedWorkState | null) => void;
+  hasAnyUnsavedWorkForClose: () => { dirty: boolean; summary: string };
   requestGuardedAction: (action: () => void, confirmLabel?: string) => void;
   confirmPendingUnsavedAction: () => void;
   cancelPendingUnsavedAction: () => void;
@@ -92,8 +122,36 @@ interface AppState {
     path: string,
     opts?: { password?: string; initialPage?: number; initialSearch?: string }
   ) => Promise<void>;
+  switchViewerTab: (tabId: string) => void;
+  closeViewerTab: (tabId: string) => void;
+  updateViewerTabViewState: (
+    tabId: string,
+    patch: Partial<ViewerTabViewState>
+  ) => void;
+  updateViewerTabFormDraft: (
+    tabId: string,
+    draft: ViewerTabFormDraft | null
+  ) => void;
+  openNewViewerTabViaDialog: () => Promise<void>;
   handleDroppedPdfs: (paths: string[]) => Promise<void>;
+  handleDroppedImages: (paths: string[]) => void;
   setDraggingFiles: (dragging: boolean) => void;
+}
+
+function syncActiveTabPointers(
+  tabs: ViewerTabSession[],
+  activeId: string | null
+) {
+  const active = tabs.find((t) => t.id === activeId) ?? tabs[0] ?? null;
+  return {
+    viewerTabs: tabs,
+    activeViewerTabId: active ? active.id : null,
+    viewerDoc: active?.doc ?? null,
+    viewerLoading: active?.loading ?? false,
+    viewerPasswordMemory: active?.passwordMemory,
+    viewerInitialPage: active?.initialPage ?? 0,
+    viewerInitialSearch: active?.initialSearch ?? '',
+  };
 }
 
 export const useAppStore = create<AppState>((set, get) => ({
@@ -112,6 +170,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   unsavedWork: null,
   pendingUnsavedAction: null,
 
+  viewerTabs: [],
+  activeViewerTabId: null,
   viewerDoc: null,
   viewerLoading: false,
   viewerPasswordMemory: undefined,
@@ -155,9 +215,34 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setUnsavedWork: (unsavedWork) => set({ unsavedWork }),
 
+  hasAnyUnsavedWorkForClose: () => {
+    const state = get();
+    if (state.unsavedWork) {
+      return { dirty: true, summary: state.unsavedWork.summary };
+    }
+    const dirtyTabs = state.viewerTabs.filter((t) => t.formDraft?.dirty);
+    if (dirtyTabs.length > 0) {
+      const names = dirtyTabs
+        .map((t) => `"${t.doc?.fileName ?? t.path.split(/[\\/]/).pop()}"`)
+        .join(', ');
+      return {
+        dirty: true,
+        summary: `You have unsaved form edits in ${dirtyTabs.length === 1 ? names : `${dirtyTabs.length} open tabs (${names})`}.`,
+      };
+    }
+    return { dirty: false, summary: '' };
+  },
+
   requestGuardedAction: (action, confirmLabel = 'Discard & Leave') => {
-    if (get().unsavedWork) {
-      set({ pendingUnsavedAction: { confirmLabel, run: action } });
+    const check = get().hasAnyUnsavedWorkForClose();
+    if (check.dirty) {
+      set({
+        unsavedWork: get().unsavedWork ?? {
+          source: 'viewer',
+          summary: check.summary,
+        },
+        pendingUnsavedAction: { confirmLabel, run: action },
+      });
     } else {
       action();
     }
@@ -176,20 +261,26 @@ export const useAppStore = create<AppState>((set, get) => ({
     const isSameView =
       state.activeView === view &&
       (view !== 'folder' || folder === null || state.selectedFolder === folder);
+
+    // Tabs stay open in memory when navigating away from Viewer, so only active tool edits need guarding
+    const shouldGuard =
+      !isSameView &&
+      state.unsavedWork !== null &&
+      state.unsavedWork.source !== 'viewer';
+
     const execute = () =>
       set((cur) => ({
-        unsavedWork: null,
+        unsavedWork: cur.unsavedWork?.source === 'viewer' ? null : null,
         activeView: view,
         previousNonSearchView:
           view !== 'search' ? view : cur.previousNonSearchView,
         selectedFolder: folder ?? (view === 'folder' ? cur.selectedFolder : null),
         activeTool: view === 'tool' ? cur.activeTool : null,
         ...(view !== 'search' ? { searchQuery: '' } : {}),
-        ...(view !== 'viewer' ? { viewerPasswordMemory: undefined } : {}),
         ...(view !== 'tool' ? { queuedToolPassword: undefined } : {}),
       }));
 
-    if (!isSameView && state.unsavedWork) {
+    if (shouldGuard) {
       set({
         pendingUnsavedAction: {
           confirmLabel: 'Discard & Leave',
@@ -202,18 +293,21 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   openTool: (tool, paths, password) => {
+    const state = get();
+    const shouldGuard =
+      state.unsavedWork !== null && state.unsavedWork.source !== 'viewer';
+
     const execute = () =>
       set(() => ({
         unsavedWork: null,
         activeView: 'tool',
         previousNonSearchView: 'tool',
         activeTool: tool,
-        viewerPasswordMemory: undefined,
         queuedToolPaths: paths && paths.length > 0 ? paths : [],
         queuedToolPassword: paths && paths.length > 0 ? password : undefined,
       }));
 
-    if (get().unsavedWork) {
+    if (shouldGuard) {
       set({
         pendingUnsavedAction: {
           confirmLabel: 'Discard & Switch',
@@ -228,7 +322,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   setSearchQuery: (q) => {
     const state = get();
     const trimmed = q.trim();
-    if (trimmed.length > 0 && state.unsavedWork && state.activeView !== 'search') {
+    const shouldGuard =
+      trimmed.length > 0 &&
+      state.unsavedWork !== null &&
+      state.unsavedWork.source !== 'viewer' &&
+      state.activeView !== 'search';
+
+    if (shouldGuard) {
       set({
         pendingUnsavedAction: {
           confirmLabel: 'Discard & Search',
@@ -279,21 +379,19 @@ export const useAppStore = create<AppState>((set, get) => ({
     const updated = await removeLinkedFolder(path);
     set((state) => ({
       linkedFolders: updated.linkedFolders,
-      ...(state.selectedFolder &&
-      isSameOrChildPath(state.selectedFolder, path)
-        ? { activeView: 'hub', previousNonSearchView: 'hub', selectedFolder: null }
+      ...(state.selectedFolder && isSameOrChildPath(state.selectedFolder, path)
+        ? {
+            activeView: 'hub',
+            previousNonSearchView: 'hub',
+            selectedFolder: null,
+          }
         : {}),
     }));
   },
 
   openPdfInViewer: async (path, opts) => {
     const state = get();
-    const isSameViewerUnlock =
-      state.activeView === 'viewer' &&
-      state.viewerDoc?.path.toLowerCase() === path.toLowerCase() &&
-      state.viewerDoc?.needsPassword;
-
-    if (state.unsavedWork && !isSameViewerUnlock) {
+    if (state.unsavedWork && state.unsavedWork.source !== 'viewer') {
       set({
         pendingUnsavedAction: {
           confirmLabel: 'Discard & Open PDF',
@@ -305,9 +403,69 @@ export const useAppStore = create<AppState>((set, get) => ({
       return;
     }
 
-    const seq = ++viewerOpenSeq;
+    const normLower = path.toLowerCase();
+    const existingTab = state.viewerTabs.find(
+      (t) => t.path.toLowerCase() === normLower
+    );
+
     const targetPage = Math.max(0, opts?.initialPage ?? 0);
     const targetSearch = opts?.initialSearch ?? '';
+    const hasExplicitJump =
+      opts?.initialPage !== undefined ||
+      (opts?.initialSearch !== undefined && opts.initialSearch.trim().length > 0);
+
+    // Already open & unlocked (and not re-submitting a password): focus existing tab immediately
+    if (
+      existingTab &&
+      existingTab.doc &&
+      !existingTab.doc.needsPassword &&
+      !existingTab.doc.errorMessage &&
+      opts?.password === undefined
+    ) {
+      set((cur) => {
+        const nextPreViewer =
+          cur.activeView !== 'viewer' && cur.activeView !== 'search'
+            ? cur.activeView
+            : cur.activeView === 'search' &&
+                cur.previousNonSearchView !== 'viewer'
+              ? cur.previousNonSearchView
+              : cur.preViewerView;
+        const nextTabs = cur.viewerTabs.map((t) =>
+          t.id !== existingTab.id
+            ? t
+            : {
+                ...t,
+                initialPage: hasExplicitJump ? targetPage : t.initialPage,
+                initialSearch: hasExplicitJump ? targetSearch : t.initialSearch,
+                viewState: hasExplicitJump
+                  ? {
+                      ...t.viewState,
+                      currentPage:
+                        opts?.initialPage !== undefined
+                          ? targetPage
+                          : t.viewState.currentPage,
+                      ...(targetSearch.trim()
+                        ? { findOpen: true, findQuery: targetSearch.trim() }
+                        : {}),
+                    }
+                  : t.viewState,
+              }
+        );
+        return {
+          unsavedWork: null,
+          activeView: 'viewer',
+          preViewerView: nextPreViewer,
+          queuedToolPassword: undefined,
+          ...syncActiveTabPointers(nextTabs, existingTab.id),
+        };
+      });
+      return;
+    }
+
+    const tabId = existingTab ? existingTab.id : `tab-${tabIdCounter++}`;
+    const seq = (tabOpenSeq.get(tabId) ?? 0) + 1;
+    tabOpenSeq.set(tabId, seq);
+
     set((cur) => {
       const nextPreViewer =
         cur.activeView !== 'viewer' && cur.activeView !== 'search'
@@ -316,31 +474,65 @@ export const useAppStore = create<AppState>((set, get) => ({
               cur.previousNonSearchView !== 'viewer'
             ? cur.previousNonSearchView
             : cur.preViewerView;
+
+      const updatedTab: ViewerTabSession = existingTab
+        ? {
+            ...existingTab,
+            loading: true,
+            passwordMemory: opts?.password ?? existingTab.passwordMemory,
+            initialPage: targetPage,
+            initialSearch: targetSearch,
+          }
+        : {
+            id: tabId,
+            path,
+            doc: null,
+            loading: true,
+            passwordMemory: opts?.password,
+            initialPage: targetPage,
+            initialSearch: targetSearch,
+            viewState: defaultViewerTabViewState(targetPage, targetSearch),
+            formDraft: null,
+          };
+
+      const nextTabs = existingTab
+        ? cur.viewerTabs.map((t) => (t.id === tabId ? updatedTab : t))
+        : [...cur.viewerTabs, updatedTab];
+
       return {
         unsavedWork: null,
-        viewerLoading: true,
         activeView: 'viewer',
         preViewerView: nextPreViewer,
-        viewerPasswordMemory: opts?.password,
-        viewerInitialPage: targetPage,
-        viewerInitialSearch: targetSearch,
         queuedToolPassword: undefined,
+        ...syncActiveTabPointers(nextTabs, tabId),
       };
     });
 
     try {
       const doc = await getPdfDocumentInfo(path, opts?.password, true);
-      if (seq !== viewerOpenSeq) return;
-      set((state) => ({
-        viewerDoc: doc,
-        viewerLoading: false,
-        viewerPasswordMemory: doc.needsPassword ? undefined : opts?.password,
-        libraryRefreshTick: state.libraryRefreshTick + 1,
-      }));
+      if (tabOpenSeq.get(tabId) !== seq) return;
+      set((cur) => {
+        if (!cur.viewerTabs.some((t) => t.id === tabId)) return cur;
+        const nextTabs = cur.viewerTabs.map((t) =>
+          t.id === tabId
+            ? {
+                ...t,
+                doc,
+                loading: false,
+                passwordMemory: doc.needsPassword ? undefined : opts?.password,
+              }
+            : t
+        );
+        return {
+          ...syncActiveTabPointers(nextTabs, cur.activeViewerTabId),
+          libraryRefreshTick: cur.libraryRefreshTick + 1,
+        };
+      });
     } catch (err) {
-      if (seq !== viewerOpenSeq) return;
-      set({
-        viewerDoc: {
+      if (tabOpenSeq.get(tabId) !== seq) return;
+      set((cur) => {
+        if (!cur.viewerTabs.some((t) => t.id === tabId)) return cur;
+        const errDoc: PdfDocumentInfo = {
           path,
           fileName: path.split(/[\\/]/).pop() ?? path,
           fileSizeBytes: 0,
@@ -351,10 +543,102 @@ export const useAppStore = create<AppState>((set, get) => ({
           pages: [],
           bookmarks: [],
           errorMessage: `Failed to open PDF: ${String(err)}`,
-        },
-        viewerLoading: false,
-        viewerPasswordMemory: undefined,
+        };
+        const nextTabs = cur.viewerTabs.map((t) =>
+          t.id === tabId
+            ? {
+                ...t,
+                doc: errDoc,
+                loading: false,
+                passwordMemory: undefined,
+              }
+            : t
+        );
+        return syncActiveTabPointers(nextTabs, cur.activeViewerTabId);
       });
+    }
+  },
+
+  switchViewerTab: (tabId) => {
+    set((cur) => {
+      if (!cur.viewerTabs.some((t) => t.id === tabId)) return cur;
+      return {
+        activeView: 'viewer',
+        ...syncActiveTabPointers(cur.viewerTabs, tabId),
+      };
+    });
+  },
+
+  closeViewerTab: (tabId) => {
+    const state = get();
+    const target = state.viewerTabs.find((t) => t.id === tabId);
+    if (!target) return;
+
+    const performClose = () => {
+      set((cur) => {
+        const idx = cur.viewerTabs.findIndex((t) => t.id === tabId);
+        if (idx === -1) return cur;
+        // Wipe in-memory password & sequence tracker for closed tab
+        tabOpenSeq.delete(tabId);
+        const nextTabs = cur.viewerTabs.filter((t) => t.id !== tabId);
+        if (nextTabs.length === 0) {
+          const fallbackView =
+            cur.preViewerView && cur.preViewerView !== 'viewer'
+              ? cur.preViewerView
+              : 'hub';
+          return {
+            activeView:
+              cur.activeView === 'viewer' ? fallbackView : cur.activeView,
+            ...syncActiveTabPointers([], null),
+          };
+        }
+        const nextActiveId =
+          cur.activeViewerTabId === tabId
+            ? nextTabs[Math.min(idx, nextTabs.length - 1)].id
+            : cur.activeViewerTabId;
+        return syncActiveTabPointers(nextTabs, nextActiveId);
+      });
+    };
+
+    if (target.formDraft?.dirty) {
+      const name =
+        target.doc?.fileName ?? target.path.split(/[\\/]/).pop() ?? target.path;
+      set({
+        unsavedWork: {
+          source: 'viewer',
+          summary: `You have unsaved form field changes in "${name}".`,
+        },
+        pendingUnsavedAction: {
+          confirmLabel: 'Discard & Close Tab',
+          run: performClose,
+        },
+      });
+      return;
+    }
+
+    performClose();
+  },
+
+  updateViewerTabViewState: (tabId, patch) => {
+    set((cur) => ({
+      viewerTabs: cur.viewerTabs.map((t) =>
+        t.id === tabId ? { ...t, viewState: { ...t.viewState, ...patch } } : t
+      ),
+    }));
+  },
+
+  updateViewerTabFormDraft: (tabId, draft) => {
+    set((cur) => ({
+      viewerTabs: cur.viewerTabs.map((t) =>
+        t.id === tabId ? { ...t, formDraft: draft } : t
+      ),
+    }));
+  },
+
+  openNewViewerTabViaDialog: async () => {
+    const picked = await pickPdfFiles(true);
+    for (const p of picked) {
+      await get().openPdfInViewer(p);
     }
   },
 
@@ -365,7 +649,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (
         activeTool === 'split' ||
         activeTool === 'organize' ||
-        activeTool === 'edit'
+        activeTool === 'edit' ||
+        activeTool === 'images' ||
+        activeTool === 'protect' ||
+        activeTool === 'metadata'
       ) {
         const replaceTarget = () =>
           set({
@@ -373,7 +660,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             queuedToolPaths: [paths[0]],
             queuedToolPassword: undefined,
           });
-        if (unsavedWork) {
+        if (unsavedWork && unsavedWork.source !== 'viewer') {
           set({
             pendingUnsavedAction: {
               confirmLabel: 'Discard & Switch PDF',
@@ -393,11 +680,27 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
       return;
     }
-    if (paths.length > 1) {
+    if (paths.length > 1 && activeView !== 'viewer') {
       get().openTool('merge', paths);
       return;
     }
-    await get().openPdfInViewer(paths[0]);
+    for (const p of paths) {
+      await get().openPdfInViewer(p);
+    }
+  },
+
+  handleDroppedImages: (paths) => {
+    if (paths.length === 0) return;
+    const { activeView, activeTool } = get();
+    if (activeView === 'tool' && activeTool === 'images') {
+      set((state) => ({
+        queuedToolPaths: Array.from(
+          new Set([...state.queuedToolPaths, ...paths])
+        ),
+      }));
+    } else {
+      get().openTool('images', paths);
+    }
   },
 
   setDraggingFiles: (isDraggingFiles) => set({ isDraggingFiles }),

@@ -3,7 +3,9 @@ use crate::fs_safe::transaction::{
     SafeSaveError, SafeSaveOutcome, SaveMode,
 };
 use crate::index::db::normalize_path_str;
-use crate::pdf::common::{normalize_lopdf_for_save, zeroize_optional_password};
+use crate::pdf::common::{
+    friendly_pdfium_error, normalize_lopdf_for_save, zeroize_optional_password,
+};
 use crate::pdf::engine::PdfEngine;
 use crate::pdf::viewer::PdfBookmarkNode;
 use lopdf::{dictionary, Document as LoDocument, Object, ObjectId, StringFormat};
@@ -190,7 +192,7 @@ fn prepare_sources_for_assembly(
                 let pwd_ref = zero_pwd.as_ref().map(|z| z.as_str());
                 let mut doc = pdfium
                     .load_pdf_from_file(src_path, pwd_ref)
-                    .map_err(|e| format!("Failed loading '{}': {e}", info.file_name))?;
+                    .map_err(|e| format!("Could not open '{}': {}", info.file_name, friendly_pdfium_error(&e)))?;
                 if pwd_ref.is_some() || info.is_encrypted {
                     let mut clean_doc = pdfium
                         .create_new_pdf()
@@ -291,7 +293,7 @@ fn build_assembled_pdf_bytes_from_prepared(
             for (src_id, prep) in prepared_map {
                 let doc = pdfium
                     .load_pdf_from_byte_slice(&prep.normalized_bytes, None)
-                    .map_err(|e| format!("Failed opening normalized source '{src_id}': {e}"))?;
+                    .map_err(|e| friendly_pdfium_error(&e))?;
                 loaded_sources.insert(src_id.as_str(), doc);
             }
 
@@ -370,14 +372,128 @@ fn build_assembled_pdf_bytes_from_prepared(
         }
     }
 
-    let final_bytes = if remapped_bookmarks.is_empty() {
-        raw_assembled_bytes
-    } else {
-        inject_bookmarks_with_lopdf(&raw_assembled_bytes, &remapped_bookmarks)
-            .unwrap_or(raw_assembled_bytes)
-    };
+    let final_bytes = finalize_assembled_catalog_with_lopdf(
+        &raw_assembled_bytes,
+        &remapped_bookmarks,
+    )
+    .unwrap_or(raw_assembled_bytes);
 
     Ok((final_bytes, items.len() as u32))
+}
+
+/// Attaches remapped bookmarks and ensures Catalog `/AcroForm /Fields` includes all
+/// surviving widget annotations across merged pages so combined forms stay fillable.
+fn finalize_assembled_catalog_with_lopdf(
+    pdf_bytes: &[u8],
+    bookmarks: &[PdfBookmarkNode],
+) -> Result<Vec<u8>, String> {
+    let mut doc = LoDocument::load_mem(pdf_bytes)
+        .map_err(|e| format!("Failed parsing assembled PDF for catalog finalization: {e}"))?;
+
+    let mut modified = crate::pdf::common::replace_pdfium_info_branding(&mut doc);
+
+    // 1. Rebuild /AcroForm /Fields when pages contain widget annotations
+    let mut widget_refs: Vec<Object> = Vec::new();
+    let mut seen_widgets: HashSet<ObjectId> = HashSet::new();
+    let pages = doc.get_pages();
+    for &page_id in pages.values() {
+        let Ok(page_dict) = doc.get_dictionary(page_id) else {
+            continue;
+        };
+        let Ok(annots_obj) = page_dict.get(b"Annots") else {
+            continue;
+        };
+        let Ok((_, Object::Array(annots))) = doc.dereference(annots_obj) else {
+            continue;
+        };
+        for annot in annots {
+            if let Object::Reference(annot_id) = annot {
+                if seen_widgets.contains(annot_id) {
+                    continue;
+                }
+                if let Ok(annot_dict) = doc.get_dictionary(*annot_id) {
+                    let is_widget = annot_dict
+                        .get(b"Subtype")
+                        .and_then(Object::as_name)
+                        .map(|n| n == b"Widget")
+                        .unwrap_or(false);
+                    if is_widget {
+                        // Prefer top-level field parent if present, otherwise the widget itself.
+                        let field_id = match annot_dict.get(b"Parent") {
+                            Ok(Object::Reference(parent_id)) => *parent_id,
+                            _ => *annot_id,
+                        };
+                        if seen_widgets.insert(field_id) {
+                            widget_refs.push(Object::Reference(field_id));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !widget_refs.is_empty() {
+        let mut acro_dict = doc
+            .catalog()
+            .ok()
+            .and_then(|c| c.get(b"AcroForm").ok())
+            .and_then(|o| doc.dereference(o).ok())
+            .and_then(|(_, o)| o.as_dict().ok())
+            .cloned()
+            .unwrap_or_else(| | dictionary! {});
+
+        // Preserve any existing root fields while appending missing surviving widget fields
+        let mut merged_fields: Vec<Object> = Vec::new();
+        let mut added_ids: HashSet<ObjectId> = HashSet::new();
+        if let Ok(existing_obj) = acro_dict.get(b"Fields") {
+            if let Ok((_, Object::Array(arr))) = doc.dereference(existing_obj) {
+                for item in arr {
+                    if let Object::Reference(fid) = item {
+                        if added_ids.insert(*fid) {
+                            merged_fields.push(Object::Reference(*fid));
+                        }
+                    }
+                }
+            }
+        }
+        for w in widget_refs {
+            if let Object::Reference(fid) = w {
+                if added_ids.insert(fid) {
+                    merged_fields.push(Object::Reference(fid));
+                }
+            }
+        }
+        acro_dict.set("Fields", Object::Array(merged_fields));
+        acro_dict.set("NeedAppearances", Object::Boolean(true));
+        let acro_id = doc.add_object(Object::Dictionary(acro_dict));
+        if let Ok(catalog) = doc.catalog_mut() {
+            catalog.set("AcroForm", Object::Reference(acro_id));
+            modified = true;
+        }
+    }
+
+    if !bookmarks.is_empty() {
+        let with_acro = if modified {
+            normalize_lopdf_for_save(&mut doc);
+            let mut tmp = Vec::new();
+            doc.save_to(&mut tmp)
+                .map_err(|e| format!("Failed saving AcroForm merge: {e}"))?;
+            tmp
+        } else {
+            pdf_bytes.to_vec()
+        };
+        return inject_bookmarks_with_lopdf(&with_acro, bookmarks);
+    }
+
+    if !modified {
+        return Ok(pdf_bytes.to_vec());
+    }
+
+    normalize_lopdf_for_save(&mut doc);
+    let mut out = Vec::new();
+    doc.save_to(&mut out)
+        .map_err(|e| format!("Failed saving finalized catalog PDF: {e}"))?;
+    Ok(out)
 }
 
 /// Assembles pages (for Merge PDF or Organize Pages) and commits atomically via `SaveMode`.

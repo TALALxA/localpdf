@@ -1,5 +1,6 @@
 import {
   Clock,
+  FileText,
   FolderOpen,
   FolderPlus,
   LayoutGrid,
@@ -20,6 +21,7 @@ export function Sidebar() {
   const activeView = useAppStore((s) => s.activeView);
   const selectedFolder = useAppStore((s) => s.selectedFolder);
   const linkedFolders = useAppStore((s) => s.linkedFolders);
+  const viewerTabs = useAppStore((s) => s.viewerTabs);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const navigate = useAppStore((s) => s.navigate);
   const promptLinkFolder = useAppStore((s) => s.promptLinkFolder);
@@ -111,6 +113,34 @@ export function Sidebar() {
           <Star className="w-4 h-4 shrink-0" />
           {!sidebarCollapsed && <span>Favorites</span>}
         </button>
+
+        {viewerTabs.length > 0 && (
+          <button
+            type="button"
+            onClick={() => navigate('viewer')}
+            aria-label={`Open PDF tabs (${viewerTabs.length})`}
+            title={`Return to ${viewerTabs.length} open PDF ${
+              viewerTabs.length === 1 ? 'tab' : 'tabs'
+            }`}
+            className={navButtonClass(activeView === 'viewer')}
+          >
+            <FileText className="w-4 h-4 shrink-0" />
+            {!sidebarCollapsed && (
+              <span className="flex-1 flex items-center justify-between min-w-0">
+                <span className="truncate">Open Tabs</span>
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold tabular-nums ${
+                    activeView === 'viewer'
+                      ? 'bg-white/20 text-white'
+                      : 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                  }`}
+                >
+                  {viewerTabs.length}
+                </span>
+              </span>
+            )}
+          </button>
+        )}
       </nav>
 
       {/* Folders section */}

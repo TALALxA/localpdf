@@ -1,6 +1,14 @@
 export type ThemePreference = 'system' | 'light' | 'dark';
 
-export type ToolId = 'merge' | 'split' | 'compress' | 'organize' | 'edit';
+export type ToolId =
+  | 'merge'
+  | 'split'
+  | 'compress'
+  | 'organize'
+  | 'edit'
+  | 'images'
+  | 'protect'
+  | 'metadata';
 
 export type NavView =
   | 'hub'
@@ -290,4 +298,146 @@ export interface RecoveryDraftEnvelope {
   fileFingerprint: string;
   savedAtUnix: number;
   draftJson: string;
+}
+
+// --- Viewer Text Selection, Multi-PDF Tabs & Native Windows Print ---
+
+export interface PdfPageTextSpan {
+  text: string;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  dir: 'ltr' | 'rtl';
+}
+
+export interface PrintDocumentOutcome {
+  printedPages: number;
+  cancelled: boolean;
+}
+
+export interface PrintProgressPayload {
+  currentPage: number;
+  totalPages: number;
+}
+
+export interface ViewerTabViewState {
+  currentPage: number;
+  scrollTop: number;
+  zoomScale: number;
+  fitMode: 'width' | 'page' | 'custom';
+  twoPageSpread: boolean;
+  viewRotation: 0 | 90 | 180 | 270;
+  darkReadingMode: boolean;
+  drawerOpen: boolean;
+  drawerTab: 'thumbs' | 'outline';
+  findOpen: boolean;
+  findQuery: string;
+  findMatchCase: boolean;
+  findWholeWord: boolean;
+}
+
+export interface ViewerTabFormDraft {
+  fields: PdfFormFieldInfo[];
+  values: Record<string, { textValue: string; checked: boolean }>;
+  initialValues: Record<string, { textValue: string; checked: boolean }>;
+  dirty: boolean;
+}
+
+export interface ViewerTabSession {
+  id: string;
+  path: string;
+  doc: PdfDocumentInfo | null;
+  loading: boolean;
+  passwordMemory?: string;
+  initialPage: number;
+  initialSearch: string;
+  viewState: ViewerTabViewState;
+  formDraft: ViewerTabFormDraft | null;
+}
+
+// --- Images <-> PDF ---
+
+export interface ImageToPdfItem {
+  path: string;
+  rotationDegrees: number;
+}
+
+export interface ImagesToPdfRequest {
+  items: ImageToPdfItem[];
+  pageSize: 'fit' | 'a4' | 'letter';
+  orientation: 'auto' | 'portrait' | 'landscape';
+  marginPts: number;
+  destinationPath: string;
+}
+
+export interface ExportPdfImagesRequest {
+  sourcePath: string;
+  password?: string | null;
+  pageRange?: string | null;
+  format: 'png' | 'jpg' | 'webp';
+  dpi: number;
+  outputDir: string;
+  useSubfolder: boolean;
+}
+
+export interface ExportPdfImagesResult {
+  outputDir: string;
+  exportedPaths: string[];
+  pageCount: number;
+}
+
+export interface ExportImagesProgressPayload {
+  currentPage: number;
+  totalPages: number;
+}
+
+// --- Password Protect (AES-256) & Unlock PDF ---
+
+export interface ProtectPdfRequest {
+  sourcePath: string;
+  existingPassword?: string | null;
+  userPassword: string;
+  replaceOriginal: boolean;
+  destinationPath?: string | null;
+}
+
+export interface UnlockPdfRequest {
+  sourcePath: string;
+  password: string;
+  replaceOriginal: boolean;
+  destinationPath?: string | null;
+}
+
+// --- Metadata Editor & Privacy Sanitizer ---
+
+export interface PdfMetadataInfo {
+  path: string;
+  pageCount: number;
+  isEncrypted: boolean;
+  title: string;
+  author: string;
+  subject: string;
+  keywords: string;
+  creator: string;
+  producer: string;
+  creationDate: string;
+  modDate: string;
+  hasXmpMetadata: boolean;
+  hasHiddenMetadata: boolean;
+}
+
+export interface UpdatePdfMetadataRequest {
+  sourcePath: string;
+  password?: string | null;
+  title: string;
+  author: string;
+  subject: string;
+  keywords: string;
+  creator: string;
+  producer: string;
+  sanitizeAll: boolean;
+  stripXmpAndHidden: boolean;
+  replaceOriginal: boolean;
+  destinationPath?: string | null;
 }

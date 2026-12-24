@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <DirectoryRef Id="TARGETDIR">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="LocalPdfRuntimeDataDir" Name="LocalPDF">
+          <Directory Id="LocalPdfSignaturesDir" Name="signatures" />
+          <Directory Id="LocalPdfRecoveryDir" Name="recovery" />
+          <Component Id="LocalPdfRuntimeDataCleanup" Guid="7E5D3B4A-91C2-4F8E-B36A-2D8F1C9E4A51">
+            <RegistryValue
+              Root="HKCU"
+              Key="Software\LocalPDF"
+              Name="RuntimeDataCleanup"
+              Type="integer"
+              Value="1"
+              KeyPath="yes"
+            />
+            <RemoveFile Id="RemoveLocalPdfSettings" Directory="LocalPdfRuntimeDataDir" Name="settings.json*" On="uninstall" />
+            <RemoveFile Id="RemoveLocalPdfIndexDb" Directory="LocalPdfRuntimeDataDir" Name="index.db*" On="uninstall" />
+            <RemoveFile Id="RemoveLocalPdfSignatures" Directory="LocalPdfSignaturesDir" Name="*.*" On="uninstall" />
+            <RemoveFile Id="RemoveLocalPdfRecovery" Directory="LocalPdfRecoveryDir" Name="*.*" On="uninstall" />
+            <RemoveFolder Id="RemoveLocalPdfSignaturesDir" Directory="LocalPdfSignaturesDir" On="uninstall" />
+            <RemoveFolder Id="RemoveLocalPdfRecoveryDir" Directory="LocalPdfRecoveryDir" On="uninstall" />
+            <RemoveFolder Id="RemoveLocalPdfRuntimeDataDir" Directory="LocalPdfRuntimeDataDir" On="uninstall" />
+          </Component>
+        </Directory>
+      </Directory>
+    </DirectoryRef>
+  </Fragment>
+</Wix>

@@ -107,6 +107,7 @@ The following unmodified transitive crates are licensed under the Mozilla Public
 | Crate | Version | License | Copyright / Attribution |
 | :--- | :--- | :--- | :--- |
 | adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | Copyright (C) Jonas Schievink <jonasschievink@gmail.com> |
+| aes | 0.8.4 | MIT OR Apache-2.0 | Copyright (c) 2018 Artyom Pavlov |
 | aho-corasick | 1.1.5 | Unlicense OR MIT | Copyright (c) 2015 Andrew Gallant |
 | alloc-no-stdlib | 3.0.0 | BSD-3-Clause | Copyright (c) 2016 Dropbox, Inc. |
 | alloc-stdlib | 0.3.0 | BSD-3-Clause | Authors: Daniel Reiter Horn <danielrh@dropbox.com> |
@@ -116,6 +117,7 @@ The following unmodified transitive crates are licensed under the Mozilla Public
 | bit-vec | 0.10.2 | Apache-2.0 OR MIT | Copyright (c) 2023 The Rust Project Developers |
 | bitflags | 2.13.2 | MIT OR Apache-2.0 | Copyright (c) 2014 The Rust Project Developers |
 | block-buffer | 0.10.4 | MIT OR Apache-2.0 | Copyright (c) 2018-2019 The RustCrypto Project Developers |
+| block-padding | 0.3.3 | MIT OR Apache-2.0 | Copyright (c) 2018-2019 The RustCrypto Project Developers |
 | brotli | 9.1.5 | BSD-3-Clause AND MIT | Copyright (c) 2016 Dropbox, Inc.; Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors. |
 | brotli-decompressor | 6.4.2 | BSD-3-Clause/MIT | Copyright (c) 2016 Dropbox, Inc. |
 | bs58 | 0.5.1 | MIT/Apache-2.0 | Copyright (c) 2016 The roaring-rs developers. |
@@ -126,9 +128,11 @@ The following unmodified transitive crates are licensed under the Mozilla Public
 | camino | 1.2.6 | MIT OR Apache-2.0 | Authors: Without Boats <saoirse@without.boats>, Ashley Williams <ashley666ashley@gmail.com>, Steve Klabnik <steve@steveklabnik.com>, Rain <rain@sunshowers.io> |
 | cargo_metadata | 0.23.1 | MIT | Authors: Oliver Schneider <git-spam-no-reply9815368754983@oli-obk.de> |
 | cargo-platform | 0.3.3 | MIT OR Apache-2.0 | Project Contributors (https://github.com/rust-lang/cargo) |
+| cbc | 0.1.2 | MIT OR Apache-2.0 | Copyright (c) 2018-2022 RustCrypto Developers; Copyright (c) 2018 Artyom Pavlov |
 | cfb | 0.14.0 | MIT | Copyright (c) 2017 Matthew D. Steele |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 | Copyright (c) 2014 Alex Crichton |
 | chrono | 0.4.45 | MIT OR Apache-2.0 | Copyright (c) 2014, Kang Seonghoon. |
+| cipher | 0.4.4 | MIT OR Apache-2.0 | Copyright (c) 2016-2020 RustCrypto Developers |
 | cookie | 0.18.3 | MIT OR Apache-2.0 | Copyright 2017 Sergio Benitez; Copyright 2014 Alex Chricton; Copyright (c) 2017 Sergio Benitez |
 | core_detect | 1.0.0 | MIT/Apache-2.0 | Copyright (c) 2017-2020 The Rust Project Developers |
 | cpufeatures | 0.2.17 | MIT OR Apache-2.0 | Copyright (c) 2020-2025 The RustCrypto Project Developers |
@@ -189,6 +193,7 @@ The following unmodified transitive crates are licensed under the Mozilla Public
 | indexmap | 1.9.3 | Apache-2.0 OR MIT | Copyright (c) 2016--2017 |
 | indexmap | 2.14.2 | Apache-2.0 OR MIT | Copyright (c) 2016--2017 |
 | infer | 0.22.0 | MIT | Copyright (c) 2019 Bojan |
+| inout | 0.1.4 | MIT OR Apache-2.0 | Copyright (c) 2022 The RustCrypto Project Developers; Copyright (c) 2022 Artyom Pavlov |
 | itertools | 0.15.0 | MIT OR Apache-2.0 | Copyright (c) 2015 |
 | itoa | 1.0.19 | MIT OR Apache-2.0 | Authors: David Tolnay <dtolnay@gmail.com> |
 | jiff | 0.2.46 | Unlicense OR MIT | Copyright (c) 2015 Andrew Gallant |

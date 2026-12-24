@@ -50,7 +50,7 @@ pub fn inspect_pdf_form_fields(
         let pwd_ref = zero_pwd.as_ref().map(|z| z.as_str());
         let doc = pdfium
             .load_pdf_from_file(pdf_path, pwd_ref)
-            .map_err(|e| format!("Failed opening PDF for form inspection: {e}"))?;
+            .map_err(|e| crate::pdf::common::friendly_pdfium_error(&e))?;
 
         let mut fields = Vec::new();
 
