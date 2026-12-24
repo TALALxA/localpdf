@@ -427,8 +427,9 @@ impl LibraryDb {
     }
 
     pub fn remove_by_path_prefix(&self, path_or_dir: &str) -> Result<(), String> {
-        let normalized = path_or_dir.trim_end_matches(['\\', '/']);
-        let escaped = escape_sqlite_like(&normalized);
+        let canonical = normalize_path_str(Path::new(path_or_dir));
+        let normalized = canonical.trim_end_matches(['\\', '/']);
+        let escaped = escape_sqlite_like(normalized);
         let like_pattern = format!("{escaped}\\\\%");
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let ids: Vec<i64> = {
