@@ -92,9 +92,9 @@ Release artifacts are written to `src-tauri/target/release/bundle/`:
 
 | Package | Path | Use Case |
 | :--- | :--- | :--- |
-| **Setup Installer (`.exe`)** | `nsis/LocalPDF_0.1.0_x64-setup.exe` | Standard per-user Windows installation with Start Menu shortcuts and `.pdf` `"Open with"` integration |
-| **MSI Installer (`.msi`)** | `msi/LocalPDF_0.1.0_x64_en-US.msi` | Managed or silent Windows deployments (`msiexec`) |
-| **Portable Archive (`.zip`)** | `portable/LocalPDF-0.1.0-win-x64-portable.zip` | Zero-install flat folder (`LocalPDF.exe`, `pdfium.dll`, `portable.marker`); stores all app data inside `.\data\` |
+| **Setup Installer (`.exe`)** | `nsis/LocalPDF_0.2.0_x64-setup.exe` | Standard per-user Windows installation with Start Menu shortcuts and `.pdf` `"Open with"` integration |
+| **MSI Installer (`.msi`)** | `msi/LocalPDF_0.2.0_x64_en-US.msi` | Managed or silent Windows deployments (`msiexec`) |
+| **Portable Archive (`.zip`)** | `portable/LocalPDF-0.2.0-win-x64-portable.zip` | Zero-install flat folder (`LocalPDF.exe`, `pdfium.dll`, `portable.marker`); stores all app data inside `.\data\` |
 
 ---
 
